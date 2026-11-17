@@ -51,7 +51,21 @@ PG_PASSWORD=agent
 PG_DATABASE=agent_backend
 ```
 
-## 3. 创建网页登录账号
+## 3. 安装和构建 React 前端
+
+首次安装或修改前端后，需要 Node.js 20.19+ 或 22.12+，在项目根目录执行：
+
+```bash
+cd frontend
+npm ci
+npm run build
+cd ..
+```
+
+构建产物保存在 `app/static/`，由后端直接提供。日常启动无需单独运行前端服务器。
+仓库已包含构建产物；只运行已有版本时可以跳过本步骤。
+
+## 4. 创建网页登录账号
 
 在项目根目录运行以下命令，把 `alice` 替换成你要使用的登录用户名。
 
@@ -61,12 +75,12 @@ PG_DATABASE=agent_backend
 
 按提示输入两次密码。终端会隐藏密码输入。脚本读取 `.env` 的数据库配置并创建一个已启用的普通账号，同名时会提示失败。PostgreSQL 在线即可执行这一步，首次运行时会初始化所需的业务表。
 
-## 4. 启动服务并登录
+## 5. 启动服务并登录
 
 ```bash
 .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-终端显示 `Application startup complete` 后，打开工作区，用第三步的账号和密码登录。发送一条消息确认模型配置生效。 [工作区](http://127.0.0.1:8000/) · [健康检查](http://127.0.0.1:8000/health) · [API 文档](http://127.0.0.1:8000/docs)
+终端显示 `Application startup complete` 后，打开工作区，用第四步的账号和密码登录。发送一条消息确认模型配置生效。 [工作区](http://127.0.0.1:8000/) · [健康检查](http://127.0.0.1:8000/health) · [API 文档](http://127.0.0.1:8000/docs)
 
-以后启动时，确认 PostgreSQL 在运行，再从项目根目录执行第四步的命令。按 `Ctrl+C` 可停止 Uvicorn。
+以后启动时，确认 PostgreSQL 在运行，再从项目根目录执行第五步的命令。按 `Ctrl+C` 可停止 Uvicorn。

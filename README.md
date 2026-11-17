@@ -23,7 +23,7 @@ Phase-one backend for the Agent interface described in the attached API and tech
   - `agent_messages`
   - `api_request_logs`
   - `agent_event_logs`
-- No custom tools or subagents in phase one.
+- Durable local background subagents with parallel execution, progress, cancellation, and parent-agent synthesis.
 
 ## Local Setup
 
@@ -43,6 +43,38 @@ uvicorn app.main:app --reload
 
 `bash start.sh` uses Conda environment `deepagent_0734` and port `8089` by default. Set `PORT=8083`
 for the other instance, or `AGENT_PYTHON=/path/to/python` to select an interpreter.
+
+## React frontend
+
+前端源码位于 `frontend/`，使用 React 和 Vite，保留原有登录、账户管理、角色和技能配置、
+SSE 对话、执行计划、搜索结果、图片和 PPT 预览。需要 Node.js 20.19+ 或 22.12+。
+首次安装或修改前端后执行：
+
+```bash
+cd frontend
+npm ci
+npm run build
+```
+
+构建产物写入 `app/static/`，并随源码保存。原有 Uvicorn 启动命令和首页地址不变，
+运行后端时无需 Node.js。Docker 使用多阶段构建自动安装和编译前端。
+不要直接修改 `app/static/` 中的生成文件；更新 `frontend/src/` 后重新构建。
+
+开发时先启动后端，再运行：
+
+```bash
+cd frontend
+npm run dev
+# 后端使用其他端口时：
+VITE_API_PROXY_TARGET=http://127.0.0.1:8000 npm run dev
+```
+
+打开 Vite 输出的开发地址（默认 `http://localhost:5173/static/`）。
+开发服务器代理 `/v1` 和 `/health` 到 `http://127.0.0.1:8089`，沿用同源 Cookie 认证。
+`VITE_API_PROXY_TARGET` 仅供开发代理使用，生产 API 始终与页面同源。
+
+前端验证：`cd frontend && npm test`。测试覆盖 React 交互、流式消息、Markdown、
+PPT 预览、登录失效清理、请求竞态和管理员账户操作。
 
 `AGENT_BACKEND=echo` is the default development mode. Set `AGENT_BACKEND=deepagents` and provide model credentials to use Deep Agents.
 Set `BOCHA_API_KEY` to enable the `bocha_search` web search tool.
@@ -129,6 +161,55 @@ assistant 消息中，无需数据库迁移；前端在实时回复、JSON 回�
 并提示预览暂不可用。已有文件不会自动补生成预览。暂不支持任意模板导入或原生数据图表。
 
 ## Skills
+
+### 后台子 agent 控制
+
+`AGENT_BACKEND=deepagents` 时默认启用后台子任务。主 agent 可以分派研究、写作、
+评审和通用任务，并行执行后等待结果、汇总回答。已有会话也可使用，无需重新创建。
+用户只需发送原始需求；主 agent 自动拆分和分派，后端在下一轮模型调用前等待本批子任务结束，
+自动收集结果供主 agent 检查、继续执行依赖任务并汇总交付，无需点击分派或汇总按钮。
+页面仅在有子任务或加载错误时显示“子 agent 任务”面板，展示进度、执行计划、结果和文件，
+不提供手动分派、取消或汇总操作。刷新或切换会话后恢复任务记录。计划与子任务共用高度受限的进度区，
+对话消息和输入框分别布局，避免任务列表挤占或覆盖聊天内容。
+
+分派与结果回传采用 DeepAgents 官方 `CompiledSubAgent` / `task` 接口；本地 PostgreSQL
+`agent_subtasks` 队列提供任务记录、执行并发和租约管理。`task` 调用等待结果后，框架自动
+生成对应 `ToolMessage`，主 agent 继续处理，没有额外的模拟用户消息或手动汇总步骤。
+此实现不依赖 Agent Server，不实现官方 `AsyncSubAgent` 的远程通知、fork 或追加指令接口。
+主 agent 的 checkpoint 格式不变；子任务使用独立上下文，角色提示词位于
+`app/prompts/subagents/`，按类型显式选择工具与技能，研究与评审使用只读工具，不能创建嵌套子任务。
+详细设计、官方依据和运行边界见 [子 agent 设计](docs/architecture/subagents.md)。
+
+```dotenv
+SUBAGENTS_ENABLED=true
+SUBAGENT_CONCURRENCY=4
+SUBAGENT_MAX_PENDING=32
+SUBAGENT_TIMEOUT_SECONDS=600
+```
+
+并行数按 API 工作进程计算；待处理配额按账号计算，包含排队、执行和取消中的任务。
+每个子任务也受 `MAX_TOOL_CALLS` 约束。启动时自动创建任务表，无需安装新依赖。
+排队任务在重启后继续调度；执行中任务若进程退出或失去租约会标记失败，不自动重放，
+以免重复产生外部操作。主 agent 自动等待本次分派的任务结束并读取结果，再继续生成回答。
+等待期间 SSE 每 15 秒发送心跳，页面持续更新子任务进度。
+网络断开或父运行失败后，已提交的子任务仍可继续；重新进入会话查看任务，
+后续对话可让主 agent 查询已有结果，不会自动重放失败的父运行。
+
+会话上下文重置、账号停用后，执行器会自动停止相关旧任务。执行超时自动标记失败。
+自动停止不回滚已生成文件或已发生的外部操作。
+
+所有任务 API 都要求登录，并验证当前账号、会话和上下文；管理员不能读取其他账号任务。
+
+- `GET /v1/subagents`：启用状态及可用类型。
+- `GET /v1/threads/{thread_id}/subtasks`：最近 100 项任务。
+
+主 agent 通过官方 `task` 分派，通过 `list_subagent_tasks` 查询已有任务。
+任务 API 只提供查询。查询结果包括子任务的独立 token 用量；
+父运行的 `usage` 保持仅统计父模型，避免重复计费展示。
+
+验证：`python -m pytest -q tests/test_subagents.py`；真实数据库验证：
+`python -m pytest -q tests/test_subagents_postgres.py --subagent-postgres`，
+仅操作临时独立 schema。前端使用 `cd frontend && npm test && npm run build`。
 
 ### 企业规章制度知识库
 

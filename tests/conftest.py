@@ -9,6 +9,10 @@ if str(ROOT) not in sys.path:
 
 def pytest_addoption(parser):
     parser.addoption(
+        "--subagent-postgres", action="store_true", default=False,
+        help="Test the subagent queue in an isolated PostgreSQL schema.",
+    )
+    parser.addoption(
         "--agent-postgres", action="store_true", default=False,
         help="Test legacy DeepAgents checkpoints in an isolated PostgreSQL schema.",
     )

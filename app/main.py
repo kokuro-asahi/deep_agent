@@ -5,6 +5,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
+from asyncio import to_thread
 
 from app.api.auth import router as auth_router
 from app.api.admin import router as admin_router
@@ -13,6 +14,8 @@ from app.api.runs import router as runs_router
 from app.api.artifacts import router as artifacts_router
 from app.api.skills import router as skills_router
 from app.api.threads import router as threads_router
+from app.api.subagents import router as subagents_router
+from app.subagents import subagent_worker
 from app.business_store import business_store
 from app.errors import http_exception_handler, unhandled_exception_handler, validation_exception_handler
 from app.request_logging import request_log_middleware
@@ -40,6 +43,7 @@ def create_app() -> FastAPI:
     app.include_router(artifacts_router)
     app.include_router(skills_router)
     app.include_router(threads_router)
+    app.include_router(subagents_router)
 
     @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     async def index() -> FileResponse:
@@ -50,14 +54,16 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.on_event("startup")
-    def startup() -> None:
-        business_store.start()
-        runtime.start()
+    async def startup() -> None:
+        await to_thread(business_store.start)
+        await to_thread(runtime.start)
+        subagent_worker.start()
 
     @app.on_event("shutdown")
-    def shutdown() -> None:
-        runtime.stop()
-        business_store.stop()
+    async def shutdown() -> None:
+        await subagent_worker.stop()
+        await to_thread(runtime.stop)
+        await to_thread(business_store.stop)
 
     return app
 

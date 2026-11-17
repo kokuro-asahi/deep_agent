@@ -33,7 +33,8 @@
 /* Task plans and independent conversation scrolling. */
 html, body { height: 100%; overflow: hidden; }
 .shell { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; grid-template-rows: minmax(0, 1fr); }
-.workspace { height: 100%; min-height: 0; min-width: 0; overflow: hidden; background: #fff !important; grid-template-rows: 76px auto minmax(0, 1fr) auto; }
+.workspace { height: 100%; min-height: 0; min-width: 0; overflow: hidden; background: #fff !important; grid-template-columns: minmax(0, 1fr); grid-template-rows: 76px auto minmax(0, 1fr) auto; }
+.run-progress { min-height: 0; min-width: 0; max-height: min(34dvh, 320px); overflow-y: auto; overflow-x: hidden; }
 .app-sidebar { height: 100%; min-height: 0; overflow: hidden; }
 .messages { min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; overflow-anchor: none; }
 .topbar, .composer { min-width: 0; }
@@ -137,4 +138,24 @@ html, body { height: 100%; overflow: hidden; }
   .admin-header h1 { font-size: 20px; }
   .topbar-actions { flex-wrap: wrap; justify-content: flex-end; gap: 4px; max-width: 150px; }
   .admin-entry, .auth-logout { padding: 6px; font-size: 11px; }
+}
+/* Background subagents share the conversation's visual hierarchy. */
+.subagents-slot { width: min(820px, 100%); min-width: 0; margin: 0 auto; padding: 0 28px; }
+.subagents-panel { min-width: 0; margin: 12px 0; padding: 12px 16px; border: 1px solid #e1e8e6; border-radius: 12px; background: #f8fbfa; }
+.subagents-panel > header, .subtask-heading { display: flex; align-items: center; gap: 10px; }
+.subagents-panel > header { justify-content: space-between; font-size: 13px; }
+.subtask-automation, .subtask-card small { font-size: 12px; color: #65776e; }
+.subtask-list { margin-top: 10px; }
+.subtask-card { border-top: 1px solid #e1e8e6; padding: 10px 0; font-size: 13px; }
+.subtask-status { color: #687870; font-size: 12px; }
+.subtask-status.running { color: #9a6a12; }
+.subtask-status.completed { color: #247957; }
+.subtask-status.failed, .subtask-error { color: #b5443c; }
+.subtask-instructions { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 70px; overflow-y: auto; margin: 7px 0; }
+.subtask-todos { padding-left: 8px; list-style: none; }
+.subtask-card details { margin-top: 8px; }
+.subtask-card summary { cursor: pointer; }
+@media (max-width: 760px) {
+  .subagents-slot { padding: 0 17px; }
+  .subagents-panel > header { flex-wrap: wrap; }
 }

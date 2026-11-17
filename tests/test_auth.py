@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -235,7 +236,14 @@ def test_cookie_secure_setting(auth_client, monkeypatch):
 
 def test_health_and_static_shell_remain_public(auth_client):
     assert auth_client.client.get("/health").status_code == 200
-    assert auth_client.client.get("/").status_code == 200
+    shell = auth_client.client.get("/")
+    assert shell.status_code == 200
+    assert '<div id="root"></div>' in shell.text
+    assets = re.findall(r'(?:src|href)="(/static/assets/[^\"]+)"', shell.text)
+    assert any(asset.endswith(".js") for asset in assets)
+    assert any(asset.endswith(".css") for asset in assets)
+    for asset in assets:
+        assert auth_client.client.get(asset).status_code == 200
 
 
 @pytest.mark.parametrize("method,path,body", [

@@ -47,6 +47,9 @@ class BusinessStore:
 
     def setup(self) -> None:
         with self.connection() as conn:
+            from app.subagent_store import setup_subagents
+
+            setup_subagents(conn)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS app_users (
                     user_id TEXT PRIMARY KEY CHECK (length(btrim(user_id)) > 0),

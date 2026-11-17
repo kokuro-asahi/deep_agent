@@ -13,6 +13,7 @@ class AgentRuntime:
         self.checkpointer: Any | None = None
         self.agent: Any | None = None
         self._agents_by_skill_set: dict[tuple[str, ...], Any] = {}
+        self._subagents_by_skill_set: dict[tuple[str, ...], Any] = {}
 
     def start(self) -> None:
         if self.settings.agent_backend == "echo":
@@ -32,7 +33,7 @@ class AgentRuntime:
         # Agent graphs are built lazily per selected skill set. This keeps skills
         # that were not selected for a thread out of that thread's discovery scope.
 
-    def deep_agent_kwargs(self, skill_paths: list[str] | None = None, active_skill_ids: tuple[str, ...] = ()) -> dict[str, Any]:
+    def deep_agent_kwargs(self, skill_paths: list[str] | None = None, active_skill_ids: tuple[str, ...] = (), *, child: bool = False) -> dict[str, Any]:
         from langchain.agents.middleware import TodoListMiddleware
 
         from app.agent_middleware import RolePromptMiddleware
@@ -43,6 +44,15 @@ class AgentRuntime:
             "checkpointer": self.checkpointer,
             "middleware": [RolePromptMiddleware(), TodoListMiddleware()],
         }
+        if getattr(self.settings, "subagents_enabled", False):
+            from app.subagents import CONTROL_TOOLS, SubagentControlMiddleware, compiled_subagents
+
+            if not child:
+                kwargs["middleware"].append(SubagentControlMiddleware())
+                kwargs["tools"] = [*kwargs["tools"], *CONTROL_TOOLS]
+                kwargs["subagents"] = compiled_subagents()
+        if child:
+            kwargs["checkpointer"] = None
         skills = skill_paths or []
         if skills:
             from deepagents.backends.composite import CompositeBackend
@@ -71,6 +81,39 @@ class AgentRuntime:
                 **self.deep_agent_kwargs(SkillRegistry(self.settings).paths_for(key), key)
             )
         return self._agents_by_skill_set[key]
+
+    def get_subagent(self, active_skill_ids: list[str], agent_name: str = "general-purpose") -> Any:
+        from app.skills import SkillRegistry
+        from app.subagents import READ_TOOLS, SUBAGENTS
+        from langchain.agents import create_agent
+        from langchain.agents.middleware import ModelRefusalMiddleware
+        from deepagents.backends.state import StateBackend
+        from deepagents.middleware.filesystem import FilesystemMiddleware
+        from deepagents.middleware.skills import SkillsMiddleware
+        from deepagents.middleware.summarization import create_summarization_middleware
+
+        if agent_name not in SUBAGENTS:
+            raise ValueError(f"未知子 agent 类型：{agent_name}")
+        read_only = agent_name in {"researcher", "reviewer"}
+        selected = tuple(sorted(set(active_skill_ids)))
+        if read_only:
+            selected = tuple(skill for skill in selected if skill == "enterprise-policy")
+        key = (agent_name, *selected)
+        if key not in self._subagents_by_skill_set:
+            kwargs = self.deep_agent_kwargs(SkillRegistry(self.settings).paths_for(selected), selected, child=True)
+            backend = kwargs.pop("backend", None) or StateBackend()
+            skills = kwargs.pop("skills", [])
+            if read_only:
+                kwargs["tools"] = [item for item in kwargs["tools"] if getattr(item, "name", getattr(item, "__name__", "")) in READ_TOOLS]
+            fs_kwargs = {"tools": ["ls", "read_file", "glob", "grep"]} if read_only else {}
+            kwargs["middleware"].insert(0, FilesystemMiddleware(backend=backend, **fs_kwargs))
+            if skills:
+                kwargs["middleware"].append(SkillsMiddleware(backend=backend, sources=skills))
+            kwargs["middleware"].extend([create_summarization_middleware(kwargs["model"], backend), ModelRefusalMiddleware()])
+            # CompiledSubAgent accepts native LangChain graphs. Constructing the
+            # child explicitly means no default task tool or recursive delegation.
+            self._subagents_by_skill_set[key] = create_agent(**kwargs)
+        return self._subagents_by_skill_set[key]
 
     def filesystem_root(self) -> Path:
         return Path(self.settings.agent_filesystem_root).expanduser().resolve()
@@ -109,6 +152,7 @@ class AgentRuntime:
         self.checkpointer = None
         self.agent = None
         self._agents_by_skill_set.clear()
+        self._subagents_by_skill_set.clear()
 
     def create_model(self, *, temperature: float = 0.2) -> Any:
         from langchain_openai import ChatOpenAI

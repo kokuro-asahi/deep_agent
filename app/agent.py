@@ -40,10 +40,11 @@ class AgentClient:
             }
 
         agent = self._ensure_agent(active_skill_ids)
+        config = _agent_config(messages, user_id, thread_id, context_version, active_skill_ids)
         result = await to_thread(
             agent.invoke,
             {"messages": messages},
-            runtime.config(user_id, thread_id, context_version),
+            config,
         )
         normalized = _normalize_agent_result(result)
         _enforce_tool_call_limit(normalized.get("trace_messages", []), self.settings.max_tool_calls)
@@ -78,7 +79,7 @@ class AgentClient:
         agent = self._ensure_agent(active_skill_ids)
         stream = agent.stream(
             {"messages": messages},
-            runtime.config(user_id, thread_id, context_version),
+            _agent_config(messages, user_id, thread_id, context_version, active_skill_ids),
             stream_mode=["messages", "updates"],
         )
         tool_call_chunks: dict[str, dict[str, Any]] = {}
@@ -130,6 +131,22 @@ class AgentClient:
             yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
         if any(total_usage.values()):
             yield {"type": "usage_total", "usage": total_usage}
+
+
+def _agent_config(messages, user_id, thread_id, context_version, active_skill_ids):
+    from app.observability import run_id_var
+    from uuid import uuid4
+
+    config = runtime.config(user_id, thread_id, context_version)
+    if getattr(runtime.settings, "subagents_enabled", False):
+        tool_limit = getattr(runtime.settings, "max_tool_calls", 10)
+        config["recursion_limit"] = max(50, tool_limit * 6) if tool_limit > 0 else 1000
+    config["configurable"]["subagent_scope"] = {
+        "user_id": user_id, "thread_id": thread_id, "context_version": context_version,
+        "run_id": run_id_var.get() or f"invoke_{uuid4().hex}", "active_skill_ids": list(active_skill_ids),
+        "role_prompt": next((m["content"] for m in reversed(messages) if m.get("role") == "system"), ""),
+    }
+    return config
 
 
 def _last_user_text(messages: list[dict[str, Any]]) -> str:

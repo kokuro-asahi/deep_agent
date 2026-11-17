@@ -1,0 +1,173 @@
+"""Durable queue shared by API processes and local DeepAgents workers."""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import uuid4
+
+from psycopg.types.json import Jsonb
+
+
+TERMINAL = {"completed", "failed", "cancelled"}
+PUBLIC_FIELDS = (
+    "task_id", "thread_id", "parent_run_id", "tool_call_id", "context_version", "agent_name", "instructions",
+    "status", "progress", "result", "error", "todos", "usage", "artifacts",
+    "created_at", "updated_at", "completed_at",
+)
+
+
+def public_task(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: row[key] for key in PUBLIC_FIELDS if key in row}
+
+
+def setup_subagents(conn) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS agent_subtasks (
+            task_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            parent_run_id TEXT,
+            tool_call_id TEXT,
+            context_version INTEGER NOT NULL,
+            agent_name TEXT NOT NULL,
+            instructions TEXT NOT NULL,
+            role_prompt TEXT NOT NULL DEFAULT '',
+            active_skill_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+            status TEXT NOT NULL CHECK (status IN
+                ('pending', 'running', 'cancelling', 'completed', 'failed', 'cancelled')),
+            progress TEXT NOT NULL DEFAULT '等待执行',
+            result TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            todos JSONB NOT NULL DEFAULT '[]'::jsonb,
+            usage JSONB NOT NULL DEFAULT '{}'::jsonb,
+            artifacts JSONB NOT NULL DEFAULT '[]'::jsonb,
+            worker_id TEXT,
+            lease_until TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            completed_at TIMESTAMPTZ
+        )
+    """)
+    conn.execute("ALTER TABLE agent_subtasks ADD COLUMN IF NOT EXISTS tool_call_id TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_subtasks_call ON agent_subtasks (user_id, thread_id, context_version, parent_run_id, tool_call_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_subtasks_thread ON agent_subtasks (user_id, thread_id, context_version, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_subtasks_queue ON agent_subtasks (status, created_at)")
+
+
+class SubagentStore:
+    def connection(self):
+        from app.business_store import business_store
+
+        return business_store.connection()
+
+    def enqueue(self, scope: dict, agent_name: str, instructions: str, max_pending: int) -> dict:
+        with self.connection() as conn:
+            # Serialize the quota check across processes, and reject stale scopes
+            # after a context reset while holding the parent thread's row lock.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (scope["user_id"],))
+            thread = conn.execute("""
+                SELECT context_version FROM agent_threads WHERE user_id=%s AND thread_id=%s FOR UPDATE
+            """, (scope["user_id"], scope["thread_id"])).fetchone()
+            if not thread or thread["context_version"] != scope["context_version"]:
+                raise ValueError("会话不存在或上下文已重置，请在当前会话重新分派")
+            if scope.get("tool_call_id"):
+                existing = conn.execute("""
+                    SELECT * FROM agent_subtasks WHERE user_id=%s AND thread_id=%s AND context_version=%s
+                    AND parent_run_id=%s AND tool_call_id=%s
+                """, (scope["user_id"], scope["thread_id"], scope["context_version"], scope.get("run_id"), scope["tool_call_id"])).fetchone()
+                if existing:
+                    return existing
+            count = conn.execute("""
+                SELECT count(*) AS n FROM agent_subtasks WHERE user_id=%s
+                AND status IN ('pending', 'running', 'cancelling')
+            """, (scope["user_id"],)).fetchone()["n"]
+            if count >= max_pending:
+                raise ValueError("后台子任务已达上限，请等待已有任务完成")
+            row = conn.execute("""
+                INSERT INTO agent_subtasks (task_id, user_id, thread_id, parent_run_id, tool_call_id, context_version,
+                    agent_name, instructions, role_prompt, active_skill_ids, status)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'pending') RETURNING *
+            """, (f"sub_{uuid4().hex}", scope["user_id"], scope["thread_id"], scope.get("run_id"),
+                  scope.get("tool_call_id"), scope["context_version"], agent_name, instructions, scope.get("role_prompt", ""),
+                  Jsonb(scope.get("active_skill_ids", [])))).fetchone()
+            conn.commit()
+            return row
+
+    def list(self, user_id: str, thread_id: str, context_version: int, limit: int = 100) -> list[dict]:
+        with self.connection() as conn:
+            return conn.execute("""
+                SELECT * FROM agent_subtasks WHERE user_id=%s AND thread_id=%s AND context_version=%s
+                ORDER BY created_at DESC, task_id DESC LIMIT %s
+            """, (user_id, thread_id, context_version, limit)).fetchall()
+
+    def get(self, user_id: str, thread_id: str, context_version: int, task_id: str) -> dict | None:
+        with self.connection() as conn:
+            return conn.execute("""
+                SELECT * FROM agent_subtasks WHERE user_id=%s AND thread_id=%s AND context_version=%s AND task_id=%s
+            """, (user_id, thread_id, context_version, task_id)).fetchone()
+
+    def claim(self, worker_id: str) -> dict | None:
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_subtasks s SET status='cancelled', progress='会话已重置或账号已停用',
+                    completed_at=now(), updated_at=now()
+                WHERE status='pending' AND NOT EXISTS (
+                    SELECT 1 FROM agent_threads t JOIN app_users u ON u.user_id=t.user_id
+                    WHERE t.user_id=s.user_id AND t.thread_id=s.thread_id
+                    AND t.context_version=s.context_version AND u.is_active)
+            """)
+            # Never replay interrupted work: tools may already have external effects.
+            conn.execute("""
+                UPDATE agent_subtasks SET status=CASE WHEN status='cancelling' THEN 'cancelled' ELSE 'failed' END,
+                    error='执行进程中断，任务未完成', progress='执行已中断', completed_at=now(), updated_at=now()
+                WHERE status IN ('running','cancelling') AND lease_until < now()
+            """)
+            row = conn.execute("""
+                UPDATE agent_subtasks SET status='running', progress='正在执行', worker_id=%s,
+                    lease_until=now()+interval '30 seconds', updated_at=now()
+                WHERE task_id=(SELECT task_id FROM agent_subtasks WHERE status='pending'
+                    ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *
+            """, (worker_id,)).fetchone()
+            conn.commit()
+            return row
+
+    def heartbeat(self, worker_id: str) -> list[dict]:
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_subtasks s SET status='cancelling', progress='会话已重置或账号已停用，正在停止', updated_at=now()
+                WHERE worker_id=%s AND status='running' AND NOT EXISTS (
+                    SELECT 1 FROM agent_threads t JOIN app_users u ON u.user_id=t.user_id
+                    WHERE t.user_id=s.user_id AND t.thread_id=s.thread_id
+                    AND t.context_version=s.context_version AND u.is_active)
+            """, (worker_id,))
+            rows = conn.execute("""
+                UPDATE agent_subtasks SET lease_until=now()+interval '30 seconds'
+                WHERE worker_id=%s AND status IN ('running','cancelling') RETURNING task_id, status
+            """, (worker_id,)).fetchall()
+            conn.commit()
+            return rows
+
+    def progress(self, task_id: str, worker_id: str, progress: str, todos: list, usage: dict) -> None:
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_subtasks SET progress=%s, todos=%s, usage=%s, updated_at=now()
+                WHERE task_id=%s AND worker_id=%s AND status='running' AND lease_until > now()
+            """, (progress, Jsonb(todos), Jsonb(usage), task_id, worker_id))
+            conn.commit()
+
+    def finish(self, task_id: str, worker_id: str, status: str, result: str = "", error: str = "",
+               usage: dict | None = None, artifacts: list | None = None) -> None:
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_subtasks SET status=CASE WHEN status='cancelling' THEN 'cancelled' ELSE %s END,
+                    progress=CASE WHEN status='cancelling' THEN '已取消' ELSE %s END,
+                    result=CASE WHEN status='cancelling' THEN '' ELSE %s END,
+                    error=CASE WHEN status='cancelling' THEN '' ELSE %s END,
+                    usage=%s, artifacts=%s, completed_at=now(), updated_at=now()
+                WHERE task_id=%s AND worker_id=%s AND status IN ('running','cancelling')
+            """, (status, {"completed": "已完成", "failed": "执行失败", "cancelled": "已取消"}[status],
+                  result, error, Jsonb(usage or {}), Jsonb(artifacts or []), task_id, worker_id))
+            conn.commit()
+
+
+subagent_store = SubagentStore()

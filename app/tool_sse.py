@@ -59,7 +59,32 @@ def tool_result_content(payload: Any) -> Any:
 
 def artifacts_from_tool_trace(message: dict[str, Any]) -> list[dict[str, Any]]:
     """Expose generated images and downloadable presentations to API clients."""
-    return [*image_artifacts_from_tool_trace(message), *file_artifacts_from_tool_trace(message)]
+    return [*image_artifacts_from_tool_trace(message), *file_artifacts_from_tool_trace(message),
+            *subagent_artifacts_from_tool_trace(message)]
+
+
+def subagent_artifacts_from_tool_trace(message: dict[str, Any]) -> list[dict[str, Any]]:
+    if message.get("role") != "tool_callback":
+        return []
+    records = message.get("content")
+    if not isinstance(records, list) or not records or not isinstance(records[0], dict):
+        return []
+    record = records[0]
+    if record.get("tool_name") != "task" or record.get("status") == "error":
+        return []
+    result = tool_result_content(record.get("result"))
+    if not isinstance(result, dict) or not isinstance(result.get("artifacts"), list):
+        return []
+    artifacts = []
+    for artifact in result["artifacts"]:
+        if not isinstance(artifact, dict) or artifact.get("type") not in {"image", "file"}:
+            continue
+        metadata = artifact.get("metadata")
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("url"), str):
+            continue
+        if urlparse(metadata["url"]).scheme in {"http", "https"}:
+            artifacts.append(artifact)
+    return artifacts
 
 
 def file_artifacts_from_tool_trace(message: dict[str, Any]) -> list[dict[str, Any]]:

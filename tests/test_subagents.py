@@ -1,0 +1,388 @@
+import asyncio
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.utils.function_calling import convert_to_openai_tool
+from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import Field
+
+from app.agent import AgentClient
+from app.auth import get_current_user
+from app.business_store import business_store
+from app.config import Settings
+from app.main import create_app
+from app.runtime import AgentRuntime
+from app.schemas import CurrentUser
+from app.subagents import CONTROL_TOOLS, SubagentWorker
+
+
+class MemoryQueue:
+    def __init__(self):
+        self.rows = {}
+
+    def enqueue(self, scope, agent_name, instructions, max_pending):
+        task_id = f"sub_{len(self.rows) + 1}"
+        row = {**scope, "parent_run_id": scope.get("run_id"), "task_id": task_id, "agent_name": agent_name, "instructions": instructions,
+               "status": "pending", "result": "", "error": "", "todos": [], "usage": {}, "artifacts": []}
+        self.rows[task_id] = row
+        return deepcopy(row)
+
+    def claim(self, worker_id):
+        for row in self.rows.values():
+            if row["status"] == "pending":
+                row.update(status="running", worker_id=worker_id)
+                return deepcopy(row)
+
+    def heartbeat(self, worker_id):
+        return [deepcopy(row) for row in self.rows.values() if row.get("worker_id") == worker_id
+                and row["status"] in {"running", "cancelling"}]
+
+    def progress(self, task_id, worker_id, progress, todos, usage):
+        self.rows[task_id].update(progress=progress, todos=deepcopy(todos), usage=deepcopy(usage))
+
+    def finish(self, task_id, worker_id, status, result="", error="", usage=None, artifacts=None):
+        row = self.rows[task_id]
+        row.update(status="cancelled" if row["status"] == "cancelling" else status,
+                   result=result, error=error, usage=deepcopy(usage), artifacts=deepcopy(artifacts))
+
+    def get(self, user_id, thread_id, context_version, task_id):
+        row = self.rows.get(task_id)
+        if row and (row["user_id"], row["thread_id"], row["context_version"]) == (user_id, thread_id, context_version):
+            return deepcopy(row)
+
+    def list(self, user_id, thread_id, context_version):
+        return [deepcopy(row) for key in self.rows if (row := self.get(user_id, thread_id, context_version, key))]
+
+class ToolModel(FakeMessagesListChatModel):
+    offered: list = Field(default_factory=list)
+    received: list = Field(default_factory=list)
+
+    def bind_tools(self, tools, **kwargs):
+        self.offered.append({tool.name for tool in tools})
+        return self
+
+    def _generate(self, messages, *args, **kwargs):
+        self.received.append(list(messages))
+        return super()._generate(messages, *args, **kwargs)
+
+
+def settings(**overrides):
+    source = Settings()
+    return SimpleNamespace(**{**{key: getattr(source, key) for key in dir(source) if not key.startswith("_")},
+                              "agent_backend": "deepagents", "subagents_enabled": True, "max_tool_calls": 20,
+                              **overrides})
+
+
+SCOPE = {"user_id": "alice", "thread_id": "chat", "context_version": 1, "run_id": "parent",
+         "active_skill_ids": [], "role_prompt": "沿用角色约束"}
+
+
+def test_tool_identity_is_injected_and_never_model_supplied():
+    for tool in CONTROL_TOOLS:
+        schema = convert_to_openai_tool(tool)["function"]["parameters"]
+        assert not ({"user_id", "thread_id", "runtime", "active_skill_ids"} & schema["properties"].keys())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_parent_dispatches_parallel_tasks_waits_and_synthesizes(monkeypatch, stream):
+    queue = MemoryQueue()
+    monkeypatch.setattr("app.subagents.subagent_store", queue)
+    monkeypatch.setattr("app.subagents.get_settings", lambda: settings())
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    parent_model = ToolModel(responses=[
+        AIMessage(content="", tool_calls=[
+            {"name": "task", "args": {"subagent_type": "researcher", "description": "研究甲"}, "id": "a"},
+            {"name": "task", "args": {"subagent_type": "writer", "description": "撰写乙"}, "id": "b"},
+        ]),
+        AIMessage(content="汇总：甲与乙已完成"),
+    ])
+    parent_runtime = AgentRuntime(settings())
+    parent_runtime.checkpointer = InMemorySaver()
+    monkeypatch.setattr(parent_runtime, "create_model", lambda: parent_model)
+    monkeypatch.setattr("app.agent.runtime", parent_runtime)
+    started, peak = [], [0]
+
+    class ChildGraph:
+        async def astream(self, inputs, config, **kwargs):
+            started.append(inputs["messages"][-1]["content"])
+            peak[0] = max(peak[0], len(started))
+            while len(started) < 2:
+                await asyncio.sleep(0.01)
+            yield "updates", {"model": {"messages": [AIMessage(content="成果：" + inputs["messages"][-1]["content"])]}}
+
+    worker = SubagentWorker(settings(), queue, SimpleNamespace(get_subagent=lambda skills, name: ChildGraph()))
+
+    async def run():
+        worker.start()
+        try:
+            client = AgentClient(settings())
+            messages = [{"role": "system", "content": "沿用角色约束"}, {"role": "user", "content": "并行处理并汇总"}]
+            if stream:
+                async with asyncio.timeout(5):
+                    events = [event async for event in client.astream_events(messages, "alice", "chat", 1, [])]
+                result = {"message": "".join(event["text"] for event in events if event["type"] == "text"),
+                          "trace_messages": [event["message"] for event in events if event["type"] == "trace"]}
+            else:
+                result = await asyncio.wait_for(client.ainvoke(messages, "alice", "chat", 1, []), 5)
+            assert result["message"] == "汇总：甲与乙已完成"
+            callbacks = [m for m in result["trace_messages"] if m["role"] == "tool_callback"]
+            assert len(callbacks) == 2
+            collected = [message for message in parent_model.received[-1] if message.type == "tool"]
+            assert len(collected) == 2
+            assert {json.loads(message.content)["result"] for message in collected} == {"成果：研究甲", "成果：撰写乙"}
+            assert [message.text for message in parent_model.received[-1] if message.type == "human"] == ["并行处理并汇总"]
+            assert all(row["status"] == "completed" and row["result"].startswith("成果") for row in queue.rows.values())
+        finally:
+            await worker.stop()
+
+    asyncio.run(run())
+    assert peak[0] == 2
+    assert all("task" in tools and "start_async_task" not in tools for tools in parent_model.offered)
+    assert {row["tool_call_id"] for row in queue.rows.values()} == {"a", "b"}
+    assert all(row["active_skill_ids"] == [] and row["role_prompt"] == "沿用角色约束" for row in queue.rows.values())
+
+
+def test_worker_stops_invalidated_task_while_other_task_completes():
+    queue = MemoryQueue()
+    first = queue.enqueue(SCOPE, "researcher", "过期上下文任务", 32)
+    queue.enqueue(SCOPE, "writer", "继续我", 32)
+
+    class ChildGraph:
+        async def astream(self, inputs, config, **kwargs):
+            if inputs["messages"][-1]["content"] == "过期上下文任务":
+                await asyncio.sleep(10)
+            yield "updates", {"model": {"messages": [AIMessage(content="另一个任务完成")]}}
+
+    worker = SubagentWorker(settings(subagent_concurrency=2), queue, SimpleNamespace(get_subagent=lambda skills, name: ChildGraph()))
+
+    async def run():
+        worker.start()
+        try:
+            async with asyncio.timeout(3):
+                while queue.rows[first["task_id"]]["status"] != "running":
+                    await asyncio.sleep(0.01)
+                queue.rows[first["task_id"]]["status"] = "cancelling"
+                while queue.rows[first["task_id"]]["status"] != "cancelled":
+                    await asyncio.sleep(0.01)
+            assert queue.rows["sub_2"]["status"] == "completed"
+            assert queue.rows["sub_1"]["result"] == ""
+        finally:
+            await worker.stop()
+
+    asyncio.run(run())
+
+
+def test_native_task_context_invalidation_returns_terminal_result_to_parent(monkeypatch):
+    queue = MemoryQueue()
+    monkeypatch.setattr("app.subagents.subagent_store", queue)
+    monkeypatch.setattr("app.subagents.get_settings", lambda: settings())
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    model = ToolModel(responses=[
+        AIMessage(content="", tool_calls=[{"name": "task", "args": {
+            "subagent_type": "writer", "description": "旧上下文任务"}, "id": "stale-context"}]),
+        AIMessage(content="旧上下文任务已停止"),
+    ])
+    runtime = AgentRuntime(settings())
+    runtime.checkpointer = InMemorySaver()
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.agent.runtime", runtime)
+
+    class SlowGraph:
+        async def astream(self, *args, **kwargs):
+            await asyncio.sleep(10)
+            yield "updates", {"model": {"messages": [AIMessage(content="不应出现")]}}
+
+    worker = SubagentWorker(settings(), queue, SimpleNamespace(get_subagent=lambda skills, name: SlowGraph()))
+
+    async def run():
+        worker.start()
+        try:
+            async with asyncio.timeout(5):
+                parent = asyncio.create_task(AgentClient(settings()).ainvoke(
+                    [{"role": "user", "content": "执行任务"}], "alice", "chat", 1, []))
+                while not queue.rows or queue.rows["sub_1"]["status"] != "running":
+                    await asyncio.sleep(0.01)
+                queue.rows["sub_1"]["status"] = "cancelling"
+                result = await parent
+                assert result["message"] == "旧上下文任务已停止"
+                returned = next(message for message in model.received[-1] if message.type == "tool")
+                assert json.loads(returned.content)["status"] == "cancelled"
+        finally:
+            await worker.stop()
+
+    asyncio.run(run())
+
+
+def test_dependent_native_tasks_start_after_previous_result_returns(monkeypatch):
+    queue = MemoryQueue()
+    monkeypatch.setattr("app.subagents.subagent_store", queue)
+    monkeypatch.setattr("app.subagents.get_settings", lambda: settings())
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    model = ToolModel(responses=[
+        AIMessage(content="", tool_calls=[{"name": "task", "args": {"subagent_type": "writer", "description": "写作"}, "id": "draft"}]),
+        AIMessage(content="", tool_calls=[{"name": "task", "args": {"subagent_type": "reviewer", "description": "检查实际草稿：成稿"}, "id": "review"}]),
+        AIMessage(content="完整成稿与评审已汇总"),
+    ])
+    runtime = AgentRuntime(settings())
+    runtime.checkpointer = InMemorySaver()
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.agent.runtime", runtime)
+    order = []
+
+    class Graph:
+        def __init__(self, name):
+            self.name = name
+
+        async def astream(self, inputs, *args, **kwargs):
+            order.append(self.name)
+            if self.name == "reviewer":
+                assert queue.rows["sub_1"]["status"] == "completed"
+                assert "成稿" in inputs["messages"][-1]["content"]
+            yield "updates", {"model": {"messages": [AIMessage(content="成稿" if self.name == "writer" else "检查通过")]}}
+
+    worker = SubagentWorker(settings(), queue, SimpleNamespace(get_subagent=lambda skills, name: Graph(name)))
+
+    async def run():
+        worker.start()
+        try:
+            result = await asyncio.wait_for(AgentClient(settings()).ainvoke(
+                [{"role": "user", "content": "创作并检查剧本"}], "alice", "chat", 1, []), 5)
+            assert result["message"] == "完整成稿与评审已汇总"
+        finally:
+            await worker.stop()
+
+    asyncio.run(run())
+    assert order == ["writer", "reviewer"]
+
+
+def test_worker_reports_timeout_and_preserves_progress():
+    queue = MemoryQueue()
+    row = queue.enqueue(SCOPE, "writer", "慢任务", 32)
+    queue.claim("worker")
+
+    class SlowGraph:
+        async def astream(self, *args, **kwargs):
+            yield "updates", {"tools": {"todos": [{"content": "正在写作", "status": "in_progress"}]}}
+            await asyncio.sleep(5)
+
+    worker = SubagentWorker(settings(subagent_timeout_seconds=0.05), queue,
+                            SimpleNamespace(get_subagent=lambda skills, name: SlowGraph()))
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    assert queue.rows[row["task_id"]]["status"] == "failed"
+    assert queue.rows[row["task_id"]]["error"] == "子任务执行超时"
+    assert queue.rows[row["task_id"]]["todos"][0]["status"] == "in_progress"
+
+
+def test_child_graph_uses_async_native_deepagents_without_recursive_delegation(monkeypatch):
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    model = ToolModel(responses=[AIMessage(content="原生子 agent 成果")])
+    runtime = AgentRuntime(settings())
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    graph = runtime.get_subagent([])
+
+    async def run():
+        result = await graph.ainvoke({"messages": [{"role": "system", "content": "角色"}, {"role": "user", "content": "任务"}]})
+        assert result["messages"][-1].content == "原生子 agent 成果"
+
+    asyncio.run(run())
+    assert all("task" not in tools and "start_async_task" not in tools for tools in model.offered)
+
+
+@pytest.mark.parametrize("agent_name", ["researcher", "reviewer", "writer"])
+def test_child_tool_sets_follow_role_and_selected_skills(monkeypatch, agent_name):
+    def bocha_search(query: str) -> str:
+        """Read-only search."""
+        return "source"
+
+    def generate_image(prompt: str) -> str:
+        """Generate an image."""
+        return "image"
+
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [bocha_search, generate_image])
+    model = ToolModel(responses=[AIMessage(content="完成")])
+    runtime = AgentRuntime(settings())
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    graph = runtime.get_subagent([], agent_name)
+    asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "执行任务"}]}))
+    offered = model.offered[-1]
+    assert "task" not in offered and "bocha_search" in offered
+    if agent_name == "writer":
+        assert "generate_image" in offered
+    else:
+        assert not {"generate_image", "write_file", "edit_file", "execute"} & offered
+
+
+def test_invalid_delegation_is_returned_to_parent_as_recoverable_tool_error(monkeypatch):
+    monkeypatch.setattr("app.subagents.get_settings", lambda: settings())
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    model = ToolModel(responses=[
+        AIMessage(content="", tool_calls=[{"name": "task", "args": {
+            "subagent_type": "missing", "description": "任务"}, "id": "invalid"}]),
+        AIMessage(content="分派未成功，可以更换执行类型"),
+    ])
+    runtime = AgentRuntime(settings())
+    runtime.checkpointer = InMemorySaver()
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.agent.runtime", runtime)
+    result = asyncio.run(AgentClient(settings()).ainvoke([{"role": "user", "content": "任务"}], "alice", "chat", 1, []))
+    assert result["message"] == "分派未成功，可以更换执行类型"
+    callback = next(m for m in result["trace_messages"] if m["role"] == "tool_callback")
+    assert "does not exist" in callback["content"][0]["result"]["content"]
+
+
+@pytest.fixture
+def api_client(monkeypatch):
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: CurrentUser(user_id="alice", username="alice", access_level=1, is_admin=False)
+    monkeypatch.setattr(business_store, "start_api_request_log", lambda **kwargs: None)
+    monkeypatch.setattr(business_store, "complete_api_request_log", lambda **kwargs: None)
+    client = TestClient(app)
+    yield client
+    client.close()
+
+
+def test_api_scopes_tasks_to_authenticated_thread_and_context(api_client, monkeypatch):
+    queue = MemoryQueue()
+    queue.enqueue(SCOPE, "writer", "我的任务", 32)
+    queue.enqueue({**SCOPE, "user_id": "bob"}, "writer", "别人的任务", 32)
+    queue.enqueue({**SCOPE, "context_version": 2}, "writer", "另一个上下文", 32)
+    monkeypatch.setattr("app.api.subagents.subagent_store", queue)
+    monkeypatch.setattr(business_store, "get_thread", lambda user, thread: {"context_version": 1} if (user, thread) == ("alice", "chat") else None)
+    response = api_client.get("/v1/threads/chat/subtasks")
+    assert response.status_code == 200
+    tasks = response.json()["tasks"]
+    assert [task["instructions"] for task in tasks] == ["我的任务"]
+    assert not ({"user_id", "role_prompt", "active_skill_ids", "worker_id"} & tasks[0].keys())
+    assert api_client.get("/v1/threads/other/subtasks").status_code == 404
+    assert api_client.post("/v1/threads/chat/subtasks", json={"instructions": "任务", "user_id": "bob"}).status_code == 405
+
+
+def test_api_requires_authentication():
+    client = TestClient(create_app())
+    try:
+        assert client.get("/v1/subagents").status_code == 401
+        assert client.get("/v1/threads/chat/subtasks").status_code == 401
+    finally:
+        client.close()
+
+
+def test_task_api_is_read_only_and_cancellation_tool_is_not_exposed(api_client, monkeypatch):
+    queue = MemoryQueue()
+    monkeypatch.setattr("app.api.subagents.subagent_store", queue)
+    monkeypatch.setattr("app.subagents.subagent_store", queue)
+    monkeypatch.setattr("app.subagents.get_settings", lambda: settings())
+    monkeypatch.setattr(business_store, "get_thread", lambda *args: {
+        "context_version": 1, "agent_prompt": "用户设定的角色", "active_skill_ids": ["ppt-generation"],
+    })
+    assert api_client.post("/v1/threads/chat/subtasks", json={"instructions": "手动任务"}).status_code == 405
+    task = queue.enqueue(SCOPE, "writer", "自动分派的任务", 32)
+    assert api_client.post(f'/v1/threads/chat/subtasks/{task["task_id"]}/cancel').status_code == 404
+    assert queue.get("alice", "chat", 1, task["task_id"])["status"] == "pending"
+    assert api_client.post("/v1/threads/chat/subtasks/missing/cancel").status_code == 404
+    assert "cancel_subagent_task" not in {tool.name for tool in CONTROL_TOOLS}
