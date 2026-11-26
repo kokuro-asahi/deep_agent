@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 TERMINAL = {"completed", "failed", "cancelled"}
 PUBLIC_FIELDS = (
     "task_id", "thread_id", "parent_run_id", "tool_call_id", "context_version", "agent_name", "instructions",
-    "status", "progress", "result", "error", "todos", "usage", "artifacts",
+    "status", "progress", "result", "error", "todos", "usage", "artifacts", "files",
     "created_at", "updated_at", "completed_at",
 )
 
@@ -49,6 +49,8 @@ def setup_subagents(conn) -> None:
         )
     """)
     conn.execute("ALTER TABLE agent_subtasks ADD COLUMN IF NOT EXISTS tool_call_id TEXT")
+    conn.execute("ALTER TABLE agent_subtasks ADD COLUMN IF NOT EXISTS sandbox_worker_id TEXT")
+    conn.execute("ALTER TABLE agent_subtasks ADD COLUMN IF NOT EXISTS files JSONB NOT NULL DEFAULT '[]'::jsonb")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_subtasks_call ON agent_subtasks (user_id, thread_id, context_version, parent_run_id, tool_call_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_subtasks_thread ON agent_subtasks (user_id, thread_id, context_version, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_subtasks_queue ON agent_subtasks (status, created_at)")
@@ -85,11 +87,13 @@ class SubagentStore:
                 raise ValueError("后台子任务已达上限，请等待已有任务完成")
             row = conn.execute("""
                 INSERT INTO agent_subtasks (task_id, user_id, thread_id, parent_run_id, tool_call_id, context_version,
-                    agent_name, instructions, role_prompt, active_skill_ids, status)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'pending') RETURNING *
+                    agent_name, instructions, role_prompt, active_skill_ids, sandbox_worker_id, lease_until, status)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                    CASE WHEN %s::text IS NOT NULL THEN now()+interval '30 seconds' END,'pending') RETURNING *
             """, (f"sub_{uuid4().hex}", scope["user_id"], scope["thread_id"], scope.get("run_id"),
                   scope.get("tool_call_id"), scope["context_version"], agent_name, instructions, scope.get("role_prompt", ""),
-                  Jsonb(scope.get("active_skill_ids", [])))).fetchone()
+                  Jsonb(scope.get("active_skill_ids", [])), scope.get("sandbox_worker_id"),
+                  scope.get("sandbox_worker_id"))).fetchone()
             conn.commit()
             return row
 
@@ -122,17 +126,29 @@ class SubagentStore:
                     error='执行进程中断，任务未完成', progress='执行已中断', completed_at=now(), updated_at=now()
                 WHERE status IN ('running','cancelling') AND lease_until < now()
             """)
+            conn.execute("""
+                UPDATE agent_subtasks s SET status='failed', error='父运行已结束，沙箱任务未执行',
+                    progress='执行已中断', completed_at=now(), updated_at=now()
+                WHERE status='pending' AND sandbox_worker_id IS NOT NULL AND (lease_until < now() OR NOT EXISTS (
+                    SELECT 1 FROM agent_session_runs r WHERE r.user_id=s.user_id
+                    AND r.thread_id=s.thread_id AND r.run_id=s.parent_run_id))
+            """)
             row = conn.execute("""
                 UPDATE agent_subtasks SET status='running', progress='正在执行', worker_id=%s,
                     lease_until=now()+interval '30 seconds', updated_at=now()
                 WHERE task_id=(SELECT task_id FROM agent_subtasks WHERE status='pending'
+                    AND (sandbox_worker_id IS NULL OR sandbox_worker_id=%s)
                     ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *
-            """, (worker_id,)).fetchone()
+            """, (worker_id, worker_id)).fetchone()
             conn.commit()
             return row
 
     def heartbeat(self, worker_id: str) -> list[dict]:
         with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_subtasks SET lease_until=now()+interval '30 seconds'
+                WHERE status='pending' AND sandbox_worker_id=%s AND lease_until>now()
+            """, (worker_id,))
             conn.execute("""
                 UPDATE agent_subtasks s SET status='cancelling', progress='会话已重置或账号已停用，正在停止', updated_at=now()
                 WHERE worker_id=%s AND status='running' AND NOT EXISTS (
@@ -156,17 +172,55 @@ class SubagentStore:
             conn.commit()
 
     def finish(self, task_id: str, worker_id: str, status: str, result: str = "", error: str = "",
-               usage: dict | None = None, artifacts: list | None = None) -> None:
+               usage: dict | None = None, artifacts: list | None = None, files: list | None = None) -> None:
         with self.connection() as conn:
             conn.execute("""
                 UPDATE agent_subtasks SET status=CASE WHEN status='cancelling' THEN 'cancelled' ELSE %s END,
                     progress=CASE WHEN status='cancelling' THEN '已取消' ELSE %s END,
                     result=CASE WHEN status='cancelling' THEN '' ELSE %s END,
                     error=CASE WHEN status='cancelling' THEN '' ELSE %s END,
-                    usage=%s, artifacts=%s, completed_at=now(), updated_at=now()
+                    usage=%s, artifacts=%s, files=CASE WHEN status='cancelling' THEN '[]'::jsonb ELSE %s END,
+                    completed_at=now(), updated_at=now()
                 WHERE task_id=%s AND worker_id=%s AND status IN ('running','cancelling')
             """, (status, {"completed": "已完成", "failed": "执行失败", "cancelled": "已取消"}[status],
-                  result, error, Jsonb(usage or {}), Jsonb(artifacts or []), task_id, worker_id))
+                  result, error, Jsonb(usage or {}), Jsonb(artifacts or []), Jsonb(files or []), task_id, worker_id))
+            conn.commit()
+
+    def check_workspace_access(self, scope: dict) -> None:
+        with self.connection() as conn:
+            row = conn.execute("""
+                SELECT s.task_id FROM agent_subtasks s
+                JOIN agent_threads t ON t.user_id=s.user_id AND t.thread_id=s.thread_id
+                JOIN app_users u ON u.user_id=s.user_id
+                WHERE s.task_id=%s AND s.user_id=%s AND s.thread_id=%s AND s.context_version=%s
+                AND s.parent_run_id=%s AND s.worker_id=%s AND s.sandbox_worker_id=%s
+                AND s.status='running' AND s.lease_until>now()
+                AND t.context_version=s.context_version AND u.is_active
+            """, (scope["task_id"], scope["user_id"], scope["thread_id"], scope["context_version"],
+                  scope["run_id"], scope["worker_id"], scope["worker_id"])).fetchone()
+            if not row:
+                raise PermissionError("子任务已停止、上下文已失效或无权访问该沙箱")
+
+    def stop_sandbox_parent(self, run_id: str, worker_id: str) -> None:
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_subtasks SET
+                    status=CASE WHEN status='pending' THEN 'cancelled' ELSE 'cancelling' END,
+                    progress='父运行已结束，正在停止', updated_at=now(),
+                    completed_at=CASE WHEN status='pending' THEN now() ELSE completed_at END
+                WHERE parent_run_id=%s AND sandbox_worker_id=%s AND status IN ('pending','running')
+            """, (run_id, worker_id))
+            conn.commit()
+
+    def finish_sandbox_parent(self, run_id: str, worker_id: str) -> None:
+        # A task cancelled before its coroutine starts cannot run execute's
+        # exception handler. Finalize those rows after all local work drains.
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_subtasks SET status='cancelled', progress='已取消', result='', error='',
+                    files='[]'::jsonb, completed_at=now(), updated_at=now()
+                WHERE parent_run_id=%s AND sandbox_worker_id=%s AND status='cancelling'
+            """, (run_id, worker_id))
             conn.commit()
 
 

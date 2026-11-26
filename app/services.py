@@ -1,19 +1,20 @@
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from asyncio import to_thread
 from time import perf_counter
 from typing import Any
-from uuid import uuid4
 
 from app.agent import AgentClient
+from app.attachments import import_attachments, needs_import, stored_content
 from app.business_store import business_store
 from app.config import get_settings
+from app.document_parsing import is_pdf, parse_pdf_attachments, parsing_enabled
 from app.errors import classify_run_error, preflight_image_downloads, raise_thread_not_found
 from app.model_messages import model_messages
 from app.model_guard import ModelDisclosureGuard
 from app.observability import current_request_id, duration_ms, log_agent_event, run_context
 from app.runtime import runtime
 from app.schemas import (
-    ContextResetResponse,
     RunRequest,
     RunResponse,
     ThreadMessagesResponse,
@@ -30,6 +31,67 @@ class RunService:
         settings = get_settings()
         self.agent = AgentClient(settings)
         self.model_guard = ModelDisclosureGuard(settings)
+        self._run_guard = None
+        self._stream_initial = None
+
+    async def prepare_run(self, request: RunRequest):
+        """Reserve the Session before an SSE response sends its headers."""
+        if self._run_guard is not None:
+            return self._run_guard
+        from app.run_guard import RunGuard
+        from app.agent import join_thread
+
+        thread = await to_thread(business_store.get_or_create_thread, request.user_id,
+                                 request.thread_id, request.agent_role, request.agent_prompt,
+                                 request.active_skill_ids)
+        if not thread:
+            raise_thread_not_found()
+        guard = RunGuard(business_store, request.user_id, thread["thread_id"])
+        try:
+            await join_thread(guard.open)
+            guard.thread = thread
+            manager = runtime.get_sandbox_manager()
+            if manager:
+                await join_thread(manager.recover_interrupted, guard)
+            await guard.start_heartbeat(manager)
+            self._run_guard = guard
+            return guard
+        except BaseException:
+            await to_thread(guard.close, False)
+            raise
+
+    async def finish_run(self):
+        if self._run_guard is not None:
+            from app.subagents import subagent_worker
+            try:
+                await subagent_worker.finish_parent(self._run_guard.run_id)
+            finally:
+                await self._run_guard.finish(runtime.get_sandbox_manager())
+
+    async def sync_sandbox(self):
+        guard = self._run_guard
+        if guard is not None:
+            await to_thread(guard.check)
+            manager = runtime.get_sandbox_manager()
+            if manager and guard.used_sandbox:
+                from app.agent import join_thread
+                await join_thread(manager.finish_run, guard)
+
+    async def prepare_attachments(self, content, request, thread_id, sequence, active_skill_ids):
+        settings = get_settings()
+        if not any(needs_import(block, settings) for block in content):
+            return content
+        from app.agent import join_thread
+        from app.sandbox.backend import selected_skills_backend
+
+        _, skill_files = selected_skills_backend(settings, tuple(active_skill_ids))
+        content = await join_thread(import_attachments, settings, runtime.get_sandbox_manager(),
+                                    self._run_guard.scope, content, skill_files)
+        # Replace the initial source descriptors with durable, owned workspace links.
+        await _db_event("save_user_message", business_store.save_message,
+                        self._run_guard.run_id, request.user_id, thread_id, sequence,
+                        "user", stored_content(content), 0, input_summary=_content_summary(content))
+        return content
 
     async def validate_thread_exists(self, request: RunRequest) -> None:
         if not request.thread_id:
@@ -37,6 +99,31 @@ class RunService:
         thread = await to_thread(business_store.get_thread, request.user_id, request.thread_id)
         if not thread:
             raise_thread_not_found()
+
+    async def prepare_documents(self, content, request, thread_id, sequence, active_skill_ids):
+        settings = get_settings()
+        if not parsing_enabled(settings) or not any(is_pdf(block) for block in content):
+            return content
+        from app.agent import join_thread
+        from app.sandbox.backend import selected_skills_backend
+
+        async def save(value):
+            await _db_event("save_user_message", business_store.save_message,
+                            self._run_guard.run_id, request.user_id, thread_id, sequence,
+                            "user", stored_content(value), 0, input_summary=_content_summary(value))
+
+        await save(_pdf_status(content, "processing"))
+        _, skill_files = selected_skills_backend(settings, tuple(active_skill_ids))
+        try:
+            content = await join_thread(parse_pdf_attachments, settings, runtime.get_sandbox_manager(),
+                                        self._run_guard.scope, content, skill_files)
+        except Exception as exc:
+            from app.errors import AppError
+            message = exc.message if isinstance(exc, AppError) else "PDF 解析失败，请重试"
+            await save(_pdf_status(content, "failed", message))
+            raise
+        await save(content)
+        return content
 
     async def users(self, limit: int) -> UserListResponse:
         users = await to_thread(business_store.list_users, limit)
@@ -47,22 +134,20 @@ class RunService:
         return UserThreadsResponse(user_id=user_id, threads=threads)
 
     async def run_json(self, request: RunRequest) -> RunResponse:
-        thread = await to_thread(
-            business_store.get_or_create_thread,
-            request.user_id,
-            request.thread_id,
-            request.agent_role,
-            request.agent_prompt,
-            request.active_skill_ids,
-        )
-        if not thread:
-            raise_thread_not_found()
+        await self.prepare_run(request)
+        try:
+            return await self._run_json(request)
+        finally:
+            await self.finish_run()
+
+    async def _run_json(self, request: RunRequest) -> RunResponse:
+        thread = self._run_guard.thread
         thread_id = thread["thread_id"]
         context_version = int(thread["context_version"])
         agent_role = thread.get("agent_role")
         agent_prompt = thread.get("agent_prompt")
         active_skill_ids = list(thread.get("active_skill_ids") or [])
-        run_id = f"run_{uuid4().hex}"
+        run_id = self._run_guard.run_id
         content = _content(request)
         await _attach_request_context(run_id, request.user_id, thread_id)
         with run_context(
@@ -94,7 +179,7 @@ class RunService:
                 thread_id,
                 sequence,
                 "user",
-                content,
+                stored_content(content),
                 0,
                 input_summary=_content_summary(content),
             )
@@ -104,6 +189,8 @@ class RunService:
                 user_id=request.user_id,
                 thread_id=thread_id,
             ):
+                content = await self.prepare_attachments(content, request, thread_id, sequence, active_skill_ids)
+                content = await self.prepare_documents(content, request, thread_id, sequence, active_skill_ids)
                 await to_thread(preflight_image_downloads, content)
                 guard_result = await _model_guard_event(
                     self.model_guard.check,
@@ -140,6 +227,7 @@ class RunService:
                         1000,
                         input_summary={"text_length": len(message), "blocked_by_model_guard": True},
                     )
+                    await self.sync_sandbox()
                     await _db_event(
                         "complete_run",
                         business_store.complete_run,
@@ -202,6 +290,7 @@ class RunService:
                     1000,
                     input_summary={"text_length": len(result["message"]), "artifact_count": len(artifacts)},
                 )
+                await self.sync_sandbox()
                 await _db_event(
                     "complete_run",
                     business_store.complete_run,
@@ -255,22 +344,20 @@ class RunService:
             )
 
     async def run_stream(self, request: RunRequest) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        thread = await to_thread(
-            business_store.get_or_create_thread,
-            request.user_id,
-            request.thread_id,
-            request.agent_role,
-            request.agent_prompt,
-            request.active_skill_ids,
-        )
-        if not thread:
-            raise_thread_not_found()
-        run_id = f"run_{uuid4().hex}"
+        await self.prepare_run(request)
+        try:
+            async with aclosing(self._run_stream(request)) as stream:
+                async for event in stream:
+                    yield event
+        finally:
+            await self.finish_run()
+
+    async def initialize_stream(self, request: RunRequest):
+        if self._stream_initial is not None:
+            return self._stream_initial
+        thread = self._run_guard.thread
+        run_id = self._run_guard.run_id
         thread_id = thread["thread_id"]
-        context_version = int(thread["context_version"])
-        agent_role = thread.get("agent_role")
-        agent_prompt = thread.get("agent_prompt")
-        active_skill_ids = list(thread.get("active_skill_ids") or [])
         content = _content(request)
         await _attach_request_context(run_id, request.user_id, thread_id)
         with run_context(
@@ -302,10 +389,22 @@ class RunService:
                 thread_id,
                 sequence,
                 "user",
-                content,
+                stored_content(content),
                 0,
                 input_summary=_content_summary(content),
             )
+
+        self._stream_initial = (thread, sequence, content)
+        return self._stream_initial
+
+    async def _run_stream(self, request: RunRequest) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        thread, sequence, content = await self.initialize_stream(request)
+        run_id = self._run_guard.run_id
+        thread_id = thread["thread_id"]
+        context_version = int(thread["context_version"])
+        agent_role = thread.get("agent_role")
+        agent_prompt = thread.get("agent_prompt")
+        active_skill_ids = list(thread.get("active_skill_ids") or [])
 
         yield "run.started", {"run_id": run_id, "user_id": request.user_id, "thread_id": thread_id, "status": "running"}
 
@@ -320,6 +419,24 @@ class RunService:
                 user_id=request.user_id,
                 thread_id=thread_id,
             ):
+                content = await self.prepare_attachments(content, request, thread_id, sequence, active_skill_ids)
+                attachments = [block for block in stored_content(content) if block.get("attachment_id")]
+                if attachments:
+                    yield "attachments.imported", {"run_id": run_id, "thread_id": thread_id,
+                                                    "attachments": attachments}
+                if parsing_enabled(get_settings()) and any(is_pdf(block) for block in content):
+                    yield "attachments.parsing", {"run_id": run_id, "thread_id": thread_id,
+                        "attachments": [b for b in _pdf_status(content, "processing") if is_pdf(b)]}
+                    try:
+                        content = await self.prepare_documents(content, request, thread_id, sequence, active_skill_ids)
+                    except Exception as exc:
+                        from app.errors import AppError
+                        message = exc.message if isinstance(exc, AppError) else "PDF 解析失败，请重试"
+                        yield "attachments.parse_failed", {"run_id": run_id, "thread_id": thread_id,
+                            "attachments": [b for b in _pdf_status(content, "failed", message) if is_pdf(b)]}
+                        raise
+                    yield "attachments.parsed", {"run_id": run_id, "thread_id": thread_id,
+                        "attachments": [b for b in stored_content(content) if is_pdf(b)]}
                 await to_thread(preflight_image_downloads, content)
                 guard_result = await _model_guard_event(
                     self.model_guard.check,
@@ -358,6 +475,7 @@ class RunService:
                         1000,
                         input_summary={"text_length": len(message), "blocked_by_model_guard": True},
                     )
+                    await self.sync_sandbox()
                     await _db_event(
                         "complete_run",
                         business_store.complete_run,
@@ -395,36 +513,37 @@ class RunService:
                     },
                 )
                 try:
-                    async for event in self.agent.astream_events(
+                    async with aclosing(self.agent.astream_events(
                         model_messages(agent_role, agent_prompt, content),
                         request.user_id,
                         thread_id,
                         context_version,
                         active_skill_ids,
-                    ):
-                        if event["type"] == "text":
-                            text = event["text"]
-                            chunks.append(text)
-                            yield "message.delta", {"run_id": run_id, "text": text}
-                        elif event["type"] == "trace":
-                            trace_messages.append(event["message"])
-                            tool_event = tool_trace_sse_event(run_id, event["message"])
-                            if tool_event:
-                                yield tool_event
-                            for artifact in artifacts_from_tool_trace(event["message"]):
-                                artifacts.append(artifact)
-                                yield "artifact.created", {
-                                    "run_id": run_id,
-                                    "tool_call_id": _tool_call_id(event["message"]),
-                                    "artifact": artifact,
-                                }
-                        elif event["type"] == "plan":
-                            todos = event["todos"]
-                            yield "plan.updated", {"run_id": run_id, "thread_id": thread_id, "todos": todos}
-                        elif event["type"] == "usage":
-                            add_usage(usage, event["usage"])
-                        elif event["type"] == "usage_total":
-                            usage = event["usage"]
+                    )) as agent_events:
+                        async for event in agent_events:
+                            if event["type"] == "text":
+                                text = event["text"]
+                                chunks.append(text)
+                                yield "message.delta", {"run_id": run_id, "text": text}
+                            elif event["type"] == "trace":
+                                trace_messages.append(event["message"])
+                                tool_event = tool_trace_sse_event(run_id, event["message"])
+                                if tool_event:
+                                    yield tool_event
+                                for artifact in artifacts_from_tool_trace(event["message"]):
+                                    artifacts.append(artifact)
+                                    yield "artifact.created", {
+                                        "run_id": run_id,
+                                        "tool_call_id": _tool_call_id(event["message"]),
+                                        "artifact": artifact,
+                                    }
+                            elif event["type"] == "plan":
+                                todos = event["todos"]
+                                yield "plan.updated", {"run_id": run_id, "thread_id": thread_id, "todos": todos}
+                            elif event["type"] == "usage":
+                                add_usage(usage, event["usage"])
+                            elif event["type"] == "usage_total":
+                                usage = event["usage"]
                 except Exception as exc:
                     log_agent_event(
                         event_type="model",
@@ -475,6 +594,7 @@ class RunService:
                     1000,
                     input_summary={"text_length": len(message), "artifact_count": len(artifacts)},
                 )
+                await self.sync_sandbox()
                 await _db_event(
                     "complete_run",
                     business_store.complete_run,
@@ -523,23 +643,15 @@ class RunService:
                 "todos": todos,
             }
 
-    async def reset_context(self, user_id: str, thread_id: str) -> ContextResetResponse:
-        thread = await to_thread(business_store.reset_context, user_id, thread_id)
-        if not thread:
-            raise_thread_not_found()
-        return ContextResetResponse(
-            user_id=user_id,
-            thread_id=thread_id,
-            context_start_sequence=thread["last_sequence"] + 1,
-        )
-
     async def messages(self, user_id: str, thread_id: str, page: int, page_size: int) -> ThreadMessagesResponse:
         thread = await to_thread(business_store.get_thread, user_id, thread_id)
         if not thread:
             raise_thread_not_found()
         rows, total = await to_thread(business_store.paged_conversations, user_id, thread_id, page, page_size)
         todos = await to_thread(runtime.get_todos, user_id, thread_id, int(thread["context_version"]))
-        run_status = await to_thread(business_store.latest_run_status, user_id, thread_id)
+        from app.run_events import run_event_store
+        latest = await to_thread(run_event_store.latest_run, user_id, thread_id)
+        run_status = latest["status"] if latest else None
         pages = (total + page_size - 1) // page_size if total else 0
         return ThreadMessagesResponse(
             user_id=user_id,
@@ -552,7 +664,13 @@ class RunService:
             messages=rows,
             todos=todos,
             run_status=run_status,
+            active_run_id=latest["run_id"] if latest and run_status == "running" else None,
         )
+
+
+def _pdf_status(content, status, error=None):
+    return [{**block, "parsed_document": {"status": status, **({"error": error} if error else {})}}
+            if is_pdf(block) else block for block in stored_content(content)]
 
 
 def _content(request: RunRequest) -> list[dict[str, Any]]:

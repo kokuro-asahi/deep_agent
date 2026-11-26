@@ -399,6 +399,45 @@ def test_bocha_stream_tool_call_waits_for_arguments():
     ]
 
 
+def test_stream_tool_arguments_without_repeated_call_id_are_preserved():
+    from app.agent import _tool_call_record_from_chunks
+
+    chunks = {}
+    start = SimpleNamespace(id="message-1", tool_calls=[
+        {"id": "read-1", "name": "read_file", "args": {}}], tool_call_chunks=[
+        {"id": "read-1", "index": 0, "name": "read_file", "args": ""}])
+    assert _extract_stream_tool_calls(start, chunks) == []
+    partial = SimpleNamespace(id="message-1", tool_calls=[], tool_call_chunks=[
+        {"id": None, "index": 0, "name": None, "args": '{"file_path":"/workspace/parsed/'}])
+    assert _extract_stream_tool_calls(partial, chunks) == []
+    final = SimpleNamespace(id="message-1", tool_calls=[], tool_call_chunks=[
+        {"id": None, "index": 0, "name": None, "args": 'document.md","offset":0}'}])
+    expected = dict(type="tool_call", tool_call_id="read-1", tool_name="read_file",
+                    arguments=dict(file_path="/workspace/parsed/document.md", offset=0))
+    assert _extract_stream_tool_calls(final, chunks) == [expected]
+    assert _tool_call_record_from_chunks(chunks, "read-1") == expected
+
+
+def test_stream_tool_indices_are_scoped_to_messages_and_calls():
+    from app.agent import _tool_call_record_from_chunks
+
+    chunks = {}
+    for message_id, call_id, path in [
+        ("message-1", "read-1", "/workspace/parsed/one.md"),
+        ("message-2", "read-2", "/workspace/parsed/two.md"),
+    ]:
+        start = SimpleNamespace(id=message_id, tool_calls=[], tool_call_chunks=[
+            {"id": call_id, "index": 0, "name": "read_file", "args": ""}])
+        assert _extract_stream_tool_calls(start, chunks) == []
+        end = SimpleNamespace(id=message_id, tool_calls=[], tool_call_chunks=[
+            {"id": None, "index": 0, "name": None, "args": json.dumps(dict(file_path=path))}])
+        records = _extract_stream_tool_calls(end, chunks)
+        assert records[0]["tool_call_id"] == call_id
+        assert records[0]["arguments"]["file_path"] == path
+    assert _tool_call_record_from_chunks(chunks, "read-1")["arguments"]["file_path"].endswith("one.md")
+    assert _tool_call_record_from_chunks(chunks, "read-2")["arguments"]["file_path"].endswith("two.md")
+
+
 def test_stream_text_excludes_reasoning_blocks():
     message = type(
         "AIMessageChunk",
@@ -550,7 +589,7 @@ def test_image_tool_is_registered_only_when_enabled(monkeypatch):
 
 
 def test_image_tool_exposes_only_the_provider_independent_contract():
-    assert tuple(inspect.signature(agent_tools.generate_image).parameters) == ("prompt", "n")
+    assert tuple(inspect.signature(agent_tools.generate_image).parameters) == ("prompt", "n", "reference_images")
 
 
 def test_bocha_result_is_normalized_for_agent_output():

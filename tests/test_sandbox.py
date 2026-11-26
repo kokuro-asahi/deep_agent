@@ -1,0 +1,250 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+import threading
+from types import SimpleNamespace
+
+import pytest
+from deepagents.backends.protocol import SandboxBackendProtocol
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
+from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import Field
+
+from app.errors import AppError
+from app.runtime import AgentRuntime
+from app.sandbox.backend import TencentSandboxBackend, selected_skills_backend
+from app.sandbox.provider import SandboxMissing, TencentProvider
+from sandbox_helpers import sandbox, settings
+
+
+def test_session_reuse_renewal_expiry_and_cos_identity(sandbox):
+    a = dict(user_id="alice", thread_id="chat", run_id="run1")
+    with sandbox.manager.operation(a) as first:
+        first.files.write("/workspace/result.txt", b"persistent")
+    row = sandbox.store.get("alice", "chat")
+    row_key = ("alice", "chat")
+    sandbox.store.rows[row_key]["expires_at"] -= timedelta(seconds=50)
+    with sandbox.manager.operation({**a, "run_id": "run2"}) as reused:
+        assert reused is first
+    assert sandbox.store.get(*row_key)["expires_at"] > row["expires_at"]
+    sandbox.provider.kill(first.sandbox_id)
+    with sandbox.manager.operation({**a, "run_id": "run3"}) as rebuilt:
+        assert rebuilt.sandbox_id != first.sandbox_id
+        assert rebuilt.files.read("/workspace/result.txt") == b"persistent"
+    assert sandbox.provider.created == ["chat"] * 2
+    with sandbox.manager.operation(dict(user_id="bob", thread_id="bob_chat", run_id="run4")) as other:
+        assert other.directory != first.directory
+    with sandbox.manager.operation(dict(user_id="alice", thread_id="other", run_id="run5")) as other:
+        assert other.directory != first.directory
+
+
+def test_network_error_does_not_create_or_falsely_renew(sandbox):
+    scope = dict(user_id="alice", thread_id="chat", run_id="a")
+    with sandbox.manager.operation(scope):
+        pass
+    before = sandbox.store.get("alice", "chat")
+    sandbox.provider.error = TimeoutError("signed-secret-url")
+    with pytest.raises(AppError, match="操作未完成") as exc:
+        with sandbox.manager.operation({**scope, "run_id": "b"}):
+            pass
+    assert "signed-secret-url" not in str(exc.value)
+    assert len(sandbox.provider.created) == 1
+    assert sandbox.store.get("alice", "chat")["expires_at"] == before["expires_at"]
+
+
+class SandboxModel(FakeMessagesListChatModel):
+    received: list = Field(default_factory=list)
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, **kwargs):
+        self.received.append(messages[0].text)
+        return super()._generate(messages, **kwargs)
+
+
+def test_cached_graph_is_lazy_and_separates_users_and_python_files(sandbox, monkeypatch):
+    def call(name, args, call_id):
+        return AIMessage(content="", tool_calls=[dict(name=name, args=args, id=call_id)])
+
+    model = SandboxModel(responses=[
+        call("write_file", dict(file_path="/workspace/x.py", content="print('alice')\n"), "write"),
+        call("execute", dict(command="python /workspace/x.py"), "exec"),
+        AIMessage(content="done"),
+        call("execute", dict(command="test ! -e /workspace/x.py && echo isolated"), "isolated"),
+        AIMessage(content="done"),
+    ])
+    runtime = AgentRuntime(sandbox.config)
+    runtime.checkpointer = InMemorySaver()
+    runtime.sandbox_manager = sandbox.manager
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    graph = runtime.get_agent([])
+    assert graph is runtime.get_agent([])
+    assert not sandbox.provider.created
+    results = []
+    for user in ("alice", "bob"):
+        thread_id = f"{user}_chat"
+        config = runtime.config(user, thread_id)
+        config["configurable"]["sandbox_scope"] = dict(user_id=user, thread_id=thread_id, run_id=user)
+        results.append(graph.invoke({"messages": [{"role": "user", "content": "test"}]}, config))
+    callbacks = [m for m in results[0]["messages"] if m.type == "tool"]
+    assert any("alice" in m.text for m in callbacks)
+    assert any("isolated" in m.text for m in results[1]["messages"] if m.type == "tool")
+    assert len(set(sandbox.provider.created)) == 2
+
+
+def test_skills_are_selected_readonly_and_discovery_does_not_create(sandbox, tmp_path, monkeypatch):
+    for name in ("selected", "hidden"):
+        directory = tmp_path / "skills" / name
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Test skill.\n---\nhello")
+    catalog, files = selected_skills_backend(sandbox.config, ["selected"])
+    assert [entry["path"] for entry in catalog.ls("/").entries] == ["/selected/"]
+    assert catalog.write("/selected/SKILL.md", "changed").error
+    assert catalog.edit("/selected/SKILL.md", "hello", "bad").error
+    assert catalog.delete("/selected/SKILL.md").error
+    assert catalog.download_files(["/hidden/SKILL.md"])[0].error
+    assert files[0][0] == "/skills/selected/SKILL.md"
+    runtime = AgentRuntime(sandbox.config)
+    runtime.checkpointer = InMemorySaver()
+    runtime.sandbox_manager = sandbox.manager
+    model = SandboxModel(responses=[AIMessage(content="hello")])
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    graph = runtime.get_agent(["selected"])
+    config = runtime.config("user", "chat")
+    graph.invoke({"messages": [{"role": "user", "content": "hello"}]}, config)
+    assert "/skills/selected/SKILL.md" in model.received[-1]
+    assert "hidden" not in model.received[-1]
+    assert not sandbox.provider.created
+    child = runtime.deep_agent_kwargs(["/skills/selected/"], ("selected",), child=True)
+    assert not isinstance(child["backend"].default, SandboxBackendProtocol)
+
+
+def test_backend_rejects_missing_context(sandbox):
+    backend = TencentSandboxBackend(sandbox.manager)
+    with pytest.raises(AppError, match="上下文"):
+        backend.execute("echo should-not-run")
+    assert not sandbox.provider.created
+
+
+def test_file_protocol_and_standalone_skill_execution(sandbox):
+    backend = TencentSandboxBackend(sandbox.manager, (("/skills/test/scripts/check.py", b"print('SKILL_OK')"),))
+    config = {"configurable": {"sandbox_scope": dict(user_id="a", thread_id="chat", run_id="run")}}
+
+    def exercise(_):
+        assert backend.write("/workspace/nested/a.txt", "first\nsecond\n").error is None
+        assert backend.edit("/workspace/nested/a.txt", "second", "changed").error is None
+        assert "changed" in str(backend.read("/workspace/nested/a.txt").file_data)
+        assert backend.glob("*.txt", "/workspace").matches
+        assert backend.grep("changed", "/workspace").matches
+        assert backend.ls("/workspace/nested").entries
+        assert backend.upload_files([("/workspace/data.bin", b"\x00\xff\x10")])[0].error is None
+        assert backend.download_files(["/workspace/data.bin"])[0].content == b"\x00\xff\x10"
+        assert backend.execute("python /skills/test/scripts/check.py").output.strip() == "SKILL_OK"
+        assert backend.write("/tmp/should-not-persist", "no").error
+        assert backend.write("/workspace/large.txt", "A" * 200_000).error is None
+        assert backend.edit("/workspace/large.txt", "A" * 200_000, "B").error is None
+        assert backend.download_files(["/workspace/large.txt"])[0].content == b"B"
+        assert backend.delete("/workspace/nested/a.txt").error is None
+
+    RunnableLambda(exercise).invoke(None, config)
+
+
+def test_heartbeat_only_renews_used_instances_near_expiry(sandbox):
+    scope = dict(user_id="a", thread_id="chat", run_id="run")
+    with sandbox.manager.operation(scope):
+        pass
+    guard = sandbox.guard(scope)
+    calls = len(sandbox.provider.renewals)
+    sandbox.manager.heartbeat(guard)
+    assert len(sandbox.provider.renewals) == calls
+    sandbox.store.rows[("a", "chat")]["expires_at"] = datetime.now(timezone.utc) + timedelta(seconds=10)
+    sandbox.manager.heartbeat(guard)
+    assert len(sandbox.provider.renewals) == calls + 1
+
+
+def test_provider_mount_contract_and_control_plane_errors(tmp_path, monkeypatch):
+    e2b = pytest.importorskip("e2b")
+    provider = TencentProvider(settings(tmp_path))
+    seen = {}
+
+    def create(**kwargs):
+        seen.update(kwargs)
+        return "handle"
+
+    monkeypatch.setattr(e2b.Sandbox, "create", create)
+    assert provider.create("session-key") == "handle"
+    assert seen["domain"] == "test.tencentags.com"
+    assert seen["metadata"] == {"thread_id": "session-key"}
+    for unsafe in ("../other", "a/b", "", "UpperCase", "a" * 129):
+        with pytest.raises(ValueError, match="复用键"):
+            provider.create(unsafe)
+
+    from e2b.api.client.api.sandboxes import (
+        get_sandboxes_sandbox_id, post_sandboxes_sandbox_id_timeout,
+    )
+    missing = SimpleNamespace(status_code=404)
+    monkeypatch.setattr(post_sandboxes_sandbox_id_timeout, "sync_detailed", lambda *a, **k: missing)
+    monkeypatch.setattr(get_sandboxes_sandbox_id, "sync_detailed", lambda *a, **k: missing)
+    with pytest.raises(SandboxMissing):
+        provider.renew("old")
+    with pytest.raises(SandboxMissing):
+        provider.connect("old")
+    monkeypatch.setattr(e2b.Sandbox, "kill", lambda *a, **k: True)
+    provider.kill("old")
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 429, 500])
+def test_control_failures_never_mean_instance_missing(tmp_path, monkeypatch, status):
+    pytest.importorskip("e2b")
+    from e2b.api.client.api.sandboxes import get_sandboxes_sandbox_id
+
+    response = SimpleNamespace(status_code=status, content=b'{"message":"control failure"}')
+    monkeypatch.setattr(get_sandboxes_sandbox_id, "sync_detailed", lambda *a, **k: response)
+    provider = TencentProvider(settings(tmp_path))
+    with pytest.raises(Exception) as exc:
+        provider.connect("old")
+    assert not isinstance(exc.value, SandboxMissing)
+
+
+def test_provider_reconnect_does_not_resume_or_change_timeout(tmp_path, monkeypatch):
+    e2b = pytest.importorskip("e2b")
+    provider = TencentProvider(settings(tmp_path))
+    monkeypatch.setattr(provider, "info", lambda _: SimpleNamespace(
+        state="running", sandbox_domain="test.tencentags.com", envd_version="0.5.14",
+        _envd_access_token="test-token"))
+
+    def forbidden(*a, **k):
+        raise AssertionError("Reattach must not auto-resume or modify timeout")
+
+    monkeypatch.setattr(e2b.Sandbox, "connect", forbidden)
+    monkeypatch.setattr(e2b.Sandbox, "set_timeout", forbidden)
+    handle = provider.connect("existing")
+    assert handle.sandbox_id == "existing"
+    assert handle.connection_config.sandbox_headers["X-Access-Token"] == "test-token"
+
+
+def test_cancelling_sync_invoke_waits_before_releasing_lock():
+    from app.agent import join_thread
+    entered, release, finished = threading.Event(), threading.Event(), []
+
+    def operation():
+        entered.set()
+        release.wait(5)
+        finished.append(True)
+
+    async def run():
+        task = asyncio.create_task(join_thread(operation))
+        await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished
+
+    asyncio.run(run())

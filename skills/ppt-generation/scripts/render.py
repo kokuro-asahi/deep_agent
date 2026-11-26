@@ -1,12 +1,14 @@
-"""PPT generation tool, schema and renderer owned by the ppt-generation skill."""
+"""Standalone PPT renderer. Runs inside AGS; never imports the server app."""
 
 from __future__ import annotations
 
+import argparse
+from dataclasses import dataclass
+import json
 import math
 import os
 import re
 import subprocess
-import tempfile
 import unicodedata
 import uuid
 from io import BytesIO
@@ -15,10 +17,6 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
-
-from app.config import Settings, get_settings
-from app.errors import AppError, ErrorCode
-from app.object_storage import upload_file
 
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
@@ -44,7 +42,7 @@ class PresentationSlide(BaseModel):
     )
     subtitle: str = Field(default="", max_length=240, description="可选副标题")
     bullets: list[ShortText] = Field(default_factory=list, max_length=6, description="最多六条简短要点")
-    image_url: str | None = Field(default=None, max_length=2048, description="image 版式必填，使用生图工具返回的 COS 图片 URL")
+    image_url: str | None = Field(default=None, max_length=2048, description="image 版式必填，优先使用生图工具返回的 /workspace 图片路径，也支持旧 COS URL")
     notes: str = Field(default="", max_length=4000, description="演讲者备注，不显示在页面上")
 
     @model_validator(mode="after")
@@ -67,87 +65,62 @@ class PresentationSpec(BaseModel):
     theme: ThemeName = "business"
 
 
-class PresentationError(AppError):
-    def __init__(self, message: str, *, retryable: bool = False):
-        super().__init__(ErrorCode.TOOL_CALL_FAILED, message, retryable=retryable)
+class PresentationError(RuntimeError):
+    pass
 
 
-class PresentationService:
-    def __init__(self, settings: Settings):
+WORKSPACE_ROOT = Path("/workspace")
+
+
+@dataclass
+class RenderSettings:
+    ppt_generation_enabled: bool = True
+    ppt_font_name: str = "Microsoft YaHei"
+    ppt_preview_enabled: bool = True
+    ppt_preview_command: str = "libreoffice"
+    ppt_preview_timeout_seconds: int = 90
+    image_host: str = ""
+
+
+class PresentationRenderer:
+    def __init__(self, settings: RenderSettings):
         self.settings = settings
 
-    def generate_and_upload(self, title: str, slides: list[PresentationSlide | dict[str, Any]],
-                            theme: ThemeName = "business") -> dict[str, Any]:
+    def generate(self, title: str, slides: list[PresentationSlide | dict[str, Any]],
+                 directory: Path, theme: ThemeName = "business") -> dict[str, Any]:
         spec = PresentationSpec(title=title, slides=slides, theme=theme)
         if not self.settings.ppt_generation_enabled:
             raise PresentationError("PPT 生成功能未启用")
-        for name, value in (
-            ("COS_SECRET_ID", self.settings.cos_secret_id),
-            ("COS_SECRET_KEY", self.settings.cos_secret_key),
-            ("COS_BUCKET", self.settings.cos_bucket),
-        ):
-            if not value:
-                raise PresentationError(f"缺少配置：{name}")
-
-        request_id = f"ppt_{uuid.uuid4().hex}"
+        directory.mkdir(parents=True, exist_ok=True)
         safe_title = re.sub(r"[^\w\u4e00-\u9fff .-]", "_", spec.title)[:60].strip(" .") or "presentation"
-        file_name = f"{safe_title}.pptx"
-        prefix = self.settings.ppt_upload_prefix.strip("/")
-        key = "/".join(part for part in (prefix, request_id, file_name) if part)
-        with tempfile.TemporaryDirectory(prefix="ppt-generation-") as directory:
-            local_file = Path(directory) / file_name
+        destination = directory / f"{safe_title}.pptx"
+        self.render(spec, destination)
+        file = dict(path=str(destination.resolve()), slide_count=len(spec.slides),
+                    theme=spec.theme, theme_name=THEMES[spec.theme]["name"],
+                    preview_status="disabled")
+        if self.settings.ppt_preview_enabled:
             try:
-                self.render(spec, local_file)
-            except (PresentationError, ValueError):
-                raise
-            except ImportError as exc:
-                raise PresentationError("缺少 PPT 生成依赖，请安装 requirements.txt 并重启服务") from exc
-            except Exception as exc:
-                raise PresentationError("PPT 文件生成失败，请检查页面内容后重试") from exc
-            size = local_file.stat().st_size
-            try:
-                uploaded = upload_file(self.settings, local_file, key)
-            except Exception as exc:
-                raise PresentationError("PPT 上传失败，请检查 COS 配置后重试", retryable=True) from exc
-            preview = self._preview(local_file, key.rsplit("/", 1)[0] + "/preview.pdf")
-        return {
-            "request_id": request_id,
-            "status": "succeeded",
-            "files": [{
-                "id": request_id,
-                "url": uploaded["url"],
-                "mime_type": uploaded["mime_type"],
-                "file_name": file_name,
-                "size_bytes": size,
-                "slide_count": len(spec.slides),
-                "theme": spec.theme,
-                "theme_name": THEMES[spec.theme]["name"],
-                **preview,
-            }],
-        }
-
-    def _preview(self, local_file: Path, object_key: str) -> dict[str, Any]:
-        if not self.settings.ppt_preview_enabled:
-            return {"preview_status": "disabled"}
-        try:
-            preview_file = self.convert_to_pdf(local_file)
-            uploaded = upload_file(self.settings, preview_file, object_key)
-            return {"preview_status": "ready", "preview_url": uploaded["url"], "preview_mime_type": "application/pdf"}
-        except Exception:
-            # The editable PPT remains deliverable when the renderer or preview
-            # upload is unavailable. Never expose renderer output or credentials.
-            return {"preview_status": "unavailable", "preview_message": "预览暂不可用，仍可下载 PPT；请检查预览转换服务。"}
+                file.update(preview_status="ready", preview_path=str(self.convert_to_pdf(destination).resolve()))
+            except Exception:
+                # Deliver the editable PPT even if the image lacks LibreOffice.
+                file.update(preview_status="unavailable")
+        manifest = {"version": 1, "files": [file]}
+        manifest_path = directory / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return {"status": "succeeded", "manifest_path": str(manifest_path.resolve()), **manifest}
 
     def convert_to_pdf(self, local_file: Path) -> Path:
         output_dir = local_file.parent / "preview"
         output_dir.mkdir(exist_ok=True)
-        profile = (local_file.parent / "libreoffice-profile").as_uri()
-        subprocess.run([
-            self.settings.ppt_preview_command, f"-env:UserInstallation={profile}",
-            "--headless", "--convert-to", "pdf:impress_pdf_Export", "--outdir", str(output_dir), str(local_file),
-        ], check=True, timeout=self.settings.ppt_preview_timeout_seconds,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={**os.environ, "SAL_USE_VCLPLUGIN": "svp", "GSETTINGS_BACKEND": "memory"})
+        # A local ephemeral profile also works when /workspace is a COS mount.
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="ppt-libreoffice-") as profile:
+            subprocess.run([
+                self.settings.ppt_preview_command, f"-env:UserInstallation={Path(profile).as_uri()}",
+                "--headless", "--convert-to", "pdf:impress_pdf_Export", "--outdir", str(output_dir), str(local_file),
+            ], check=True, timeout=self.settings.ppt_preview_timeout_seconds,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={**os.environ, "SAL_USE_VCLPLUGIN": "svp", "GSETTINGS_BACKEND": "memory"})
         preview_file = output_dir / f"{local_file.stem}.pdf"
         with preview_file.open("rb") as content:
             if content.read(5) != b"%PDF-":
@@ -305,18 +278,31 @@ class PresentationService:
         from PIL import Image, ImageOps
 
         parsed = urlparse(url)
-        expected_host = f"{self.settings.cos_bucket}.cos.{self.settings.cos_region}.myqcloud.com"
-        if (parsed.scheme != "https" or parsed.netloc != expected_host or parsed.username or parsed.password):
+        expected_host = self.settings.image_host
+        local = not parsed.scheme and not parsed.netloc
+        if not local and (parsed.scheme != "https" or parsed.netloc != expected_host or parsed.username or parsed.password):
             raise PresentationError("PPT 配图仅支持当前 COS 存储桶的 HTTPS 图片地址，请使用 generate_image 返回的 URL")
         try:
             content = bytearray()
-            # Redirects are deliberately disabled to keep downloads on COS.
-            with httpx.stream("GET", url, timeout=30, follow_redirects=False) as response:
-                response.raise_for_status()
-                for chunk in response.iter_bytes():
-                    content.extend(chunk)
-                    if len(content) > 20 * 1024 * 1024:
-                        raise PresentationError("PPT 配图不能超过 20MB")
+            if local:
+                path = Path(url)
+                if (not path.is_absolute() or str(path) != url or ".." in path.parts or "\\" in url
+                        or not path.is_relative_to(WORKSPACE_ROOT) or path.resolve(strict=True) != path
+                        or not path.is_file()):
+                    raise PresentationError("PPT 配图必须是当前 /workspace 内的真实图片文件，不支持符号链接")
+                if path.stat().st_size > 20 * 1024 * 1024:
+                    raise PresentationError("PPT 配图不能超过 20MB")
+                content = path.read_bytes()
+            else:
+                # Legacy public COS images remain supported, without redirects.
+                with httpx.stream("GET", url, timeout=30, follow_redirects=False) as response:
+                    response.raise_for_status()
+                    for chunk in response.iter_bytes():
+                        content.extend(chunk)
+                        if len(content) > 20 * 1024 * 1024:
+                            raise PresentationError("PPT 配图不能超过 20MB")
+            if len(content) > 20 * 1024 * 1024:
+                raise PresentationError("PPT 配图不能超过 20MB")
             with Image.open(BytesIO(content)) as source:
                 if source.width * source.height > 20_000_000:
                     raise PresentationError("PPT 配图像素过大，请使用较小的图片")
@@ -326,25 +312,33 @@ class PresentationService:
         except PresentationError:
             raise
         except Exception as exc:
-            raise PresentationError("PPT 配图下载或解码失败，请检查图片地址", retryable=True) from exc
+            raise PresentationError("PPT 配图下载或解码失败，请检查图片地址") from exc
 
 
-def generate_ppt(title: str, slides: list[PresentationSlide], theme: ThemeName = "business") -> dict[str, Any]:
-    """生成可编辑的 16:9 PowerPoint (.pptx)，上传 COS 并生成网页 PDF 预览。
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Render an editable PPT and optional PDF in the sandbox.")
+    parser.add_argument("--input", required=True, type=Path, help="JSON with title, slides and optional theme")
+    parser.add_argument("--output-dir", type=Path, help="Output directory inside /workspace")
+    args = parser.parse_args()
+    try:
+        config_path = Path(__file__).resolve().parents[1] / "runtime.json"
+        config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+        settings = RenderSettings(**config)
+        output = (args.output_dir or Path("/workspace/presentations") / f"ppt_{uuid.uuid4().hex}").resolve()
+        if not output.is_relative_to("/workspace") or output == Path("/workspace"):
+            raise ValueError("输出目录必须位于 /workspace 内")
+        spec = PresentationSpec.model_validate_json(args.input.read_text(encoding="utf-8"))
+        result = PresentationRenderer(settings).generate(spec.title, spec.slides, output, spec.theme)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except ImportError:
+        print(json.dumps({"status": "failed", "error": "缺少脚本依赖，请在沙箱安装 /skills/ppt-generation/scripts/requirements.txt"}, ensure_ascii=False))
+    except (ValueError, PresentationError) as exc:
+        print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False))
+    except Exception as exc:
+        print(json.dumps({"status": "failed", "error": "PPT 生成失败", "error_type": type(exc).__name__}, ensure_ascii=False))
+    return 1
 
-    title 是文件标题；slides 是按顺序排列的 1–50 页，每页含 title、layout、subtitle、
-    bullets、image_url、notes。layout 支持 cover、bullets（默认）、image、closing；
-    每页最多六条简短要点。封面和结束页需显式放进 slides，不会自动添加。
-    image 页必须提供当前 COS 存储桶的 HTTPS 图片 URL，可使用 generate_image 返回的地址。
-    详细内容放 notes；文字过多时缩短要点或拆页重试。成功后前端自动展示下载卡片。
-    theme 可选 business（商务蓝，默认）、forest（自然绿）、sunset（暖橙）、ink（黑金）。
-    根据用户指定风格或内容选择主题；预览失败不会影响 PPT 下载。
-    除用户要求纯文字外，适合配图的关键页可先用可用的 generate_image 生成 1–3 张主题一致的图片，
-    取真实 images[].url 填入 image 页，再调用本工具；不能在只生成配图后结束 PPT 任务。
-    """
-    return PresentationService(get_settings()).generate_and_upload(title, slides, theme=theme)
 
-
-def get_tools() -> list[object]:
-    """Register this tool only for selected skills when the feature is enabled."""
-    return [generate_ppt] if get_settings().ppt_generation_enabled else []
+if __name__ == "__main__":
+    raise SystemExit(main())

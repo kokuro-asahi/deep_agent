@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.image_generation import GeneratedImage, ImageGenerationService
+from app.image_generation import GeneratedImage, ImageGenerationError, ImageGenerationService, ReferenceImage
 
 
 def _settings(**overrides):
@@ -163,3 +163,75 @@ def test_configured_endpoint_uses_its_configured_resolution_preset(monkeypatch):
     assert captured["size"] == "2K"
     assert captured["n"] == 3
     assert result["images"][0]["watermark_applied"] is False
+
+
+def test_reference_images_switch_to_edit_and_preserve_order(monkeypatch):
+    import base64
+    import openai
+    calls = []
+
+    def edit(**kwargs):
+        calls.append(("edit", kwargs))
+        return SimpleNamespace(data=[SimpleNamespace(url=None, b64_json=base64.b64encode(b"edited").decode())])
+
+    def factory(**kwargs):
+        assert kwargs["max_retries"] == 0
+        assert kwargs["timeout"] == 600
+        return SimpleNamespace(images=SimpleNamespace(edit=edit,
+            generate=lambda **kw: pytest.fail("Reference requests must not fall back to text-to-image")))
+
+    monkeypatch.setattr(openai, "OpenAI", factory)
+    service = ImageGenerationService(_settings())
+    monkeypatch.setattr(service, "_upload", lambda *a: dict(url="https://example.com/edited.png", mime_type="image/png"))
+    references = [ReferenceImage("first.png", "image/png", b"first"), ReferenceImage("second.jpg", "image/jpeg", b"second")]
+    result = service.generate_and_upload("把图1的人物放到图2的场景", reference_images=references)
+    assert calls[0][1]["image"] == [("first.png", b"first", "image/png"), ("second.jpg", b"second", "image/jpeg")]
+    assert result["parameters"]["mode"] == "image_to_image"
+    assert result["parameters"]["reference_image_count"] == 2
+    assert calls[0][1]["size"] == "1024x1024"
+
+
+def test_edit_uses_real_sdk_multipart_and_does_not_retry_failed_generation(monkeypatch):
+    import base64
+    import httpx
+    import openai
+    original = openai.OpenAI
+    requests = []
+    failed = False
+
+    def handler(request):
+        requests.append(request)
+        assert request.url.path == "/v1/images/edits"
+        assert "multipart/form-data" in request.headers["content-type"]
+        body = request.read()
+        assert b'reference.png' in body and b'image[]' in body and b'reference-bytes' in body
+        return httpx.Response(503, json={"error": {"message": "temporary"}}) if failed else httpx.Response(200,
+            json={"data": [{"b64_json": base64.b64encode(b"output").decode()}]})
+
+    monkeypatch.setattr(openai, "OpenAI", lambda **kw: original(**kw,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler))))
+    service = ImageGenerationService(_settings())
+    options = dict(quality=None, n=1, output_format=None, output_compression=None, background=None,
+                   watermark=False, reference_images=[ReferenceImage("reference.png", "image/png", b"reference-bytes")])
+    assert service._generate_images("edit", None, **options)[0].content == b"output"
+    failed = True
+    with pytest.raises(ImageGenerationError, match="未自动重试"):
+        service._generate_images("edit", None, **options)
+    assert len(requests) == 2
+
+
+def test_relative_provider_image_urls_are_downloaded_from_configured_service(monkeypatch, tmp_path):
+    from io import BytesIO
+    from app import image_generation
+    requests = []
+
+    def download(request, **kwargs):
+        requests.append(request.full_url)
+        return BytesIO(b"edited-image")
+
+    monkeypatch.setattr(image_generation, "urlopen", download)
+    service = ImageGenerationService(_settings())
+    target = tmp_path / "edited.png"
+    service._download("/v1/images/result/content", target)
+    assert requests == ["https://example.com/v1/images/result/content"]
+    assert target.read_bytes() == b"edited-image"

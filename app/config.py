@@ -66,8 +66,22 @@ class Settings:
         "POLICY_MCP_ENV_FILE", "/opt/Workspace/CRX/enterprice_policy_kb/.env"
     )
     agent_model: str = getenv("AGENT_MODEL") or getenv("MODEL", "qwen-plus")
+    agent_summary_trigger_tokens: int = max(1, _int_env("AGENT_SUMMARY_TRIGGER_TOKENS", 100000))
     agent_filesystem_root: str = getenv("AGENT_FILESYSTEM_ROOT", str(PROJECT_ROOT))
     agent_skills_paths: tuple[str, ...] = tuple(_csv_env(getenv("AGENT_SKILLS_PATHS"), "skills"))
+    sandbox_enabled: bool = _bool_env("SANDBOX_ENABLED", False)
+    sandbox_template: str = getenv("SANDBOX_TEMPLATE", "")
+    sandbox_domain: str = getenv("E2B_DOMAIN", "ap-guangzhou.tencentags.com")
+    sandbox_api_key: str | None = getenv("E2B_API_KEY")
+    sandbox_cos_mount: str = getenv("SANDBOX_COS_MOUNT", "")
+    # COS path pattern; {reuse_key} avoids dotenv interpolation of ${reuse_key}.
+    sandbox_cos_path: str = getenv("SANDBOX_COS_PATH", "")
+    sandbox_cos_bucket: str = getenv("SANDBOX_COS_BUCKET", "")
+    sandbox_cos_region: str = getenv("SANDBOX_COS_REGION", "")
+    sandbox_ttl_seconds: int = _int_env("SANDBOX_TTL_SECONDS", 3600)
+    sandbox_command_timeout_seconds: int = _int_env("SANDBOX_COMMAND_TIMEOUT_SECONDS", 120)
+    sandbox_user: str = getenv("SANDBOX_USER", "user")
+    sandbox_artifact_prefix: str = getenv("SANDBOX_ARTIFACT_PREFIX", "sandbox-artifacts")
     max_tool_calls: int = _int_env("MAX_TOOL_CALLS", 10)
     subagents_enabled: bool = _bool_env("SUBAGENTS_ENABLED", True)
     subagent_concurrency: int = max(1, min(16, _int_env("SUBAGENT_CONCURRENCY", 4)))
@@ -86,6 +100,16 @@ class Settings:
     cos_region: str = getenv("COS_REGION", "ap-guangzhou")
     cos_bucket: str | None = getenv("COS_BUCKET")
     cos_scheme: str = getenv("COS_SCHEME", "https")
+    # Exact HTTPS COS source hosts. Empty defaults to COS_BUCKET's endpoint.
+    attachment_source_hosts: tuple[str, ...] = tuple(_csv_env(getenv("ATTACHMENT_SOURCE_HOSTS")))
+    attachment_max_bytes: int = max(1, _int_env("ATTACHMENT_MAX_BYTES", 50 * 1024 * 1024))
+
+    pdf_parsing_enabled: bool = _bool_env("PDF_PARSING_ENABLED", True)
+    pdf_parsing_secret_id: str | None = getenv("PDF_PARSING_SECRET_ID") or cos_secret_id
+    pdf_parsing_secret_key: str | None = getenv("PDF_PARSING_SECRET_KEY") or cos_secret_key
+    pdf_parsing_region: str = getenv("PDF_PARSING_REGION", "ap-guangzhou")
+    pdf_parsing_timeout_seconds: int = max(10, _int_env("PDF_PARSING_TIMEOUT_SECONDS", 600))
+    pdf_parsing_poll_seconds: int = max(1, _int_env("PDF_PARSING_POLL_SECONDS", 3))
 
     ppt_generation_enabled: bool = _bool_env("PPT_GENERATION_ENABLED", True)
     ppt_upload_prefix: str = getenv("PPT_UPLOAD_PREFIX", "presentations")
@@ -113,10 +137,17 @@ class Settings:
     image_default_watermark: bool = _bool_env("IMAGE_DEFAULT_WATERMARK", True)
     image_watermark_field: str | None = getenv("IMAGE_WATERMARK_FIELD") or None
     image_download_timeout_seconds: int = _int_env("IMAGE_DOWNLOAD_TIMEOUT_SECONDS", 120)
+    image_request_timeout_seconds: int = max(1, _int_env("IMAGE_REQUEST_TIMEOUT_SECONDS", 600))
     image_upload_prefix: str = getenv("IMAGE_UPLOAD_PREFIX", "generated")
     image_upload_part_size_mb: int = _int_env("IMAGE_UPLOAD_PART_SIZE_MB", 10)
     image_upload_max_threads: int = _int_env("IMAGE_UPLOAD_MAX_THREADS", 5)
     image_upload_acl: str = getenv("IMAGE_UPLOAD_ACL", "public-read")
+
+    video_generation_enabled: bool = _bool_env("VIDEO_GENERATION_ENABLED", False)
+    wan_i2v_base_url: str = getenv("WAN_I2V_BASE_URL", "http://10.1.80.12:9016")
+    wan_s2v_base_url: str = getenv("WAN_S2V_BASE_URL", "http://10.1.80.12:9116")
+    video_upload_prefix: str = getenv("VIDEO_UPLOAD_PREFIX", "videos")
+    video_max_download_bytes: int = max(1, _int_env("VIDEO_MAX_DOWNLOAD_BYTES", 512 * 1024 * 1024))
 
 
 @lru_cache

@@ -114,6 +114,53 @@ def admin_database(request, monkeypatch):
             owner.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(schema)))
 
 
+def test_summary_history_deduplicates_events_across_context_versions(admin_database):
+    from langchain_core.messages import HumanMessage
+    from langgraph.checkpoint.base import empty_checkpoint
+    from langgraph.checkpoint.postgres import PostgresSaver
+    from app.memory_summaries import list_memory_summaries
+
+    store, _, _ = admin_database
+    with store.connection() as conn:
+        conn.execute("""INSERT INTO agent_threads
+            (user_id, thread_id, checkpoint_thread_id, context_version)
+            VALUES ('summary-admin', 'chat', 'summary-admin:chat:v3', 3)""")
+        # Only create checkpoint tables inside the fixture's isolated schema.
+        # Avoid setup()'s concurrent-index DDL inside the fixture transaction.
+        for migration in PostgresSaver.MIGRATIONS[:4]:
+            conn.execute(migration)
+        saver = PostgresSaver(conn)
+
+        def save(number, context_version, event_version, text, user="summary-admin", namespace=""):
+            checkpoint = empty_checkpoint()
+            checkpoint["id"] = f"00000000-0000-0000-0000-{number:012d}"
+            checkpoint["channel_values"] = {"_summarization_event": {
+                "summary_message": HumanMessage(content=text), "cutoff_index": number,
+                "file_path": "/state/conversation_history/test.md",
+            }}
+            checkpoint["channel_versions"] = {"_summarization_event": event_version}
+            saver.put({"configurable": {"thread_id": f"{user}:chat:v{context_version}",
+                                       "checkpoint_ns": namespace}}, checkpoint, {}, checkpoint["channel_versions"])
+
+        save(1, 1, "1", "第一次摘要")
+        save(2, 1, "1", "第一次摘要")  # Subsequent step inherits the same summary.
+        save(3, 2, "1", "第二个上下文的第一次摘要")
+        save(4, 2, "2", "第二个上下文的第二次摘要")
+        save(5, 1, "1", "其他用户的摘要", user="other-user")
+        save(6, 2, "1", "子图摘要", namespace="child")
+        conn.commit()
+
+    result = list_memory_summaries("summary-admin", "chat", limit=2)
+    assert result["current_context_version"] == 3
+    assert [item["summary"] for item in result["summaries"]] == ["第二个上下文的第二次摘要", "第二个上下文的第一次摘要"]
+    older = list_memory_summaries("summary-admin", "chat", cursor=result["next_cursor"], limit=2)
+    assert [item["summary"] for item in older["summaries"]] == ["第一次摘要"]
+    assert older["summaries"][0]["checkpoint_id"].endswith("000000000001")
+    assert older["next_cursor"] is None
+    assert len(list_memory_summaries("summary-admin", "chat", context_version=1)["summaries"]) == 1
+    assert list_memory_summaries("summary-admin", "chat", context_version=3)["summaries"] == []
+
+
 def test_admin_account_lifecycle_and_permission_revocation(admin_database):
     store, client, other = admin_database
     result = client.post('/v1/auth/login', json={'username': 'admin', 'password': 'admin'})

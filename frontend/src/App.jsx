@@ -3,40 +3,83 @@ import { createWorkspace, STATUS_LABELS } from './workspace.js';
 import Login from './components/Login.jsx';
 import AdminPanel from './components/AdminPanel.jsx';
 import Settings, { RoleOptions } from './components/Settings.jsx';
-import { Messages, TaskPlan } from './components/Messages.jsx';
-import Subagents from './components/Subagents.jsx';
+import ExecutionWorkspace from './components/ExecutionWorkspace.jsx';
+import WorkspaceFiles from './components/WorkspaceFiles.jsx';
+import useSidebarResize from './useExecutionResize.js';
 
 function Composer({ state, workspace, promptRef }) {
-  const imageRef = useRef(null);
+  const dragDepth = useRef(0);
+  const [dragging, setDragging] = useState(false);
+  const [dropError, setDropError] = useState('');
   const locked = !state.user || state.loggingOut;
+  const uploadLocked = locked || state.busy;
+  const attachments = state.attachments || [];
+  const waiting = attachments.some((item) => item.status !== 'ready');
+  const isFileDrag = (event) => Array.from(event.dataTransfer?.types || []).includes('Files');
+  function receiveFiles(files) { setDropError(''); void workspace.addFiles(files); }
   useLayoutEffect(() => {
     const prompt = promptRef.current;
     prompt.style.height = 'auto'; prompt.style.height = `${Math.min(prompt.scrollHeight, 160)}px`;
   }, [state.prompt, promptRef]);
-  useEffect(() => { if (state.imageOpen) imageRef.current?.focus(); }, [state.imageOpen]);
-  return <form id="composer" className="composer" onSubmit={(event) => { event.preventDefault(); void workspace.send(); }}>
-    <div className="composer-box"><textarea id="prompt" ref={promptRef} rows="1" placeholder="给 Agent 发送消息…"
+  return <form id="composer" className={`composer${dragging ? ' dragging-files' : ''}`}
+    onDragEnter={(event) => {
+      if (!isFileDrag(event)) return;
+      event.preventDefault(); dragDepth.current += 1; setDragging(true);
+    }} onDragOver={(event) => {
+      if (!isFileDrag(event)) return;
+      event.preventDefault(); event.dataTransfer.dropEffect = uploadLocked ? 'none' : 'copy';
+    }} onDragLeave={(event) => {
+      if (!dragDepth.current) return;
+      event.preventDefault(); dragDepth.current -= 1;
+      if (!dragDepth.current) setDragging(false);
+    }} onDrop={(event) => {
+      if (!isFileDrag(event) && !event.dataTransfer?.files?.length) return;
+      event.preventDefault(); dragDepth.current = 0; setDragging(false);
+      if (uploadLocked) return;
+      const directories = Array.from(event.dataTransfer.items || []).some((item) => item.webkitGetAsEntry?.()?.isDirectory);
+      if (directories) { setDropError('请拖入文件，暂不支持整个文件夹。'); return; }
+      receiveFiles(event.dataTransfer.files);
+    }} onPaste={(event) => {
+      if (!event.clipboardData.files?.length) return;
+      event.preventDefault(); if (!uploadLocked) receiveFiles(event.clipboardData.files);
+    }} onSubmit={(event) => { event.preventDefault(); void workspace.send(); }}>
+    <div className="composer-box">
+      {dragging && <div className="composer-drop-hint" role="status">
+        <span aria-hidden="true">＋</span>{uploadLocked ? '当前暂不可添加附件' : '松开即可添加文件或图片'}</div>}
+      {!!attachments.length && <ul className="composer-attachments" aria-label="待发送附件">{attachments.map((item) =>
+        <li className={`composer-attachment ${item.status}`} key={item.id}>
+          {item.previewUrl ? <img src={item.previewUrl} alt="" /> : <span className="composer-file-icon" aria-hidden="true">↥</span>}
+          <div className="composer-attachment-copy"><strong title={item.name}>{item.name}</strong>
+            <small role="status">{item.status === 'uploading' ? '正在上传…' : item.status === 'failed' ? item.error
+              : `${item.size < 1024 * 1024 ? `${Math.max(1, Math.ceil(item.size / 1024))} KB` : `${(item.size / (1024 * 1024)).toFixed(1)} MB`} · 已上传`}</small></div>
+          {item.status === 'failed' && <button className="attachment-retry" type="button" aria-label={`重试上传 ${item.name}`}
+            onClick={() => void workspace.retryAttachment(item.id)}>重试</button>}
+          <button className="attachment-remove" type="button" aria-label={`移除附件 ${item.name}`}
+            onClick={() => workspace.removeAttachment(item.id)}>×</button>
+        </li>)}</ul>}
+      <textarea id="prompt" ref={promptRef} rows="1" placeholder="给 Agent 发送消息…"
       aria-label="消息内容" disabled={locked} value={state.prompt} onChange={(event) => workspace.configure({ prompt: event.target.value })}
       onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
         event.preventDefault(); event.currentTarget.form.requestSubmit();
       } }} />
-      <div className="composer-tools"><div className="composer-tools-left">
-        <button className="tool-button" type="button" aria-label="添加附件" disabled title="暂不支持文件附件">＋</button>
-        <button className="tool-button image-tool" type="button" aria-label="添加图片链接" aria-expanded={state.imageOpen}
-          disabled={locked} onClick={() => workspace.configure({ imageOpen: !state.imageOpen })}>▧</button>
-        <button className="mode-chip" type="button" disabled>深度思考 <span>⌄</span></button>
-      </div><div className="composer-tools-right"><span className="shortcut-hint">⌘ ↵ 发送</span>
-        <button id="send" type="submit" aria-label="发送消息" disabled={locked || state.busy}>↑</button></div></div>
+      <div className="composer-tools composer-tools-minimal"><div className="composer-tools-right"><span className="shortcut-hint">⌘ ↵ 发送</span>
+        <button id="send" type="submit" aria-label="发送消息" disabled={locked || state.busy || waiting}>↑</button></div></div>
     </div>
-    <input className={`image-url${state.imageOpen ? ' show' : ''}`} ref={imageRef} placeholder="粘贴图片 URL 后发送" aria-label="图片 URL"
-      autoComplete="off" value={state.imageUrl} disabled={locked} onChange={(event) => workspace.configure({ imageUrl: event.target.value })} />
-    <p className="composer-hint">Agent 可能会出错，请核对重要信息。</p>
+    {(dropError || state.attachmentError) && <p className="composer-attachment-error" role="alert">{dropError || state.attachmentError}</p>}
+    {state.streamError && <p className="composer-attachment-error" role="status">{state.streamError} <button type="button"
+      onClick={() => void workspace.openThread({ thread_id: state.threadId, agent_role: state.agentRole })}>重新连接</button></p>}
+    <p className="composer-hint">支持拖入文件或图片，也可粘贴截图。Agent 可能会出错，请核对重要信息。</p>
   </form>;
 }
 
 export default function App({ workspace: providedWorkspace }) {
   const [workspace] = useState(() => providedWorkspace || createWorkspace());
   const state = useSyncExternalStore(workspace.subscribe, workspace.getSnapshot);
+  const filesOpen = !!state.user && state.workspaceFiles.open;
+  const fileResize = useSidebarResize(filesOpen, () => workspace.setWorkspaceFilesOpen(true), {
+    storageKey: 'deepagent.workspace-files-width', defaultWidth: 328, maximum: 960,
+    overlayViewport: 1100, label: '工作区文件栏', controls: 'workspaceFileSidebar',
+  });
   const prompt = useRef(null), settingsButton = useRef(null), adminButton = useRef(null);
   const locked = !state.user || state.admin.open;
   useEffect(() => { void workspace.start(); return () => workspace.dispose(); }, [workspace]);
@@ -76,6 +119,8 @@ export default function App({ workspace: providedWorkspace }) {
         <span><strong>{state.user?.username || '未登录'}</strong><small>{state.user
           ? `${state.user.username} · ${state.user.is_admin ? '管理员' : levels[state.user.access_level] || '用户'}` : '请先登录'}</small></span></div></footer>
     </aside>
+    <div className={`chat-layout${filesOpen ? ' has-file-sidebar' : ''}${fileResize.resizing ? ' file-sidebar-resizing' : ''}`}
+      ref={fileResize.stageRef} style={{ '--workspace-files-width': `${fileResize.width}px` }} inert={locked}>
     <section className="workspace" inert={locked}>
       <header className="topbar"><div className="agent-identity"><div className="agent-orb"><span>✦</span></div><div>
         <label className="topbar-agent-selector"><select aria-label="选择 Agent 角色" value={state.agentRole}
@@ -87,17 +132,24 @@ export default function App({ workspace: providedWorkspace }) {
           disabled={state.loggingOut} onClick={workspace.openAdmin}>账户管理</button>}
           {state.user && <button className="auth-logout" type="button" disabled={state.loggingOut} onClick={workspace.logout}>退出登录</button>}
           <button className="round-button" type="button" aria-label="新建对话" disabled={!state.user || state.loggingOut} onClick={newThread}>＋</button>
+          <button className={`workspace-files-toggle${state.workspaceFiles.open ? ' active' : ''}`} type="button"
+            aria-label="工作区文件" aria-expanded={state.workspaceFiles.open} aria-controls="workspaceFileSidebar"
+            disabled={!state.user || state.loggingOut}
+            onClick={() => workspace.setWorkspaceFilesOpen(!state.workspaceFiles.open)}>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2" />
+              <path d="M12.5 3.5v13M15 7h.5M15 10h.5" /></svg><span>工作区</span>
+          </button>
           <button id="settingsTop" ref={settingsButton} className="top-settings" type="button" aria-expanded={state.settingsOpen}
             onClick={() => workspace.configure({ settingsOpen: true })}>配置 Agent <span aria-hidden="true">⚙</span></button>
         </div>
       </header>
-      <div className="run-progress">
-        <TaskPlan plan={state.plan} />
-        <Subagents state={state} workspace={workspace} />
-      </div>
-      <Messages messages={state.messages} threadId={state.threadId} />
-      <Composer state={state} workspace={workspace} promptRef={prompt} />
+      <ExecutionWorkspace key={state.threadId} state={state} workspace={workspace}>
+        <Composer state={state} workspace={workspace} promptRef={prompt} />
+      </ExecutionWorkspace>
     </section>
+    {state.user && <div className="workspace-files-resize-handle" {...fileResize.separatorProps}><span aria-hidden="true" /></div>}
+    <WorkspaceFiles state={state} workspace={workspace} />
+    </div>
     <Settings state={state} workspace={workspace} />
     {state.admin.open && state.user?.is_admin && <AdminPanel state={state} workspace={workspace} />}
     {!state.user && <Login state={state} workspace={workspace} />}

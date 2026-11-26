@@ -8,6 +8,7 @@ from base64 import b64decode
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 from app.config import Settings
@@ -25,9 +26,17 @@ class GeneratedImage:
     content: bytes | None = None
 
 
+@dataclass(frozen=True)
+class ReferenceImage:
+    file_name: str
+    mime_type: str
+    content: bytes
+
+
 class ImageGenerationService:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, media_store=None):
         self.settings = settings
+        self.media_store = media_store
 
     def generate_and_upload(
         self,
@@ -41,6 +50,7 @@ class ImageGenerationService:
         output_compression: int | None = None,
         background: str | None = None,
         watermark: bool | None = None,
+        reference_images: list[ReferenceImage] | None = None,
     ) -> dict[str, Any]:
         prompt = prompt.strip()
         if not prompt:
@@ -49,6 +59,9 @@ class ImageGenerationService:
         if size and aspect_ratio:
             raise ValueError("size 和 aspect_ratio 不能同时指定")
         selected_size = size or self._size_for_aspect_ratio(aspect_ratio)
+        if selected_size is None and reference_images:
+            # The deployed edit service requires an explicit target size.
+            selected_size = self.settings.image_default_size
         if selected_size is not None and selected_size not in self.settings.image_allowed_sizes:
             allowed = ", ".join(self.settings.image_allowed_sizes)
             raise ValueError(f"不支持的图片尺寸：{selected_size}；可选值：{allowed}")
@@ -67,6 +80,7 @@ class ImageGenerationService:
             self.settings.image_default_watermark if watermark is None else watermark
         )
 
+        reference_options = {"reference_images": reference_images} if reference_images else {}
         generated_images = self._generate_images(
             prompt,
             selected_size,
@@ -76,13 +90,14 @@ class ImageGenerationService:
             output_compression=output_compression,
             background=selected_background,
             watermark=selected_watermark,
+            **reference_options,
         )
         request_id = f"img_{uuid.uuid4().hex}"
         images = self._upload_generated_images(
             request_id, generated_images, selected_watermark
         )
 
-        return {
+        result = {
             "request_id": request_id,
             "status": "succeeded",
             "images": images,
@@ -99,10 +114,20 @@ class ImageGenerationService:
                 "background": selected_background,
             },
         }
+        if reference_images:
+            result["parameters"].update(mode="image_to_image", reference_image_count=len(reference_images))
+        return result
 
     def _validate_settings(self) -> None:
         if not self.settings.image_generation_enabled:
             raise ImageGenerationError("生图功能未启用，请设置 IMAGE_GENERATION_ENABLED=true")
+        if getattr(self.settings, "sandbox_enabled", False) or self.media_store is not None:
+            if not self.settings.image_api_key:
+                raise ImageGenerationError("缺少配置：IMAGE_API_KEY")
+            if self.media_store is None:
+                from app.sandbox.generated import GeneratedMediaStore
+                self.media_store = GeneratedMediaStore(self.settings)
+            return
         for name, value in (
             ("IMAGE_API_KEY", self.settings.image_api_key),
             ("COS_SECRET_ID", self.settings.cos_secret_id),
@@ -157,6 +182,7 @@ class ImageGenerationService:
         output_compression: int | None,
         background: str | None,
         watermark: bool,
+        reference_images: list[ReferenceImage] | None = None,
     ) -> list[GeneratedImage]:
         try:
             from openai import OpenAI
@@ -164,6 +190,8 @@ class ImageGenerationService:
             client = OpenAI(
                 base_url=self.settings.image_api_base_url,
                 api_key=self.settings.image_api_key,
+                timeout=getattr(self.settings, "image_request_timeout_seconds", 600),
+                max_retries=0,
             )
             request_options: dict[str, Any] = {
                 "model": self.settings.image_model,
@@ -188,9 +216,20 @@ class ImageGenerationService:
                 extra_body[self.settings.image_watermark_field] = watermark
             if extra_body:
                 request_options["extra_body"] = extra_body
-            response = client.images.generate(**request_options)
+            if reference_images:
+                # Multipart bytes work with the deployed OpenAI-compatible
+                # MiniMax/SGLang edit endpoint; private COS links need not leave us.
+                request_options["image"] = [(image.file_name, image.content, image.mime_type)
+                                            for image in reference_images]
+                response = client.images.edit(**request_options)
+            else:
+                response = client.images.generate(**request_options)
             response_images = response.data or []
         except Exception as exc:
+            if reference_images:
+                status = getattr(exc, "status_code", None)
+                detail = f"（HTTP {status}）" if isinstance(status, int) else ""
+                raise ImageGenerationError(f"参考图生图请求失败{detail}，请检查编辑接口支持和服务状态；未自动重试") from None
             raise ImageGenerationError("生图服务请求失败") from exc
         images: list[GeneratedImage] = []
         for image in response_images:
@@ -230,8 +269,7 @@ class ImageGenerationService:
                 images.append(
                     {
                         "id": f"{request_id}_{index}",
-                        "url": uploaded["url"],
-                        "mime_type": uploaded["mime_type"],
+                        **uploaded,
                         "watermark_requested": watermark,
                         # Watermark is a configured extension; standard OpenAI
                         # Images does not report whether it was applied.
@@ -241,8 +279,18 @@ class ImageGenerationService:
         return images
 
     def _download(self, source_url: str, destination: Path) -> None:
-        request = Request(source_url, headers={"User-Agent": "DeepAgent image tool/1.0"})
         try:
+            # Some OpenAI-compatible local services return /v1/images/.../content.
+            # Resolve against the configured provider, never the browser origin.
+            parsed = urlsplit(source_url)
+            if not parsed.scheme:
+                if parsed.netloc:
+                    raise ValueError("Protocol-relative output URL")
+                source_url = urljoin(self.settings.image_api_base_url.rstrip("/") + "/", source_url)
+                parsed = urlsplit(source_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+                raise ValueError("Invalid provider output URL")
+            request = Request(source_url, headers={"User-Agent": "DeepAgent image tool/1.0"})
             with urlopen(request, timeout=self.settings.image_download_timeout_seconds) as response:
                 with destination.open("wb") as output:
                     while chunk := response.read(1024 * 1024):
@@ -252,13 +300,17 @@ class ImageGenerationService:
 
     def _upload(self, local_file: Path, object_key: str) -> dict[str, str]:
         try:
+            if self.media_store is not None:
+                return self.media_store.upload(local_file, object_key)
             return upload_file(self.settings, local_file, object_key)
         except Exception as exc:
             raise ImageGenerationError("生成的图片上传失败") from exc
 
     def _object_key(self, request_id: str, index: int, suffix: str) -> str:
-        prefix = self.settings.image_upload_prefix.strip("/")
         name = f"generated-{index}{suffix}"
+        if self.media_store is not None:
+            return f"images/{request_id}/{name}"
+        prefix = self.settings.image_upload_prefix.strip("/")
         return f"{prefix}/{request_id}/{name}" if prefix else f"{request_id}/{name}"
 
     @staticmethod

@@ -12,6 +12,7 @@ cos_python_sdk_v5==1.9.44
 crcmod==1.7
 cryptography==49.0.0
 deepagents==0.7.35
+e2b==2.5.0
 mcp==2.2.0
 distro==1.9.0
 docstring_parser==0.18.0
@@ -96,3 +97,11 @@ rpds-py==2026.6.3
 sse-starlette==3.4.11
 truststore==0.10.4
 xlsxwriter==3.3.0
+dockerfile-parse==2.0.1
+protobuf==7.36.2
+python-dateutil==4.0.0
+rich==15.0.0
+markdown-it-py==4.3.0
+mdurl==0.1.2
+pygments==2.21.0
+tzdata==2026.6

@@ -14,10 +14,22 @@ class AgentRuntime:
         self.agent: Any | None = None
         self._agents_by_skill_set: dict[tuple[str, ...], Any] = {}
         self._subagents_by_skill_set: dict[tuple[str, ...], Any] = {}
+        self.sandbox_manager: Any | None = None
+
+    def get_sandbox_manager(self):
+        if not getattr(self.settings, "sandbox_enabled", False):
+            return None
+        if self.sandbox_manager is None:
+            from app.sandbox.manager import SandboxManager
+            manager = SandboxManager(self.settings)
+            manager.provider.validate()
+            self.sandbox_manager = manager
+        return self.sandbox_manager
 
     def start(self) -> None:
         if self.settings.agent_backend == "echo":
             return
+        self.get_sandbox_manager()
         from langgraph.checkpoint.postgres import PostgresSaver
         from psycopg.rows import dict_row
         from psycopg_pool import ConnectionPool
@@ -53,8 +65,29 @@ class AgentRuntime:
                 kwargs["subagents"] = compiled_subagents()
         if child:
             kwargs["checkpointer"] = None
+            # Video jobs and uploaded media belong to the authenticated main
+            # conversation; isolated child workspaces cannot submit these jobs.
+            video_tools = {"submit_image_video", "submit_audio_video", "get_video_status", "download_video"}
+            kwargs["tools"] = [item for item in kwargs["tools"]
+                               if getattr(item, "name", getattr(item, "__name__", "")) not in video_tools]
         skills = skill_paths or []
-        if skills:
+        if getattr(self.settings, "sandbox_enabled", False) and not child:
+            from deepagents.backends.composite import CompositeBackend
+            from deepagents.backends.state import StateBackend
+            from app.sandbox.backend import SANDBOX_PROMPT, TencentSandboxBackend, selected_skills_backend
+            from app.sandbox.artifacts import make_publish_sandbox_files
+
+            catalog, skill_files = selected_skills_backend(self.settings, active_skill_ids)
+            kwargs["tools"] = [*kwargs["tools"], make_publish_sandbox_files(self.get_sandbox_manager(), skill_files)]
+            kwargs["backend"] = CompositeBackend(
+                default=TencentSandboxBackend(self.get_sandbox_manager(), skill_files),
+                routes={"/skills/": catalog, "/state/": StateBackend()},
+                artifacts_root="/state",
+            )
+            kwargs["system_prompt"] = SANDBOX_PROMPT
+            if skills:
+                kwargs["skills"] = ["/skills/"]
+        elif skills:
             from deepagents.backends.composite import CompositeBackend
             from deepagents.backends.filesystem import FilesystemBackend
             from deepagents.backends.state import StateBackend
@@ -65,7 +98,31 @@ class AgentRuntime:
             )
             # DeepAgents discovers child directories of each source, not the source itself.
             kwargs["skills"] = ["/"]
+        if not child:
+            from deepagents.backends.state import StateBackend
+
+            backend = kwargs.setdefault("backend", StateBackend())
+            # DeepAgents replaces its built-in middleware by matching name.
+            kwargs["middleware"].append(self.create_summary_middleware(kwargs["model"], backend))
         return kwargs
+
+    def create_summary_middleware(self, model, backend):
+        from deepagents.middleware.summarization import (
+            DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
+            SummarizationMiddleware,
+            compute_summarization_defaults,
+        )
+
+        defaults = compute_summarization_defaults(model)
+        return SummarizationMiddleware(
+            model=model,
+            backend=backend,
+            trigger=("tokens", getattr(self.settings, "agent_summary_trigger_tokens", 100000)),
+            keep=("messages", 6),
+            summary_prompt=DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
+            trim_tokens_to_summarize=None,
+            truncate_args_settings=defaults["truncate_args_settings"],
+        )
 
     def get_agent(self, active_skill_ids: list[str]) -> Any:
         if self.settings.agent_backend == "echo":
@@ -82,7 +139,7 @@ class AgentRuntime:
             )
         return self._agents_by_skill_set[key]
 
-    def get_subagent(self, active_skill_ids: list[str], agent_name: str = "general-purpose") -> Any:
+    def get_subagent(self, active_skill_ids: list[str], agent_name: str = "general-purpose", *, workspace=None) -> Any:
         from app.skills import SkillRegistry
         from app.subagents import READ_TOOLS, SUBAGENTS
         from langchain.agents import create_agent
@@ -90,7 +147,6 @@ class AgentRuntime:
         from deepagents.backends.state import StateBackend
         from deepagents.middleware.filesystem import FilesystemMiddleware
         from deepagents.middleware.skills import SkillsMiddleware
-        from deepagents.middleware.summarization import create_summarization_middleware
 
         if agent_name not in SUBAGENTS:
             raise ValueError(f"未知子 agent 类型：{agent_name}")
@@ -99,20 +155,43 @@ class AgentRuntime:
         if read_only:
             selected = tuple(skill for skill in selected if skill == "enterprise-policy")
         key = (agent_name, *selected)
-        if key not in self._subagents_by_skill_set:
-            kwargs = self.deep_agent_kwargs(SkillRegistry(self.settings).paths_for(selected), selected, child=True)
+        if workspace is not None or key not in self._subagents_by_skill_set:
+            kwargs = self.deep_agent_kwargs(
+                [] if workspace is not None else SkillRegistry(self.settings).paths_for(selected), selected, child=True,
+            )
             backend = kwargs.pop("backend", None) or StateBackend()
             skills = kwargs.pop("skills", [])
+            if workspace is not None:
+                from deepagents.backends.composite import CompositeBackend
+                from app.sandbox.backend import selected_skills_backend
+                from app.tools import make_workspace_generate_image
+
+                kwargs["tools"] = [make_workspace_generate_image(self.settings, workspace)
+                    if getattr(item, "__name__", "") == "generate_image" else item for item in kwargs["tools"]]
+
+                catalog, _ = selected_skills_backend(self.settings, selected)
+                backend = CompositeBackend(default=workspace, routes={"/skills/": catalog},
+                                           artifacts_root=workspace.directory + "/.internal")
+                skills = ["/skills/"] if selected else []
             if read_only:
                 kwargs["tools"] = [item for item in kwargs["tools"] if getattr(item, "name", getattr(item, "__name__", "")) in READ_TOOLS]
-            fs_kwargs = {"tools": ["ls", "read_file", "glob", "grep"]} if read_only else {}
+            fs_kwargs = {}
+            if workspace is not None:
+                fs_kwargs["tools"] = ["ls", "read_file", "write_file", "edit_file", "glob", "grep"]
+            elif read_only:
+                fs_kwargs["tools"] = ["ls", "read_file", "glob", "grep"]
             kwargs["middleware"].insert(0, FilesystemMiddleware(backend=backend, **fs_kwargs))
             if skills:
                 kwargs["middleware"].append(SkillsMiddleware(backend=backend, sources=skills))
-            kwargs["middleware"].extend([create_summarization_middleware(kwargs["model"], backend), ModelRefusalMiddleware()])
+            kwargs["middleware"].extend([self.create_summary_middleware(kwargs["model"], backend), ModelRefusalMiddleware()])
             # CompiledSubAgent accepts native LangChain graphs. Constructing the
             # child explicitly means no default task tool or recursive delegation.
-            self._subagents_by_skill_set[key] = create_agent(**kwargs)
+            graph = create_agent(**kwargs)
+            if workspace is not None:
+                # Task identity and output directory must never leak through
+                # the skill-set graph cache into another task or user.
+                return graph
+            self._subagents_by_skill_set[key] = graph
         return self._subagents_by_skill_set[key]
 
     def filesystem_root(self) -> Path:
@@ -153,6 +232,7 @@ class AgentRuntime:
         self.agent = None
         self._agents_by_skill_set.clear()
         self._subagents_by_skill_set.clear()
+        self.sandbox_manager = None
 
     def create_model(self, *, temperature: float = 0.2) -> Any:
         from langchain_openai import ChatOpenAI

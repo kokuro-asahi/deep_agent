@@ -1,0 +1,52 @@
+import React from 'react';
+import { cleanup, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Artifact } from '../src/components/Messages.jsx';
+
+afterEach(cleanup);
+
+describe('sandbox file delivery', () => {
+  it('shows generic files with their own extension and download label', () => {
+    render(<Artifact block={{ type: 'file', metadata: { url: 'https://example.com/result.csv',
+      file_name: 'result.csv', mime_type: 'text/csv', size_bytes: 1024 } }} />);
+    expect(screen.getByText('CSV')).toBeTruthy();
+    expect(screen.getByRole('link', { name: '下载文件' }).getAttribute('href')).toBe('https://example.com/result.csv');
+    expect(screen.queryByText('可编辑 PowerPoint')).toBeNull();
+  });
+
+  it('keeps editable PPT download cards after sandbox delivery', () => {
+    render(<Artifact block={{ type: 'file', metadata: { url: 'https://example.com/report.pptx',
+      file_name: 'report.pptx', slide_count: 3, preview_status: 'unavailable' } }} />);
+    expect(screen.getByText('PPTX')).toBeTruthy();
+    expect(screen.getByRole('link', { name: '下载 PPT' })).toBeTruthy();
+    expect(screen.getByText(/3 页/)).toBeTruthy();
+  });
+});
+
+describe('private mounted COS artifacts', () => {
+  const token = 'signed_payload.' + 'a'.repeat(64);
+  const url = `/v1/artifacts/sandbox/${token}/report.pptx`;
+  const previewUrl = `/v1/artifacts/sandbox/${token}/preview.pdf`;
+
+  it('renders same-origin downloads and uses the authenticated preview endpoint directly', async () => {
+    const { fireEvent, waitFor } = await import('@testing-library/react');
+    const { container } = render(<Artifact block={{ type: 'file', metadata: {
+      url, file_name: 'report.pptx', preview_status: 'ready',
+      preview_url: previewUrl, preview_mime_type: 'application/pdf',
+    } }} />);
+    expect(screen.getByRole('link', { name: '下载 PPT' }).getAttribute('href')).toBe(url);
+    const frame = screen.getByTitle('report.pptx 预览');
+    expect(frame.hasAttribute('src')).toBe(false);
+    const details = container.querySelector('details');
+    details.open = true;
+    fireEvent(details, new Event('toggle'));
+    await waitFor(() => expect(frame.getAttribute('src')).toBe(`${previewUrl}#view=FitH`));
+  });
+
+  it.each(['//evil.example/report.csv', '/v1/artifacts/sandbox/bad/report.csv',
+    `/v1/artifacts/sandbox/${token}/report.csv?redirect=evil`, '/other/report.csv'])
+  ('rejects unrecognized relative download links: %s', (url) => {
+    const { container } = render(<Artifact block={{ type: 'file', metadata: { url } }} />);
+    expect(container.children).toHaveLength(0);
+  });
+});

@@ -27,15 +27,41 @@ def get_current_time(timezone_name: str = "Asia/Shanghai") -> str:
 def generate_image(
     prompt: str,
     n: int = 1,
+    reference_images: list[str] | None = None,
 ) -> dict[str, Any]:
-    """根据提示词生成图片并上传至 COS。
+    """根据提示词生成图片，或使用参考图编辑、垫图生图，并上传至 COS。
 
+    用户要求参考上传图片、修改图片、换背景、保持人物或构图时，必须传入 reference_images，不能只用文字复述图片。
+    reference_images 按顺序提供 1–8 张图：用户上传图片用消息中的 /workspace 完整路径，
+    本工具之前生成的图片优先使用返回的 path；也支持返回的登录下载链接及历史 COS URL。
+    不要使用服务器本机路径。
+    prompt 明确每张图的用途以及需要保留、修改的内容。有参考图时由主 Agent 调用编辑接口。
     n 为生成数量，默认 1；仅在用户明确需要多个方案时增大该值。
-    模型、图片尺寸、输出格式及水印均使用当前模型服务的默认配置。
+    模型、输出格式及水印使用当前配置；参考图编辑的目标尺寸使用 IMAGE_DEFAULT_SIZE。
     成功后图片会由前端自动展示。单独生图时简短确认，勿重复输出图片链接或交付报告。
-    如果图片用于 PPT 等后续任务，保留返回的真实 URL，继续调用相应工具完成最终交付，不能停在生图步骤。
+    图片保存到当前会话沙箱 COS；后续视频、剪辑或 PPT 任务使用返回的 path 直接读取，继续交付最终文件。
     """
-    return ImageGenerationService(get_settings()).generate_and_upload(prompt, n=n)
+    settings = get_settings()
+    options = {}
+    if reference_images is not None:
+        from app.image_references import load_reference_images
+        options["reference_images"] = load_reference_images(settings, reference_images)
+    return ImageGenerationService(settings).generate_and_upload(prompt, n=n, **options)
+
+
+def make_workspace_generate_image(settings, workspace):
+    def generate_image(prompt: str, n: int = 1, reference_images: list[str] | None = None) -> dict[str, Any]:
+        """生成图片并保存到本子任务的沙箱成果目录，返回 path 和登录后可访问的预览链接。
+
+        后续制作使用返回的 path。参考图编辑需由主 Agent 调用，请将具体需求和材料路径交给主 Agent。
+        """
+        if reference_images is not None:
+            raise ValueError("参考图编辑需要由主 Agent 调用")
+        from app.sandbox.generated import GeneratedMediaStore
+        storage = GeneratedMediaStore(settings, workspace=workspace)
+        return ImageGenerationService(settings, media_store=storage).generate_and_upload(prompt, n=n)
+
+    return generate_image
 
 
 def bocha_search(query: str, count: int = 5, freshness: str = "noLimit") -> dict[str, Any]:
@@ -203,6 +229,9 @@ def get_agent_tools(active_skill_ids: tuple[str, ...] = ()) -> list[Callable[...
     ]
     if get_settings().image_generation_enabled:
         built_in_tools.append(generate_image)
+    if getattr(get_settings(), "video_generation_enabled", False):
+        from app.video_generation import submit_image_video, submit_audio_video, get_video_status, download_video
+        built_in_tools.extend([submit_image_video, submit_audio_video, get_video_status, download_video])
     skill_tools = skill_tool_registry.tools_for(active_skill_ids)
     built_in_names = {tool.__name__ for tool in built_in_tools}
     duplicate_names = built_in_names.intersection(tool.__name__ for tool in skill_tools)

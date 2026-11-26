@@ -142,12 +142,53 @@ describe('streaming conversations', () => {
     expect(app.state().messages.some((message) => message.text?.includes('duplicate'))).toBe(false);
     expect(app.state().messages.at(-1).text).toBe('PPT 完成');
   });
-  it('reports an interrupted or malformed stream and unlocks the composer', async () => {
+  it('keeps a submitted task running when its progress connection is interrupted', async () => {
     for (const text of [sse('message.delta', { text: 'partial' }), 'event: message.delta\ndata: {broken}\n\n']) {
       const app = await begin(); app.output.push(text); app.output.close(); await app.running;
-      expect(app.state().status).toBe('failed'); expect(app.state().busy).toBe(false);
-      expect(app.state().messages.at(-1).role).toBe('error');
+      expect(app.state().status).toBe('running'); expect(app.state().busy).toBe(true);
+      expect(app.state().streamError).toContain('任务状态');
     }
+  });
+  it.each(['network error', 'terminated', 'Load failed'])('preserves partial output and background task state after %s', async (message) => {
+    const app = await begin();
+    app.output.push(sse('run.started', { thread_id: 'current', run_id: 'run-1' })
+      + sse('tool.call.started', { tool_type: 'read_file', tool_call_id: 'finished' })
+      + sse('tool.call.completed', { tool_type: 'read_file', tool_call_id: 'finished', result: 'saved' })
+      + sse('tool.call.started', { tool_type: 'generate_image', tool_call_id: 'pending' })
+      + sse('message.delta', { text: '已经返回的内容' }));
+    await vi.waitFor(() => expect(app.frames.size).toBe(1));
+    app.output.fail(new TypeError(message)); await app.running;
+    expect(app.state()).toMatchObject({ busy: true, status: 'running', runId: 'run-1', threadId: 'current' });
+    expect(app.state().messages.find((item) => item.toolKey === 'finished')).toMatchObject({ status: 'completed', data: { result: 'saved' } });
+    expect(app.state().messages.find((item) => item.toolKey === 'pending').status).toBe('running');
+    expect(app.state().messages.some((item) => item.text === '已经返回的内容')).toBe(true);
+    expect(app.state().streamError).toContain('关闭页面不会停止后台任务');
+    expect(app.state().messages.at(-1).text).not.toContain(message);
+    expect(app.fetchImpl.mock.calls.filter(([path]) => path === '/v1/runs')).toHaveLength(1);
+  });
+  it('does not mark background tools as stopped when only the subscription ends', async () => {
+    const app = await begin();
+    app.output.push(sse('tool.call.started', { tool_type: 'bocha_search', tool_call_id: 'search' }));
+    app.output.close(); await app.running;
+    expect(app.state().messages.find((item) => item.toolKey === 'search').status).toBe('running');
+    expect(app.state().streamError).toContain('关闭页面不会停止后台任务');
+  });
+  it.each(['run.completed', 'run.failed'])('keeps %s authoritative when the connection then breaks', async (event) => {
+    const app = await begin();
+    app.output.push(sse('message.delta', { text: '最终内容' }) + sse(event, { error: { message: '模型失败详情' } }));
+    await vi.waitFor(() => expect(app.state().status).toBe(event.split('.')[1]));
+    app.output.fail(new TypeError('network error')); await app.running;
+    expect(app.state().status).toBe(event.split('.')[1]);
+    expect(app.state().messages.filter((item) => item.role === 'error').map((item) => item.text))
+      .toEqual(event === 'run.failed' ? ['模型失败详情'] : []);
+    expect(app.state().busy).toBe(false);
+  });
+  it('explains a connection failure before response headers without resubmitting the run', async () => {
+    const app = makeWorkspace({ routes: { '/v1/runs': () => { throw new TypeError('Failed to fetch'); } } });
+    await app.workspace.start(); app.workspace.configure({ prompt: 'question' }); await app.workspace.send();
+    expect(app.state()).toMatchObject({ status: 'failed', busy: false });
+    expect(app.state().messages.at(-1).text).toBe('无法连接服务，请重新打开对话确认任务是否已提交。');
+    expect(app.fetchImpl.mock.calls.filter(([path]) => path === '/v1/runs')).toHaveLength(1);
   });
   it('starts new chats with role and skill selection, then reuses the saved thread', async () => {
     const bodies = [];

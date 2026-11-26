@@ -41,6 +41,10 @@ AGENT_BACKEND=deepagents
 
 应用优先读取 `AGENT_MODEL`，未设置时回退到 `MODEL`。`OPENAI_API_KEY` 和 `OPENAI_BASE_URL` 优先于上述百炼配置。若之前在 `.env` 或终端环境中设置过这两项，启动前请清除对应的值。
 
+需要给主 Agent 启用腾讯云 AGS 沙箱时，参见 [AGS 接入与 COS 配置](docs/architecture/tencent-sandbox.md)。沙箱默认关闭。
+PPT 技能通过沙箱独立脚本运行，需要开启沙箱，并在沙箱镜像中提供 PPT 依赖；镜像构建文件
+位于独立项目 `/opt/Workspace/CRX/deepagent_sandbox/Dockerfile`。知识库 MCP 继续由现有服务器调用。
+
 如果按第一步新建了数据库，数据库配置沿用模板的默认值。使用已有数据库时，填写实际连接信息。
 
 ```dotenv

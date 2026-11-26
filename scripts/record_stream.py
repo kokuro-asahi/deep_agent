@@ -63,7 +63,10 @@ async def record_stream(args: argparse.Namespace) -> None:
 
     async with httpx.AsyncClient(timeout=args.timeout,
                                  headers={"Authorization": f"Bearer {args.token}"}) as client:
-        async with client.stream("POST", args.url, json=payload) as response:
+        submission = await client.post(args.url, json=payload)
+        submission.raise_for_status()
+        run_id = submission.json()["run_id"]
+        async with client.stream("GET", f"{args.url.rstrip('/')}/{run_id}/events") as response:
             if response.is_error:
                 error_body = await response.aread()
                 raise SystemExit(
@@ -121,6 +124,8 @@ def record_event(
     events_file.flush()
     if record["event"] == "message.delta":
         assistant_parts.append(record["data"].get("text", ""))
+    elif record["event"] == "run.snapshot":
+        assistant_parts[:] = [record["data"].get("message") or ""]
     print_event(record)
 
 

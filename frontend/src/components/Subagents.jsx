@@ -22,17 +22,23 @@ export default function Subagents({ state, workspace }) {
   return <div className="subagents-slot"><section className="subagents-panel" aria-label="子 agent 任务">
     <header><strong>子 agent 任务{active ? ` · ${active} 项进行中` : ''}</strong>
       <span className="subtask-automation">自动分派与汇总</span></header>
-    {state.subtaskError && <p className="subtask-error" role="alert">{state.subtaskError}</p>}
-    {!!state.subtasks.length && <div className="subtask-list">{state.subtasks.map((task) => <article className="subtask-card" key={task.task_id}>
-        <div className="subtask-heading"><strong>{names[task.agent_name] || task.agent_name}</strong>
-          <span className={`subtask-status ${task.status}`}>{SUBTASK_LABELS[task.status] || task.status}</span></div>
-        <p className="subtask-instructions">{task.instructions}</p>
-        <small>{task.progress}</small>
+    {state.subtaskError && <div className="subtask-sync-error" role="alert"><strong>子任务状态暂时无法更新</strong>
+      <span>{state.subtasks.length ? '已保留上次同步的任务，正在自动重试。' : '正在自动重试，可继续查看对话。'}</span>
+      <details><summary>错误详情</summary><p className="subtask-error">{state.subtaskError}</p></details>
+      <button type="button" onClick={() => void workspace.refreshSubtasks()}>立即重试</button></div>}
+    {!!state.subtasks.length && <div className="subtask-list">{state.subtasks.map((task, index) => <details className={`subtask-card ${task.status}`} key={task.task_id}>
+        <summary className="subtask-heading"><span className="subtask-avatar" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
+          <span className="subtask-summary"><strong>{names[task.agent_name] || task.agent_name}</strong>
+            <span className="subtask-preview">{task.instructions || '自动分派任务'}</span></span>
+          <span className={`subtask-status ${task.status}`}>{SUBTASK_LABELS[task.status] || task.status}</span><span className="subtask-chevron" aria-hidden="true">›</span></summary>
+        <div className="subtask-detail"><span className="subtask-detail-label">任务指令</span><p className="subtask-instructions">{task.instructions}</p>
+        {task.progress && <p className="subtask-progress">{task.progress}</p>}
         {!!task.todos?.length && <ol className="subtask-todos">{task.todos.map((todo, index) => <li key={index}>
           {todo.status === 'completed' ? '✓' : todo.status === 'in_progress' ? '…' : '○'} {todo.content}</li>)}</ol>}
         {task.error && <p className="subtask-error">{task.error}</p>}
         {task.result && <details><summary>查看结果</summary><div className="markdown" dangerouslySetInnerHTML={{ __html: renderMarkdown(task.result) }} /></details>}
         {task.artifacts?.map((artifact, index) => <Artifact key={artifact.artifact_id || index} block={artifact} />)}
-      </article>)}</div>}
+        </div>
+      </details>)}</div>}
   </section></div>;
 }

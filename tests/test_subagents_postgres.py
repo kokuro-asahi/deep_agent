@@ -31,6 +31,7 @@ def queue_database(request, monkeypatch):
                 with pool.connection() as conn:
                     conn.execute("CREATE TABLE app_users (user_id TEXT PRIMARY KEY, is_active BOOLEAN DEFAULT true)")
                     conn.execute("CREATE TABLE agent_threads (user_id TEXT, thread_id TEXT, context_version INTEGER, PRIMARY KEY(user_id, thread_id))")
+                    conn.execute("CREATE TABLE agent_session_runs (user_id TEXT, thread_id TEXT, run_id TEXT)")
                     conn.execute("INSERT INTO app_users VALUES ('alice', true), ('bob', true)")
                     conn.execute("INSERT INTO agent_threads VALUES ('alice','chat',1), ('bob','chat',1)")
                     setup_subagents(conn)
@@ -97,3 +98,55 @@ def test_lease_expiry_and_context_reset(queue_database):
     assert finished["result"] == finished["error"] == ""
     with pytest.raises(ValueError, match="重置"):
         queue.enqueue(SCOPE, "writer", "过期会话分派", 32)
+
+
+def test_sandbox_tasks_are_pinned_and_files_survive_completion(queue_database):
+    queue, pool = queue_database
+    scope = {**SCOPE, "run_id": "parent", "sandbox_worker_id": "owner"}
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO agent_session_runs VALUES ('alice','chat','parent')")
+    task = queue.enqueue(scope, "researcher", "研究材料", 32)
+    assert queue.claim("other-worker") is None
+    row = queue.claim("owner")
+    assert row["task_id"] == task["task_id"]
+    access = {**scope, "task_id": row["task_id"], "worker_id": "owner"}
+    queue.check_workspace_access(access)
+    for changed in ({"worker_id": "other"}, {"user_id": "bob"}, {"run_id": "other"}, {"context_version": 2}):
+        with pytest.raises(PermissionError):
+            queue.check_workspace_access({**access, **changed})
+    with pool.connection() as conn:
+        conn.execute("UPDATE agent_threads SET context_version=2 WHERE user_id='alice'")
+    with pytest.raises(PermissionError):
+        queue.check_workspace_access(access)
+    with pool.connection() as conn:
+        conn.execute("UPDATE agent_threads SET context_version=1 WHERE user_id='alice'")
+    files = [{"path": f'/workspace/subtasks/{row["task_id"]}/report.md', "size_bytes": 12}]
+    queue.finish(row["task_id"], "owner", "completed", "摘要", files=files)
+    assert queue.get("alice", "chat", 1, row["task_id"])["files"] == files
+    with pytest.raises(PermissionError):
+        queue.check_workspace_access(access)
+
+
+def test_pending_sandbox_task_expires_with_owner_and_parent_shutdown_cancels(queue_database):
+    queue, pool = queue_database
+    scope = {**SCOPE, "run_id": "parent", "sandbox_worker_id": "owner"}
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO agent_session_runs VALUES ('alice','chat','parent')")
+    expired = queue.enqueue(scope, "writer", "进程中断", 32)
+    with pool.connection() as conn:
+        conn.execute("UPDATE agent_subtasks SET lease_until=now()-interval '1 second' WHERE task_id=%s", (expired["task_id"],))
+    queue.heartbeat("owner")
+    assert queue.claim("owner") is None
+    assert queue.get("alice", "chat", 1, expired["task_id"])["status"] == "failed"
+    active = queue.enqueue(scope, "writer", "运行中", 32)
+    queue.claim("owner")
+    pending = queue.enqueue(scope, "researcher", "排队中", 32)
+    queue.stop_sandbox_parent("parent", "owner")
+    assert queue.get("alice", "chat", 1, active["task_id"])["status"] == "cancelling"
+    assert queue.get("alice", "chat", 1, pending["task_id"])["status"] == "cancelled"
+    queue.finish_sandbox_parent("parent", "other")
+    assert queue.get("alice", "chat", 1, active["task_id"])["status"] == "cancelling"
+    queue.finish_sandbox_parent("parent", "owner")
+    assert queue.get("alice", "chat", 1, active["task_id"])["status"] == "cancelled"
+    queue.finish(active["task_id"], "owner", "completed", "迟到", files=[{"path": "late"}])
+    assert queue.get("alice", "chat", 1, active["task_id"])["files"] == []

@@ -51,3 +51,11 @@ tools. The backend loads it only after its skill ID has been selected for a
 conversation. Other files in `scripts/` may support the entrypoint, but are not
 registered automatically. This makes the executable interface deliberate and
 avoids running unrelated helper files as tools.
+
+For local computation, provide a standalone CLI script instead of `scripts/tools.py`.
+The main agent runs it through sandbox `execute`, saves outputs under `/workspace`,
+and calls `publish_sandbox_files` with an output manifest to deliver download cards.
+The `ppt-generation` skill follows this pattern. Its package is uploaded once per
+new sandbox instance; live instances reuse the uploaded files. Scripts must not
+import server `app` modules or require server credentials. Keep remote service
+adapters such as `enterprise-policy` in the existing opt-in `get_tools()` registry.

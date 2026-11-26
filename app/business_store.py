@@ -213,6 +213,13 @@ class BusinessStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_event_logs_run ON agent_event_logs (run_id, created_at ASC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_event_logs_thread ON agent_event_logs (user_id, thread_id, created_at ASC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_event_logs_status ON agent_event_logs (status, created_at DESC)")
+            from app.sandbox.store import setup_sandbox_tables
+            from app.run_events import setup_run_events
+            from app.video_store import setup_video_jobs
+
+            setup_sandbox_tables(conn)
+            setup_run_events(conn)
+            setup_video_jobs(conn)
             conn.commit()
 
     def _ensure_default_admin(self, conn) -> None:
@@ -683,23 +690,6 @@ class BusinessStore:
                     ),
                 )
             conn.commit()
-
-    def reset_context(self, user_id: str, thread_id: str) -> dict[str, Any] | None:
-        with self.connection() as conn:
-            row = conn.execute(
-                """
-                UPDATE agent_threads
-                SET
-                    context_version = context_version + 1,
-                    checkpoint_thread_id = %s || ':' || %s || ':v' || (context_version + 1)::text,
-                    updated_at = now()
-                WHERE user_id = %s AND thread_id = %s
-                RETURNING user_id, thread_id, checkpoint_thread_id, context_version, last_sequence
-                """,
-                (user_id, thread_id, user_id, thread_id),
-            ).fetchone()
-            conn.commit()
-            return row
 
     def paged_conversations(
         self, user_id: str, thread_id: str, page: int, page_size: int

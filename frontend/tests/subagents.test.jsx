@@ -1,6 +1,7 @@
 import React from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import Subagents from '../src/components/Subagents.jsx';
 import App from '../src/App.jsx';
 import { deferred, jsonResponse, makeWorkspace, sse, user } from './helpers.js';
@@ -9,13 +10,16 @@ afterEach(cleanup);
 const task = { task_id: 'sub_1', agent_name: 'writer', instructions: '写作任务', status: 'running',
   progress: '正在撰写', todos: [], artifacts: [], result: '' };
 
-it('renders task progress, safe results and artifacts without manual controls', () => {
+it('keeps child details collapsed and exposes safe results and artifacts on demand', async () => {
   const workspace = { refreshSubtasks: vi.fn() };
   const state = { user, threadId: 'chat', subagentsEnabled: true, subagentTypes: [{ id: 'writer', name: '内容撰写' }],
     subtasks: [task, { ...task, task_id: 'sub_2', status: 'completed', result: '<script>unsafe</script>',
       artifacts: [{ type: 'file', metadata: { url: 'https://example.com/result.pptx', file_name: '成果.pptx' } }] }], prompt: '', imageUrl: '' };
   const { container } = render(<Subagents state={state} workspace={workspace} />);
   expect(screen.getByText('子 agent 任务 · 1 项进行中')).toBeTruthy();
+  expect(container.querySelectorAll('.subtask-card[open]')).toHaveLength(0);
+  const events = userEvent.setup();
+  await events.click(container.querySelectorAll('.subtask-heading')[1]);
   expect(screen.queryByRole('button', { name: /取消/ })).toBeNull();
   expect(container.querySelector('script')).toBeNull();
   expect(screen.getByRole('link', { name: '下载 PPT' }).href).toBe('https://example.com/result.pptx');
@@ -58,7 +62,30 @@ it('prevents an older poll from overwriting a newer task result', async () => {
   expect(app.workspace.cancelSubtask).toBeUndefined();
 });
 
-it('keeps plans and subtasks in one grid row before the conversation and composer', async () => {
+it('ignores an older failed poll after a newer task response succeeds', async () => {
+  const pending = deferred(); let polls = 0;
+  const app = makeWorkspace({ routes: { '/v1/threads/chat/subtasks': () => ++polls === 1
+    ? pending.promise : jsonResponse({ tasks: [task] }) } });
+  await app.workspace.start(); app.workspace.configure({ threadId: 'chat' });
+  const oldPoll = app.workspace.refreshSubtasks();
+  await app.workspace.refreshSubtasks();
+  pending.reject(new TypeError('Failed to fetch')); await oldPoll;
+  expect(app.state().subtaskError).toBe('');
+  expect(app.state().subtasks).toEqual([task]);
+});
+
+it('keeps an empty conversation free of execution chrome', async () => {
+  const app = makeWorkspace({ routes: {
+    '/v1/threads/chat/messages': () => jsonResponse({ messages: [], run_status: 'idle' }),
+  } });
+  const { container } = render(<App workspace={app.workspace} />);
+  await screen.findByRole('button', { name: '退出登录' });
+  await app.workspace.openThread({ thread_id: 'chat' });
+  expect(container.querySelector('.execution-summary')).toBeNull();
+  expect(screen.queryByRole('complementary', { name: '执行详情' })).toBeNull();
+});
+
+it('separates the execution sidebar from the conversation and keeps polling when collapsed', async () => {
   const app = makeWorkspace({ routes: {
     '/v1/subagents': () => jsonResponse({ enabled: true, agents: [{ id: 'writer', name: '内容撰写' }] }),
     '/v1/threads/chat/subtasks': () => jsonResponse({ tasks: [task] }),
@@ -67,11 +94,52 @@ it('keeps plans and subtasks in one grid row before the conversation and compose
   await screen.findByRole('button', { name: '退出登录' });
   await app.workspace.openThread({ thread_id: 'chat' });
   await screen.findByLabelText('子 agent 任务');
-  const workspace = container.querySelector('.workspace');
-  expect([...workspace.children].map((node) => node.className)).toEqual(['topbar', 'run-progress', 'messages', 'composer']);
-  expect(workspace.querySelector('.run-progress .task-plan-slot')).toBeTruthy();
-  expect(workspace.querySelector('.run-progress .subagents-panel')).toBeTruthy();
+  const events = userEvent.setup();
+  const main = container.querySelector('.conversation-main');
+  expect(main.querySelector('.messages')).toBeTruthy();
+  expect(main.querySelector('.composer')).toBeTruthy();
+  expect(main.querySelector('.subagents-panel')).toBeNull();
+  expect(screen.getByRole('complementary', { name: '执行详情' }).querySelector('.subagents-panel')).toBeTruthy();
+  await events.click(screen.getByRole('button', { name: '收起执行详情' }));
+  expect(screen.queryByRole('complementary', { name: '执行详情' })).toBeNull();
+  expect(main.querySelector('.composer')).toBeTruthy();
+  await events.click(screen.getByRole('button', { name: /执行详情/ }));
+  expect(screen.getByRole('complementary', { name: '执行详情' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: '分派任务' })).toBeNull();
+});
+
+it('shows a recoverable sync warning without marking cached tasks as failed', async () => {
+  const workspace = { refreshSubtasks: vi.fn() };
+  render(<Subagents workspace={workspace} state={{ user, threadId: 'chat', subagentsEnabled: true,
+    subagentTypes: [], subtasks: [task], subtaskError: 'Failed to fetch' }} />);
+  expect(screen.getByRole('alert').textContent).toContain('已保留上次同步的任务');
+  expect(screen.getByText('执行中')).toBeTruthy();
+  await userEvent.click(screen.getByRole('button', { name: '立即重试' }));
+  expect(workspace.refreshSubtasks).toHaveBeenCalledTimes(2);
+});
+
+it('groups tool operations in the transcript and opens their records in the sidebar', async () => {
+  const app = makeWorkspace({ routes: { '/v1/runs': () => new Response(
+    sse('run.started', { thread_id: 'chat' })
+    + sse('tool.call.started', { tool_type: 'read_file', tool_call_id: 'read', arguments: { file_path: '/workspace/notes.md' } })
+    + sse('tool.call.completed', { tool_type: 'read_file', tool_call_id: 'read', result: '资料内容' })
+    + sse('tool.call.started', { tool_type: 'task', tool_call_id: 'child' })
+    + sse('tool.call.completed', { tool_type: 'task', tool_call_id: 'child' })
+    + sse('message.delta', { text: '正文汇总' }) + sse('run.completed')) } });
+  render(<App workspace={app.workspace} />);
+  await screen.findByRole('button', { name: '退出登录' });
+  app.workspace.configure({ prompt: '整理内容' }); await app.workspace.send();
+  const transcript = screen.getByLabelText('对话消息');
+  await within(transcript).findByText('正文汇总');
+  expect(transcript.querySelector('.tool-operation')).toBeNull();
+  await userEvent.click(within(transcript).getByRole('button', { name: /已执行 2 项操作/ }));
+  expect(screen.getByRole('tab', { name: /工具记录/ }).getAttribute('aria-selected')).toBe('true');
+  expect(within(screen.getByRole('tabpanel')).getByText('读取文件')).toBeTruthy();
+  const tabs = screen.getAllByRole('tab');
+  tabs[2].focus(); await userEvent.keyboard('{ArrowRight}');
+  expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+  await userEvent.keyboard('{Escape}');
+  expect(screen.queryByRole('complementary', { name: '执行详情' })).toBeNull();
 });
 
 it('keeps the automatic parent summary after a child returns image artifacts', async () => {

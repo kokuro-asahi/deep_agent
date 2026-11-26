@@ -242,7 +242,11 @@ async def run_stream(
     event_name = None
     run_id = ""
 
-    async with client.stream("POST", url, json=body) as response:
+    submission = await client.post(url, json=body)
+    submission.raise_for_status()
+    run_id = submission.json()["run_id"]
+    events_url = f"{url.rstrip('/')}/{run_id}/events"
+    async with client.stream("GET", events_url) as response:
         response.raise_for_status()
         async for line in response.aiter_lines():
             if not line:
@@ -264,6 +268,9 @@ async def run_stream(
             elif event_name == "run.failed":
                 status = "failed"
                 message_parts.append(str(payload.get("error", "")))
+            elif event_name == "run.snapshot":
+                status = payload["status"]
+                message_parts = [payload.get("message") or str(payload.get("error", ""))]
 
     return time.perf_counter() - started, first_delta, status, "".join(message_parts), run_id
 

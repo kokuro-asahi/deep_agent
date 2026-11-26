@@ -1,0 +1,361 @@
+"""Exercise real file tools with a local sandbox transport and fake models."""
+
+import asyncio
+import json
+import threading
+from types import SimpleNamespace
+
+import pytest
+from deepagents.backends.protocol import SandboxBackendProtocol
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
+
+from app.runtime import AgentRuntime
+from app.agent import AgentClient
+from app.observability import run_context
+from app.sandbox.backend import TencentSandboxBackend
+from app.sandbox.subagents import SubagentWorkspaceBackend, material_paths
+from app.subagents import SubagentWorker, _native_result
+from sandbox_helpers import sandbox
+from test_subagents import MemoryQueue, SCOPE, ToolModel, settings
+from langgraph.checkpoint.memory import InMemorySaver
+
+
+def workspace_for(sandbox, *, instructions="研究 `/workspace/input notes.md`", thread="chat", worker="worker"):
+    queue = MemoryQueue()
+    row = queue.enqueue({**SCOPE, "thread_id": thread, "sandbox_worker_id": worker}, "researcher", instructions, 32)
+    row = queue.claim(worker)
+    return SubagentWorkspaceBackend(sandbox.manager, row, worker, queue), queue, row
+
+
+def test_scoped_file_access_parent_visibility_and_cancelled_lease(sandbox):
+    backend, queue, row = workspace_for(sandbox)
+    with sandbox.manager.operation(backend.scope) as handle:
+        handle.files.write("/workspace/input notes.md", "资料")
+        handle.files.write("/workspace/private.md", "unassigned")
+    assert not isinstance(backend, SandboxBackendProtocol)
+    assert backend.read("/workspace/input notes.md").file_data["content"] == "资料"
+    assert backend.read("/workspace/private.md").error
+    assert backend.write("/workspace/input notes.md", "changed").error
+    assert backend.write("/workspace/subtasks/sub_2/report.md", "changed").error
+    assert backend.write(backend.directory + "/../sub_2/report.md", "changed").error
+    assert backend.write("/etc/secret", "changed").error
+    assert backend.read("/etc/passwd").error
+    report = backend.directory + "/report.md"
+    assert backend.write(report, "来源：资料\n结论：初稿").error is None
+    assert backend.edit(report, "初稿", "成稿").error is None
+    assert backend.glob("*.md").matches[0]["path"] == report
+    assert backend.grep("成稿").matches
+    assert backend.ls(backend.directory).entries[0]["path"] == report
+    assert backend.inventory() == [{"path": report, "size_bytes": len("来源：资料\n结论：成稿".encode())}]
+    parent = TencentSandboxBackend(sandbox.manager)
+    config = {"configurable": {"sandbox_scope": backend.scope}}
+    assert RunnableLambda(lambda _: parent.read(report)).invoke(None, config).file_data["content"].endswith("成稿")
+    assert sandbox.provider.created == ["chat"]
+    queue.rows[row["task_id"]]["status"] = "cancelling"
+    assert backend.write(report, "late result").error
+    assert backend.read(report).error
+
+
+def test_directory_grants_and_symlink_escape_are_enforced(sandbox):
+    backend, _, _ = workspace_for(sandbox, instructions="读取 /workspace/materials/ 和 /workspace/one.md 以及 /workspace/exact")
+    with sandbox.manager.operation(backend.scope) as handle:
+        handle.files.write("/workspace/materials/deep/note.md", "permitted")
+        handle.files.write("/workspace/private.md", "private")
+        handle.files.write("/workspace/exact/note.md", "not a directory grant")
+        own = handle.directory / backend.directory.removeprefix("/workspace/")
+        own.mkdir(parents=True)
+        (own / "link.md").symlink_to(handle.directory / "private.md")
+    assert backend.read("/workspace/materials/deep/note.md").error is None
+    assert backend.read("/workspace/materials-other/note.md").error
+    assert backend.read("/workspace/one.md/other").error
+    assert backend.read("/workspace/exact/note.md").error
+    assert backend.ls("/workspace/exact").error
+    assert backend.grep("grant", "/workspace/exact").error
+    assert backend.glob("*.md", "/workspace/exact").error
+    assert backend.read(backend.directory + "/link.md").error
+    assert backend.write(backend.directory + "/link.md", "overwrite").error
+    assert backend.grep("private").error
+    assert backend.glob("**/*").error
+    assert backend.download_files([backend.directory + "/link.md"])[0].error
+    assert backend.upload_files([(backend.directory + "/link.md", b"overwrite")])[0].error
+    assert handle.files.read("/workspace/private.md") == b"private"
+
+
+def test_material_paths_preserve_quoted_names_and_directory_scope():
+    assert material_paths("读取 `/workspace/a b.md`、/workspace/input/，参考 /workspace/a.json。") == (
+        "/workspace/a b.md", "/workspace/input/", "/workspace/a.json",
+    )
+
+
+@pytest.mark.parametrize("agent_name", ["researcher", "reviewer", "writer", "general-purpose"])
+def test_native_child_file_tools_write_to_sandbox_without_shell(sandbox, monkeypatch, agent_name):
+    backend, _, _ = workspace_for(sandbox)
+    target = backend.directory + "/report.md"
+    model = ToolModel(responses=[
+        AIMessage(content="", tool_calls=[{"name": "write_file", "args": {
+            "file_path": target, "content": "完整成果和来源"}, "id": "write"}]),
+        AIMessage(content="文件已完成"),
+    ])
+    runtime = AgentRuntime(settings(sandbox_enabled=True))
+    runtime.sandbox_manager = sandbox.manager
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    graph = runtime.get_subagent([], agent_name, workspace=backend)
+    result = asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "写报告"}]}))
+    assert result["messages"][-1].text == "文件已完成"
+    assert backend.read(target).file_data["content"] == "完整成果和来源"
+    assert "write_file" in model.offered[-1]
+    assert not {"execute", "task", "publish_sandbox_files", "delete"} & model.offered[-1]
+    assert not runtime._subagents_by_skill_set
+
+
+def test_worker_saves_full_response_and_returns_verified_file_paths(sandbox):
+    backend, queue, row = workspace_for(sandbox)
+    full_response = "有据可查的研究成果。" * 350
+
+    class ChildGraph:
+        async def astream(self, inputs, config, **kwargs):
+            assert backend.directory in inputs["messages"][0]["content"]
+            assert "不能安装依赖" in inputs["messages"][0]["content"]
+            yield "updates", {"model": {"messages": [AIMessage(content=full_response)]}}
+
+    runtime = SimpleNamespace(get_sandbox_manager=lambda: sandbox.manager,
+                              get_subagent=lambda skills, name, workspace: ChildGraph())
+    worker = SubagentWorker(settings(sandbox_enabled=True), queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    finished = queue.rows[row["task_id"]]
+    assert finished["status"] == "completed", finished["error"]
+    payload = json.loads(_native_result(finished)["messages"][0].text)
+    path = backend.directory + "/final_response.md"
+    assert len(payload["result"]) < len(full_response)
+    assert payload["files"] == [{"path": path, "size_bytes": len(full_response.encode())}]
+    # The parent still reads it after the task's lease ends.
+    with sandbox.manager.operation(backend.scope) as handle:
+        assert handle.files.read(path).decode() == full_response
+
+
+@pytest.mark.parametrize("failure", ["timeout", "error"])
+def test_worker_returns_saved_chapters_on_failure_for_scoped_continuation(sandbox, failure):
+    backend, queue, row = workspace_for(sandbox)
+    chapter = backend.directory + "/01.md"
+    content = "第一章完整正文，第二章尚未完成。"
+
+    class ChildGraph:
+        async def astream(self, inputs, config, **kwargs):
+            saved = await backend.awrite(chapter, content)
+            assert saved.error is None
+            yield "updates", {"plan": {"todos": [
+                {"content": "第一章", "status": "completed"},
+                {"content": "第二章", "status": "in_progress"},
+            ]}}
+            if failure == "timeout":
+                await asyncio.sleep(10)
+            else:
+                raise RuntimeError("后续章节生成失败")
+
+    runtime = SimpleNamespace(get_sandbox_manager=lambda: sandbox.manager,
+                              get_subagent=lambda skills, name, workspace: ChildGraph())
+    worker = SubagentWorker(settings(sandbox_enabled=True, subagent_timeout_seconds=1), queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    finished = queue.rows[row["task_id"]]
+    payload = json.loads(_native_result(finished)["messages"][0].text)
+    assert payload["status"] == "failed"
+    assert payload["result"] == ""
+    assert payload["error"]
+    if failure == "timeout":
+        assert payload["error"] == "子任务执行超时"
+    assert payload["files"] == [{"path": chapter, "size_bytes": len(content.encode())}]
+    assert finished["todos"][0]["status"] == "completed"
+
+    # A new task can reuse the verified partial output only with an explicit
+    # input grant; it must write missing chapters to its own directory.
+    continuation = queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "writer",
+                                 f"读取 `{chapter}`，只补写第二章", 32)
+    continuation = queue.claim("worker")
+    resumed = SubagentWorkspaceBackend(sandbox.manager, continuation, "worker", queue)
+    assert resumed.read(chapter).file_data["content"] == content
+    assert resumed.write(chapter, "覆盖已完成章节").error
+    assert resumed.write(resumed.directory + "/02.md", "第二章完整正文").error is None
+
+
+@pytest.mark.parametrize("inventory_failure", [None, PermissionError("上下文已失效"), RuntimeError("沙箱不可用")])
+def test_failure_file_collection_preserves_original_error(sandbox, monkeypatch, inventory_failure):
+    _, queue, row = workspace_for(sandbox)
+
+    class ChildGraph:
+        async def astream(self, *args, **kwargs):
+            raise TimeoutError("原始超时")
+            yield  # Keep the failing graph an async iterator.
+
+    if inventory_failure is not None:
+        def failed_inventory(self):
+            raise inventory_failure
+        monkeypatch.setattr(SubagentWorkspaceBackend, "inventory", failed_inventory)
+
+    runtime = SimpleNamespace(get_sandbox_manager=lambda: sandbox.manager,
+                              get_subagent=lambda skills, name, workspace: ChildGraph())
+    worker = SubagentWorker(settings(sandbox_enabled=True), queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    finished = queue.rows[row["task_id"]]
+    assert finished["status"] == "failed"
+    assert finished["error"] == "子任务执行超时"
+    assert finished["files"] == []
+
+
+def test_failed_task_does_not_recover_files_after_context_invalidation(sandbox, monkeypatch):
+    backend, queue, row = workspace_for(sandbox)
+    chapter = backend.directory + "/01.md"
+    inventories = []
+    original = SubagentWorkspaceBackend.inventory
+
+    def checked_inventory(self):
+        inventories.append(self.scope["task_id"])
+        return original(self)
+
+    monkeypatch.setattr(SubagentWorkspaceBackend, "inventory", checked_inventory)
+
+    class ChildGraph:
+        async def astream(self, *args, **kwargs):
+            assert (await backend.awrite(chapter, "旧上下文成果")).error is None
+            queue.rows[row["task_id"]]["status"] = "cancelling"
+            raise RuntimeError("会话已重置")
+            yield
+
+    runtime = SimpleNamespace(get_sandbox_manager=lambda: sandbox.manager,
+                              get_subagent=lambda skills, name, workspace: ChildGraph())
+    worker = SubagentWorker(settings(sandbox_enabled=True), queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    assert inventories == [row["task_id"]]
+    assert queue.rows[row["task_id"]]["status"] == "cancelled"
+    assert queue.rows[row["task_id"]]["files"] == []
+
+
+def test_parallel_children_keep_outputs_separate_and_share_one_session(sandbox):
+    queue = MemoryQueue()
+    rows = [queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "writer", f"任务{n}", 32) for n in range(2)]
+    rows = [queue.claim("worker") for _ in rows]
+    workspaces = [SubagentWorkspaceBackend(sandbox.manager, row, "worker", queue) for row in rows]
+
+    async def run():
+        results = await asyncio.gather(*(workspace.awrite(workspace.directory + "/draft.md", str(n))
+                                         for n, workspace in enumerate(workspaces)))
+        assert all(result.error is None for result in results)
+
+    asyncio.run(run())
+    assert sandbox.provider.created == ["chat"]
+    for n, backend in enumerate(workspaces):
+        assert backend.read(backend.directory + "/draft.md").file_data["content"] == str(n)
+        assert backend.read(workspaces[1 - n].directory + "/draft.md").error
+
+
+def test_async_cancellation_waits_for_inflight_file_operation(sandbox, monkeypatch):
+    backend, _, _ = workspace_for(sandbox)
+    started, release = threading.Event(), threading.Event()
+    original = sandbox.provider.run
+
+    def slow_run(*args, **kwargs):
+        if not started.is_set():
+            started.set()
+            assert release.wait(3)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sandbox.provider, "run", slow_run)
+
+    async def run():
+        operation = asyncio.create_task(backend.awrite(backend.directory + "/draft.md", "已写入"))
+        assert await asyncio.to_thread(started.wait, 3)
+        operation.cancel()
+        await asyncio.sleep(0.01)
+        assert not operation.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+
+    asyncio.run(run())
+    assert backend.read(backend.directory + "/draft.md").file_data["content"] == "已写入"
+
+
+def test_parent_finish_cancels_sandbox_children_before_releasing_workspace():
+    queue = MemoryQueue()
+    worker = SubagentWorker(settings(sandbox_enabled=True), queue)
+    row = queue.enqueue({**SCOPE, "sandbox_worker_id": worker.worker_id}, "writer", "慢任务", 32)
+    queue.claim(worker.worker_id)
+    worker.sandbox_parents.add("parent")
+    stopped = []
+
+    async def run():
+        async def child():
+            try:
+                await asyncio.sleep(10)
+            finally:
+                stopped.append(True)
+        task = asyncio.create_task(child())
+        worker.active[row["task_id"]] = task
+        worker.parent_runs[row["task_id"]] = "parent"
+        await asyncio.sleep(0)
+        await worker.finish_parent("parent")
+        assert task.done()
+        assert stopped == [True]
+        assert queue.rows[row["task_id"]]["status"] == "cancelled"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_parent_dispatch_reads_child_document_and_synthesizes(sandbox, monkeypatch, stream):
+    queue = MemoryQueue()
+    config = settings(sandbox_enabled=True)
+    runtime = AgentRuntime(config)
+    runtime.checkpointer = InMemorySaver()
+    runtime.sandbox_manager = sandbox.manager
+    target = "/workspace/subtasks/sub_1/research.md"
+    parent = ToolModel(responses=[
+        AIMessage(content="", tool_calls=[{"name": "task", "args": {
+            "subagent_type": "researcher", "description": "根据 /workspace/input.md 研究，交付 research.md"}, "id": "delegate"}]),
+        AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": target}, "id": "read-result"}]),
+        AIMessage(content="已读取并验收研究文档，继续制作 PPT"),
+    ])
+    child = ToolModel(responses=[
+        AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": "/workspace/input.md"}, "id": "read-input"}]),
+        AIMessage(content="", tool_calls=[{"name": "write_file", "args": {"file_path": target, "content": "研究结论及来源"}, "id": "write-result"}]),
+        AIMessage(content="研究完成，正文见 " + target),
+    ])
+    models = iter([parent, child])
+    monkeypatch.setattr(runtime, "create_model", lambda: next(models))
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    monkeypatch.setattr("app.agent.runtime", runtime)
+    monkeypatch.setattr("app.subagents.get_settings", lambda: config)
+    monkeypatch.setattr("app.subagents.subagent_store", queue)
+    monkeypatch.setattr("app.run_guard.get_run_guard", sandbox.guard)
+    worker = SubagentWorker(config, queue, runtime)
+    monkeypatch.setattr("app.subagents.subagent_worker", worker)
+    scope = dict(user_id="alice", thread_id="chat", run_id="parent")
+    with sandbox.manager.operation(scope) as handle:
+        handle.files.write("/workspace/input.md", "输入资料")
+
+    async def run():
+        worker.start()
+        try:
+            with run_context(run_id="parent"):
+                args = ([{"role": "user", "content": "研究并制作 PPT"}], "alice", "chat", 1, [])
+                if stream:
+                    events = [event async for event in AgentClient(config).astream_events(*args)]
+                    assert "继续制作 PPT" in "".join(event["text"] for event in events if event["type"] == "text")
+                else:
+                    assert "继续制作 PPT" in (await AgentClient(config).ainvoke(*args))["message"]
+            await worker.finish_parent("parent")
+        finally:
+            await worker.stop()
+
+    asyncio.run(run())
+    assert sandbox.provider.created == ["chat"]
+    tools = [m for m in parent.received[-1] if m.type == "tool"]
+    delegated = json.loads(next(m.text for m in tools if m.name == "task"))
+    assert target in {file["path"] for file in delegated["files"]}
+    assert any("研究结论及来源" in m.text for m in tools if m.name == "read_file")
+    assert all("execute" not in offered for offered in child.offered)

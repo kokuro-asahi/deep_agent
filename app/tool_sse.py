@@ -2,6 +2,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.errors import ErrorCode, error_info
+from app.sandbox.delivery import is_sandbox_artifact_url
+
+
+def _artifact_url(url):
+    return is_sandbox_artifact_url(url) or urlparse(url).scheme in {"http", "https"}
 
 
 def tool_trace_sse_event(run_id: str, message: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
@@ -82,7 +87,7 @@ def subagent_artifacts_from_tool_trace(message: dict[str, Any]) -> list[dict[str
         metadata = artifact.get("metadata")
         if not isinstance(metadata, dict) or not isinstance(metadata.get("url"), str):
             continue
-        if urlparse(metadata["url"]).scheme in {"http", "https"}:
+        if _artifact_url(metadata["url"]):
             artifacts.append(artifact)
     return artifacts
 
@@ -94,7 +99,7 @@ def file_artifacts_from_tool_trace(message: dict[str, Any]) -> list[dict[str, An
     if not isinstance(content, list) or not content or not isinstance(content[0], dict):
         return []
     record = content[0]
-    if record.get("status") == "error" or record.get("tool_name") != "generate_ppt":
+    if record.get("status") == "error" or record.get("tool_name") not in {"generate_ppt", "publish_sandbox_files", "download_video"}:
         return []
     result = tool_result_content(record.get("result"))
     if not isinstance(result, dict) or result.get("status") != "succeeded":
@@ -106,7 +111,7 @@ def file_artifacts_from_tool_trace(message: dict[str, Any]) -> list[dict[str, An
     for index, file in enumerate(files):
         if not isinstance(file, dict) or not isinstance(file.get("url"), str):
             continue
-        if urlparse(file["url"]).scheme not in {"https", "http"}:
+        if not _artifact_url(file["url"]):
             continue
         artifacts.append({
             "artifact_id": str(file.get("id") or f"{result.get('request_id', 'ppt')}_{index + 1}"),
@@ -116,6 +121,7 @@ def file_artifacts_from_tool_trace(message: dict[str, Any]) -> list[dict[str, An
                 "file_name": file.get("file_name") or "presentation.pptx",
                 "mime_type": file.get("mime_type") or "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                 "size_bytes": file.get("size_bytes"),
+                **({"path": file["path"]} if file.get("path") else {}),
                 "slide_count": file.get("slide_count"),
                 "theme": file.get("theme"),
                 "theme_name": file.get("theme_name"),
@@ -129,13 +135,18 @@ def file_artifacts_from_tool_trace(message: dict[str, Any]) -> list[dict[str, An
 def _file_preview_metadata(file: dict[str, Any]) -> dict[str, Any]:
     metadata = {"preview_status": file.get("preview_status")}
     preview_url = file.get("preview_url")
+    if (file.get("mime_type") == "video/mp4" and is_sandbox_artifact_url(preview_url)
+            and is_sandbox_artifact_url(file["url"])):
+        return {"preview_url": preview_url}
     if isinstance(preview_url, str):
         try:
             preview = urlparse(preview_url)
             source = urlparse(file["url"])
+            own_urls = is_sandbox_artifact_url(preview_url) and is_sandbox_artifact_url(file["url"])
+            public_urls = (preview.scheme in {"http", "https"} and preview.netloc == source.netloc
+                           and not preview.username and not preview.password)
             if (file.get("preview_status") == "ready" and file.get("preview_mime_type") == "application/pdf"
-                    and preview.scheme in {"http", "https"} and preview.netloc == source.netloc
-                    and not preview.username and not preview.password and preview.path.lower().endswith(".pdf")):
+                    and (own_urls or public_urls) and preview.path.lower().endswith(".pdf")):
                 metadata.update(preview_url=preview_url, preview_mime_type="application/pdf")
         except ValueError:
             pass
@@ -168,7 +179,8 @@ def image_artifacts_from_tool_trace(message: dict[str, Any]) -> list[dict[str, A
         image_id = image.get("id") or result.get("request_id") or f"image_{index + 1}"
         metadata = {
             "url": url,
-            "preview_url": url,
+            "preview_url": image.get("preview_url") or url,
+            **({"path": image["path"]} if image.get("path") else {}),
             "mime_type": image.get("mime_type") or "image/png",
             "file_name": _file_name_from_url(url),
             "watermark_requested": image.get("watermark_requested"),

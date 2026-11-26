@@ -1,4 +1,5 @@
 import json
+import asyncio
 from collections.abc import AsyncIterator
 from asyncio import to_thread
 from typing import Any
@@ -41,7 +42,7 @@ class AgentClient:
 
         agent = self._ensure_agent(active_skill_ids)
         config = _agent_config(messages, user_id, thread_id, context_version, active_skill_ids)
-        result = await to_thread(
+        result = await join_thread(
             agent.invoke,
             {"messages": messages},
             config,
@@ -82,55 +83,58 @@ class AgentClient:
             _agent_config(messages, user_id, thread_id, context_version, active_skill_ids),
             stream_mode=["messages", "updates"],
         )
-        tool_call_chunks: dict[str, dict[str, Any]] = {}
-        emitted_tool_calls: set[str] = set()
-        tool_callbacks = 0
-        total_usage = empty_usage()
-        while True:
-            event = await to_thread(_next_stream_item, stream)
-            if event is _STREAM_DONE:
-                break
-            mode, event = event
-            if mode == "updates":
-                for update in event.values():
-                    if isinstance(update, dict) and "todos" in update:
-                        yield {"type": "plan", "todos": normalize_todos(update["todos"])}
-                continue
-            candidate = _candidate_message(event)
-            usage = usage_from_message(candidate)
-            if any(usage.values()):
-                add_usage(total_usage, usage)
-                yield {"type": "usage", "usage": usage}
-            text = _extract_stream_text(candidate)
-            if text:
-                yield {"type": "text", "text": text}
-            for record in _extract_stream_tool_calls(candidate, tool_call_chunks):
+        try:
+            tool_call_chunks: dict[str, dict[str, Any]] = {}
+            emitted_tool_calls: set[str] = set()
+            tool_callbacks = 0
+            total_usage = empty_usage()
+            while True:
+                event = await join_thread(_next_stream_item, stream)
+                if event is _STREAM_DONE:
+                    break
+                mode, event = event
+                if mode == "updates":
+                    for update in event.values():
+                        if isinstance(update, dict) and "todos" in update:
+                            yield {"type": "plan", "todos": normalize_todos(update["todos"])}
+                    continue
+                candidate = _candidate_message(event)
+                usage = usage_from_message(candidate)
+                if any(usage.values()):
+                    add_usage(total_usage, usage)
+                    yield {"type": "usage", "usage": usage}
+                text = _extract_stream_text(candidate)
+                if text:
+                    yield {"type": "text", "text": text}
+                for record in _extract_stream_tool_calls(candidate, tool_call_chunks):
+                    key = _trace_key(record)
+                    if key in emitted_tool_calls:
+                        continue
+                    emitted_tool_calls.add(key)
+                    yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
+                callback = _tool_callback_record(candidate)
+                if callback:
+                    tool_callbacks += 1
+                    _raise_if_tool_call_limit_exceeded(tool_callbacks, self.settings.max_tool_calls)
+                    tool_call_id = callback.get("tool_call_id")
+                    if tool_call_id:
+                        record = _tool_call_record_from_chunks(tool_call_chunks, tool_call_id)
+                        key = _trace_key(record) if record else ""
+                        if record and key not in emitted_tool_calls:
+                            emitted_tool_calls.add(key)
+                            yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
+                    yield {"type": "trace", "message": {"role": "tool_callback", "content": [callback]}}
+
+            for record in _flush_tool_call_chunks(tool_call_chunks):
                 key = _trace_key(record)
                 if key in emitted_tool_calls:
                     continue
                 emitted_tool_calls.add(key)
                 yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
-            callback = _tool_callback_record(candidate)
-            if callback:
-                tool_callbacks += 1
-                _raise_if_tool_call_limit_exceeded(tool_callbacks, self.settings.max_tool_calls)
-                tool_call_id = callback.get("tool_call_id")
-                if tool_call_id:
-                    record = _tool_call_record_from_chunks(tool_call_chunks, tool_call_id)
-                    key = _trace_key(record) if record else ""
-                    if record and key not in emitted_tool_calls:
-                        emitted_tool_calls.add(key)
-                        yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
-                yield {"type": "trace", "message": {"role": "tool_callback", "content": [callback]}}
-
-        for record in _flush_tool_call_chunks(tool_call_chunks):
-            key = _trace_key(record)
-            if key in emitted_tool_calls:
-                continue
-            emitted_tool_calls.add(key)
-            yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
-        if any(total_usage.values()):
-            yield {"type": "usage_total", "usage": total_usage}
+            if any(total_usage.values()):
+                yield {"type": "usage_total", "usage": total_usage}
+        finally:
+            await join_thread(stream.close)
 
 
 def _agent_config(messages, user_id, thread_id, context_version, active_skill_ids):
@@ -146,7 +150,26 @@ def _agent_config(messages, user_id, thread_id, context_version, active_skill_id
         "run_id": run_id_var.get() or f"invoke_{uuid4().hex}", "active_skill_ids": list(active_skill_ids),
         "role_prompt": next((m["content"] for m in reversed(messages) if m.get("role") == "system"), ""),
     }
+    if getattr(runtime.settings, "sandbox_enabled", False):
+        config["configurable"]["sandbox_scope"] = {
+            "user_id": user_id, "thread_id": thread_id,
+            "run_id": config["configurable"]["subagent_scope"]["run_id"],
+        }
     return config
+
+
+async def join_thread(operation, *args, **kwargs):
+    """Cancellation must not release a Session lock while sync work continues."""
+    task = asyncio.create_task(to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # The SDK process timeout still bounds shell execution. Await the sync
+        # call before callers close streams or release the Run lock.
+        try:
+            await asyncio.shield(task)
+        finally:
+            raise
 
 
 def _last_user_text(messages: list[dict[str, Any]]) -> str:
@@ -310,11 +333,23 @@ def _extract_stream_tool_calls(
     records = _tool_call_records(message)
 
     chunks = getattr(message, "tool_call_chunks", None) or []
+    message_id = getattr(message, "id", None)
+    updated = []
     for index, chunk in enumerate(chunks):
         chunk_id = _get_value(chunk, "id")
         chunk_index = _get_value(chunk, "index")
-        key = str(chunk_id or chunk_index or index)
+        stream_index = chunk_index if chunk_index is not None else index
+        # Only the first OpenAI-compatible delta normally contains the call ID.
+        # Associate subsequent argument deltas by message and index, including 0.
+        previous_key = next((key for key, value in reversed(tool_call_chunks.items())
+                             if value.get("stream_message_id") == message_id
+                             and value.get("stream_index") == stream_index
+                             and (not chunk_id or not value.get("tool_call_id"))), None)
+        key = str(chunk_id) if chunk_id else previous_key or f"{message_id}:{stream_index}"
+        if chunk_id and previous_key and previous_key != key:
+            tool_call_chunks[key] = tool_call_chunks.pop(previous_key)
         current = tool_call_chunks.setdefault(key, {"tool_call_id": chunk_id, "tool_name": "", "arguments": ""})
+        current.update(stream_message_id=message_id, stream_index=stream_index)
         if chunk_id:
             current["tool_call_id"] = chunk_id
         name = _get_value(chunk, "name")
@@ -325,7 +360,13 @@ def _extract_stream_tool_calls(
             current["arguments"] += args
         elif isinstance(args, dict):
             current["arguments"] = json.dumps(args, ensure_ascii=False)
+        updated.append(current)
 
+    if chunks:
+        # LangChain's per-delta tool_calls may contain empty or partial arguments.
+        # Emit the accumulated record only when its JSON object is complete.
+        return [record for chunk in updated
+                if _stream_tool_call_arguments_ready(record := _tool_call_record_from_chunk(chunk))]
     if records:
         return [record for record in records if _stream_tool_call_arguments_ready(record)]
     return []
@@ -365,10 +406,12 @@ def _tool_call_record_from_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
 
 
 def _stream_tool_call_arguments_ready(record: dict[str, Any]) -> bool:
+    if not record.get("tool_name"):
+        return False
     arguments = record.get("arguments")
     if record.get("tool_name") == "bocha_search":
         return isinstance(arguments, dict) and bool(arguments)
-    return arguments is not None
+    return isinstance(arguments, dict)
 
 
 def _tool_callback_record(message: Any) -> dict[str, Any] | None:

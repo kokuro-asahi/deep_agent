@@ -31,10 +31,13 @@ def test_policy_tools_are_opt_in():
 
 def test_selected_skill_discovery_and_file_isolation(monkeypatch):
     from deepagents.backends.protocol import LsResult
+    from deepagents.backends.state import StateBackend
     from deepagents.middleware.skills import _list_skills
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
+    monkeypatch.setattr(Settings, "sandbox_enabled", False)
     runtime = AgentRuntime(Settings())
-    monkeypatch.setattr(runtime, "create_model", lambda: None)
+    monkeypatch.setattr(runtime, "create_model", lambda: FakeListChatModel(responses=["summary"]))
     paths = SkillRegistry(runtime.settings).paths_for(["enterprise-policy"])
     kwargs = runtime.deep_agent_kwargs(paths, ("enterprise-policy",))
     backend = kwargs["backend"]
@@ -43,7 +46,7 @@ def test_selected_skill_discovery_and_file_isolation(monkeypatch):
     discovered = _list_skills(backend, kwargs["skills"][0])
     assert [s["name"] for s in discovered] == ["enterprise-policy"]
     assert len(backend.routes) == 1
-    assert "backend" not in runtime.deep_agent_kwargs([])
+    assert isinstance(runtime.deep_agent_kwargs([])["backend"], StateBackend)
 
 
 def test_policy_bridge_preserves_results_and_arguments():

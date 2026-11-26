@@ -20,20 +20,30 @@ class ErrorCode(str, Enum):
     VALIDATION_FAILED = "VALIDATION_FAILED"
     THREAD_NOT_FOUND = "THREAD_NOT_FOUND"
     IMAGE_DOWNLOAD_FAILED = "IMAGE_DOWNLOAD_FAILED"
+    ATTACHMENT_IMPORT_FAILED = "ATTACHMENT_IMPORT_FAILED"
+    ATTACHMENT_UPLOAD_FAILED = "ATTACHMENT_UPLOAD_FAILED"
+    DOCUMENT_PARSE_FAILED = "DOCUMENT_PARSE_FAILED"
     MODEL_PROVIDER_FAILED = "MODEL_PROVIDER_FAILED"
     TOOL_CALL_FAILED = "TOOL_CALL_FAILED"
     DB_OPERATION_FAILED = "DB_OPERATION_FAILED"
     AGENT_RUN_FAILED = "AGENT_RUN_FAILED"
+    SESSION_BUSY = "SESSION_BUSY"
+    SANDBOX_UNAVAILABLE = "SANDBOX_UNAVAILABLE"
 
 
 DEFAULT_ERROR_MESSAGES = {
     ErrorCode.VALIDATION_FAILED: "请求参数校验失败",
     ErrorCode.THREAD_NOT_FOUND: "会话不存在",
     ErrorCode.IMAGE_DOWNLOAD_FAILED: "图片下载失败",
+    ErrorCode.ATTACHMENT_IMPORT_FAILED: "附件导入失败",
+    ErrorCode.ATTACHMENT_UPLOAD_FAILED: "附件上传失败",
+    ErrorCode.DOCUMENT_PARSE_FAILED: "PDF 解析失败",
     ErrorCode.MODEL_PROVIDER_FAILED: "模型服务调用失败",
     ErrorCode.TOOL_CALL_FAILED: "工具调用失败",
     ErrorCode.DB_OPERATION_FAILED: "数据存储失败",
     ErrorCode.AGENT_RUN_FAILED: "Agent 执行失败",
+    ErrorCode.SESSION_BUSY: "当前会话正在执行，请等待完成后再提交",
+    ErrorCode.SANDBOX_UNAVAILABLE: "沙箱暂时不可用",
 }
 
 
@@ -87,6 +97,8 @@ def validate_image_inputs(content: list[dict[str, Any]]) -> None:
     for block in content:
         if block.get("type") != "image":
             continue
+        if block.get("_model_url"):
+            continue  # Backend-validated imported image, supplied inline to the model.
         url = block.get("url", "")
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -97,6 +109,8 @@ def preflight_image_downloads(content: list[dict[str, Any]]) -> None:
     validate_image_inputs(content)
     for block in content:
         if block.get("type") != "image":
+            continue
+        if block.get("_model_url"):
             continue
         url = block.get("url", "")
         try:

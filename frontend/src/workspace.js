@@ -7,20 +7,27 @@ export const ROLES = [
   ['screenwriter', '编剧助手'], ['storyboard_artist', '分镜设计师'],
 ];
 export const STATUS_LABELS = {
-  idle: '等待提问', ready: '准备就绪', running: '正在查询', completed: '已完成',
-  failed: '查询失败', unhealthy: '服务异常', offline: '服务未连接', signed_out: '请先登录',
+  idle: '等待提问', ready: '准备就绪', running: '正在执行', completed: '已完成',
+  failed: '执行失败', unhealthy: '服务异常', offline: '服务未连接', signed_out: '请先登录',
 };
 const TOOL_PROGRESS = {
   write_todos: '正在整理执行计划…', bocha_search: '正在搜索网络资料…',
   search_enterprise_policy: '正在检索制度资料…', generate_image: '正在生成配图…',
-  generate_ppt: '正在生成 PPT 和预览…', read_file: '正在读取参考资料…',
+  publish_sandbox_files: '正在交付生成文件…', read_file: '正在读取参考资料…',
   task: '子 agent 正在执行，完成后自动汇总…',
   list_subagent_tasks: '正在查看后台任务…',
 };
 const emptyPlan = () => ({ todos: [], status: '', label: '正在处理请求…' });
 const emptyAdmin = () => ({ open: false, loading: false, saving: false, users: [], total: 0,
   offset: 0, query: '', error: '', notice: '', revision: 0 });
+const emptyWorkspaceFiles = (open = false) => ({ open, path: '/workspace', entries: [], loading: false,
+  error: '', enabled: true, initialized: false, loaded: false, nextCursor: null, refreshVersion: 0 });
+const emptyFilePreview = () => ({ path: '', name: '', loading: false, error: '', data: null });
+const emptySummaryHistory = (open = false) => ({ open, contextVersion: '', currentContextVersion: 1,
+  entries: [], loading: false, loaded: false, error: '', nextCursor: null, refreshVersion: 0 });
 const cancelled = () => new DOMException('请求已取消', 'AbortError');
+const STREAM_INTERRUPTED = '进度连接已断开，任务仍在后台执行，正在重新连接…';
+const MAX_ATTACHMENTS = 8, MAX_FILE_BYTES = 50 * 1024 * 1024, MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export function normalizeTodos(todos) {
   return Array.isArray(todos) ? todos.filter((todo) => todo && typeof todo.content === 'string'
@@ -43,20 +50,29 @@ export function planSummary(plan) {
 // belonging to a previous account, conversation, or administrator dialog.
 export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   requestFrame = (callback) => requestAnimationFrame(callback),
-  cancelFrame = (id) => cancelAnimationFrame(id) } = {}) {
+  cancelFrame = (id) => cancelAnimationFrame(id), reconnectDelay = 500 } = {}) {
   let state = {
     user: null, checking: true, loginBusy: false, loginError: '', loggingOut: false,
     busy: false, status: 'signed_out', threadId: '', agentRole: DEFAULT_AGENT_ROLE,
     agentPrompt: '', runId: '-', skills: [], selectedSkills: [], skillsError: '',
     threads: [], threadsError: '', messages: [], plan: emptyPlan(),
     subtasks: [], subtaskError: '', subagentTypes: [], subagentsEnabled: false,
+    workspaceFiles: emptyWorkspaceFiles(),
+    filePreview: emptyFilePreview(),
+    summaryHistory: emptySummaryHistory(),
     settingsOpen: false, imageOpen: false, prompt: '', imageUrl: '', admin: emptyAdmin(),
+    attachments: [], attachmentError: '', streamError: '',
   };
   const listeners = new Set();
   let authVersion = 0, viewVersion = 0, threadVersion = 0, accountVersion = 0, nextId = 0;
   let controller = null, frame = null, assistantId = null, pendingText = '', suppressText = false;
   let disposed = false;
   let subtaskRevision = 0;
+  let fileRevision = 0;
+  let previewRevision = 0;
+  let summaryRevision = 0;
+  let uploadRevision = 0, activeUserMessageId = null;
+  const uploadFiles = new Map();
   const progressTools = new Map();
   function set(patch) {
     if (disposed) return;
@@ -67,7 +83,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   function validAuth(version) { if (disposed || version !== authVersion) throw cancelled(); }
   function append(message) {
     const id = ++nextId;
-    set({ messages: [...state.messages, { id, ...message }] });
+    set({ messages: [...state.messages, { id, runId: state.runId, ...message }] });
     return id;
   }
   function errorMessage(error) { return error?.message || String(error); }
@@ -79,12 +95,77 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     if (frame !== null) cancelFrame(frame);
     frame = null; assistantId = null; pendingText = ''; suppressText = false;
     progressTools.clear();
+    activeUserMessageId = null;
+  }
+  function releaseAttachment(id) {
+    const entry = uploadFiles.get(id);
+    entry?.controller?.abort();
+    if (entry?.previewUrl) URL.revokeObjectURL?.(entry.previewUrl);
+    uploadFiles.delete(id);
+  }
+  function clearAttachments() {
+    uploadRevision += 1;
+    for (const id of uploadFiles.keys()) releaseAttachment(id);
+    set({ attachments: [], attachmentError: '' });
+  }
+  function updateAttachment(id, patch) {
+    if (uploadFiles.has(id)) set({ attachments: state.attachments.map((item) => item.id === id ? { ...item, ...patch } : item) });
+  }
+  async function uploadAttachment(id) {
+    const entry = uploadFiles.get(id);
+    if (!entry || !state.user || state.loggingOut || disposed) return;
+    const revision = uploadRevision;
+    entry.controller?.abort();
+    entry.controller = new AbortController();
+    updateAttachment(id, { status: 'uploading', error: '', content: null });
+    const body = new FormData(); body.append('file', entry.file);
+    try {
+      const data = await json('/v1/attachments', { method: 'POST', body, signal: entry.controller.signal });
+      if (revision !== uploadRevision || !uploadFiles.has(id)) return;
+      if (!['image', 'file'].includes(data.type) || !data.url || !data.source_file_id)
+        throw new Error('上传响应缺少文件信息，请重试');
+      const { expires_at, ...content } = data;
+      updateAttachment(id, { status: 'ready', content, expiresAt: expires_at || null });
+    } catch (error) {
+      if (revision === uploadRevision && uploadFiles.has(id) && error.name !== 'AbortError')
+        updateAttachment(id, { status: 'failed', error: errorMessage(error) });
+    }
+  }
+  async function addFiles(files) {
+    if (!state.user || state.loggingOut || state.busy || disposed) return;
+    const added = [], errors = [];
+    let slots = MAX_ATTACHMENTS - state.attachments.length;
+    for (const file of Array.from(files || [])) {
+      if (!slots) { errors.push('每条消息最多添加 8 个附件'); break; }
+      const image = file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|svg|heic)$/i.test(file.name);
+      if (image && !/\.(png|jpe?g|webp)$/i.test(file.name)) {
+        errors.push(`${file.name}：图片仅支持 PNG、JPEG、WebP`); continue;
+      }
+      if (file.size > (image ? MAX_IMAGE_BYTES : MAX_FILE_BYTES)) {
+        errors.push(`${file.name}：${image ? '图片最大 10 MiB' : '文件最大 50 MiB'}`); continue;
+      }
+      const id = ++nextId;
+      const previewUrl = image && URL.createObjectURL ? URL.createObjectURL(file) : '';
+      uploadFiles.set(id, { file, previewUrl, controller: null });
+      added.push({ id, name: file.name, size: file.size, previewUrl, status: 'uploading', error: '', content: null });
+      slots -= 1;
+    }
+    set({ attachments: [...state.attachments, ...added], attachmentError: errors.join('；') });
+    await Promise.all(added.map((item) => uploadAttachment(item.id)));
+  }
+  function removeAttachment(id) {
+    releaseAttachment(id);
+    set({ attachments: state.attachments.filter((item) => item.id !== id), attachmentError: '' });
   }
   function resetConversation() {
     stopRun();
+    clearAttachments();
+    fileRevision += 1;
+    previewRevision += 1;
+    summaryRevision += 1;
     set({ threadId: '', agentRole: DEFAULT_AGENT_ROLE, runId: '-', messages: [],
-      prompt: '', imageUrl: '', busy: false, plan: emptyPlan(), status: 'idle',
-      subtasks: [], subtaskError: '' });
+      prompt: '', imageUrl: '', busy: false, plan: emptyPlan(), status: 'idle', streamError: '',
+      subtasks: [], subtaskError: '', workspaceFiles: emptyWorkspaceFiles(), filePreview: emptyFilePreview(), summaryHistory: emptySummaryHistory() });
   }
   function requireLogin(message = '') {
     authVersion += 1; threadVersion += 1; accountVersion += 1;
@@ -156,7 +237,95 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       if (view === viewVersion && revision === subtaskRevision && threadId === state.threadId)
         set({ subtasks: data.tasks || [], subtaskError: '' });
     } catch (error) {
-      if (view === viewVersion && error.name !== 'AbortError') set({ subtaskError: `子任务加载失败：${errorMessage(error)}` });
+      if (view === viewVersion && revision === subtaskRevision && threadId === state.threadId && error.name !== 'AbortError')
+        set({ subtaskError: `子任务加载失败：${errorMessage(error)}` });
+    }
+  }
+  function setWorkspaceFilesOpen(open) {
+    if (open === state.workspaceFiles.open) return;
+    if (!open) { fileRevision += 1; summaryRevision += 1; closeWorkspaceFile(); }
+    set({ workspaceFiles: { ...state.workspaceFiles, open, loading: false } });
+    if (!open) set({ summaryHistory: { ...state.summaryHistory, loading: false } });
+  }
+  function closeWorkspaceFile() {
+    previewRevision += 1;
+    set({ filePreview: emptyFilePreview() });
+  }
+  async function openWorkspaceFile(path) {
+    if (!state.user || !state.threadId || !state.workspaceFiles.open || state.loggingOut) return;
+    const revision = ++previewRevision, threadId = state.threadId, version = authVersion;
+    const current = () => revision === previewRevision && version === authVersion && threadId === state.threadId
+      && state.workspaceFiles.open && !state.loggingOut;
+    set({ filePreview: { path, name: path.split('/').pop(), loading: true, error: '', data: null } });
+    try {
+      const params = new URLSearchParams({ path });
+      const data = await json(`/v1/threads/${encodeURIComponent(threadId)}/files/preview?${params}`);
+      if (current()) set({ filePreview: { ...state.filePreview, data, loading: false } });
+    } catch (error) {
+      if (current() && error.name !== 'AbortError')
+        set({ filePreview: { ...state.filePreview, error: errorMessage(error), loading: false } });
+    }
+  }
+  function setSummaryHistoryOpen(open) {
+    if (!state.user?.is_admin || state.loggingOut) return;
+    if (!open) summaryRevision += 1;
+    set({ summaryHistory: { ...state.summaryHistory, open, loading: false } });
+  }
+  async function loadSummaryHistory(contextVersion = state.summaryHistory.contextVersion, append = false) {
+    if (!state.user?.is_admin || !state.threadId || state.loggingOut) return;
+    const threadId = state.threadId, version = authVersion, history = state.summaryHistory;
+    const cursor = append && history.contextVersion === contextVersion ? history.nextCursor : null;
+    if (append && !cursor) return;
+    const revision = ++summaryRevision;
+    const current = () => revision === summaryRevision && version === authVersion
+      && threadId === state.threadId && state.user?.is_admin && !state.loggingOut;
+    set({ summaryHistory: { ...history, contextVersion, loading: true, error: '',
+      ...(contextVersion !== history.contextVersion ? { entries: [], loaded: false, nextCursor: null } : {}) } });
+    try {
+      const params = new URLSearchParams();
+      if (contextVersion) params.set('context_version', contextVersion);
+      if (cursor) params.set('cursor', cursor);
+      const data = await json(`/v1/threads/${encodeURIComponent(threadId)}/summaries?${params}`);
+      if (!current()) return;
+      const entries = cursor ? [...new Map([...state.summaryHistory.entries, ...(data.summaries || [])]
+        .map((entry) => [entry.checkpoint_id, entry])).values()] : data.summaries || [];
+      set({ summaryHistory: { ...state.summaryHistory, entries, loaded: true,
+        currentContextVersion: data.current_context_version || 1, nextCursor: data.next_cursor || null } });
+    } catch (error) {
+      if (current() && error.name !== 'AbortError')
+        set({ summaryHistory: { ...state.summaryHistory, error: errorMessage(error),
+          ...(error.status === 403 ? { entries: [], nextCursor: null, loaded: false } : {}) } });
+    } finally {
+      if (current()) set({ summaryHistory: { ...state.summaryHistory, loading: false } });
+    }
+  }
+  async function loadWorkspaceFiles(path = state.workspaceFiles.path, append = false) {
+    if (!state.user || !state.threadId || state.loggingOut) return;
+    const threadId = state.threadId, version = authVersion;
+    const files = state.workspaceFiles;
+    const cursor = append && files.path === path ? files.nextCursor : null;
+    if (append && !cursor) return;
+    const revision = ++fileRevision;
+    if (path !== files.path) closeWorkspaceFile();
+    const current = () => revision === fileRevision && threadId === state.threadId && version === authVersion;
+    set({ workspaceFiles: { ...files, path, loading: true, error: '',
+      ...(path !== files.path ? { entries: [], loaded: false, nextCursor: null } : {}) } });
+    try {
+      const params = new URLSearchParams({ path });
+      if (cursor) params.set('cursor', cursor);
+      const data = await json(`/v1/threads/${encodeURIComponent(threadId)}/files?${params}`);
+      if (!current()) return;
+      const incoming = data.entries || [];
+      const entries = cursor ? [...new Map([...state.workspaceFiles.entries, ...incoming]
+        .map((entry) => [entry.path, entry])).values()] : incoming;
+      entries.sort((a, b) => (a.kind !== 'directory') - (b.kind !== 'directory') || a.name.localeCompare(b.name));
+      set({ workspaceFiles: { ...state.workspaceFiles, path: data.path || path, entries, loaded: true,
+        enabled: data.enabled !== false, initialized: data.initialized === true, nextCursor: data.next_cursor || null } });
+    } catch (error) {
+      if (current() && error.name !== 'AbortError')
+        set({ workspaceFiles: { ...state.workspaceFiles, error: errorMessage(error) } });
+    } finally {
+      if (current()) set({ workspaceFiles: { ...state.workspaceFiles, loading: false } });
     }
   }
   async function checkHealth() {
@@ -223,6 +392,10 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     if (status !== 'running') progressTools.clear();
     set({ plan: { ...state.plan, todos: normalizeTodos(todos), status } });
   }
+  function interruptUnfinishedTools() {
+    set({ messages: state.messages.map((message) => message.role === 'tool' && message.status === 'running'
+      ? { ...message, status: 'interrupted' } : message) });
+  }
   function toolProgress(data, status) {
     const key = data.tool_call_id || data.tool_type || 'tool';
     if (status === 'running') progressTools.set(key, TOOL_PROGRESS[data.tool_type] || '正在执行工具…');
@@ -239,6 +412,17 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       progressTools.clear();
       set({ plan: { ...emptyPlan(), status: 'running' }, status: 'running' });
       applyRunMeta(data);
+    } else if (['attachments.imported', 'attachments.parsing', 'attachments.parsed', 'attachments.parse_failed'].includes(event)) {
+      const imported = data.attachments || [];
+      set({ messages: state.messages.map((message) => message.id === activeUserMessageId
+        ? { ...message, artifacts: (message.artifacts || []).map((block) => imported.find((item) =>
+          (block.source_file_id && item.source_file_id === block.source_file_id)
+          || (block.attachment_id && item.attachment_id === block.attachment_id)
+          || (!block.source_file_id && !block.attachment_id && item.file_name === block.file_name
+            && item.size_bytes === block.size_bytes)) || block) } : message),
+        plan: { ...state.plan, label: event === 'attachments.parsing' ? '正在解析 PDF…'
+          : event === 'attachments.parse_failed' ? 'PDF 解析失败'
+          : event === 'attachments.parsed' ? 'PDF 已解析，正在处理…' : '附件已就绪，正在处理…' } });
     } else if (event === 'plan.updated') {
       if (data.thread_id && data.thread_id !== state.threadId) return;
       setPlan(data.todos, 'running');
@@ -251,7 +435,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       const status = { started: 'running', completed: 'completed', failed: 'failed' }[event.split('.').pop()];
       if (!status) return;
       toolProgress(data, status);
-      if (event === 'tool.call.started' && data.tool_type === 'generate_ppt') suppressText = false;
+      if (event === 'tool.call.started' && ['generate_ppt', 'publish_sandbox_files'].includes(data.tool_type)) suppressText = false;
       if (data.tool_type === 'write_todos') return;
       const key = data.tool_call_id || data.tool_type || 'unknown_tool';
       const previous = state.messages.find((message) => message.toolKey === key);
@@ -261,26 +445,48 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     } else if (event === 'artifact.created') {
       finishAssistant();
       append({ role: 'assistant', text: '', artifacts: [data.artifact] });
+      if (data.artifact?.metadata?.path?.startsWith('/workspace/')) {
+        set({ workspaceFiles: { ...state.workspaceFiles, refreshVersion: state.workspaceFiles.refreshVersion + 1 } });
+      }
       const delegated = state.messages.some((message) => message.toolKey === data.tool_call_id && message.data?.tool_type === 'task');
       if (data.artifact?.type === 'image' && !delegated) suppressText = true;
       if (data.artifact?.type === 'file') suppressText = false;
     } else if (event === 'run.completed' || event === 'run.failed') {
       finishAssistant();
       const status = event === 'run.completed' ? 'completed' : 'failed';
+      interruptUnfinishedTools();
       setPlan(data.todos || state.plan.todos, status);
       applyRunMeta(data);
       set({ status });
       if (status === 'failed') append({ role: 'error', text: data.error?.message || 'run failed' });
     }
   }
-  function parseEvent(raw) {
+  function parseEvent(raw, subscription) {
     const lines = raw.split('\n');
+    const id = Number(lines.find((line) => line.startsWith('id:'))?.slice(3).trim());
+    if (id && id <= subscription.cursor) return;
     const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
     const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
-    if (event && data) handleEvent(event, JSON.parse(data));
+    if (event && data) {
+      const payload = JSON.parse(data);
+      if (event === 'run.snapshot') {
+        subscription.snapshot = true;
+        handleEvent(payload.status === 'completed' ? 'run.completed' : 'run.failed', payload);
+      } else handleEvent(event, payload);
+      if (id) subscription.cursor = id;
+      subscription.failures = 0;
+      if (state.streamError) set({ streamError: '' });
+    }
   }
-  async function runStream(body, view) {
-    const { response, version } = await request('/v1/runs', { ...post(body), signal: controller.signal });
+  async function runStream(subscription, view) {
+    let result;
+    try { result = await request(`/v1/runs/${encodeURIComponent(subscription.runId)}/events?after=${subscription.cursor}`,
+      { signal: subscription.signal }); }
+    catch (error) {
+      if (error.name === 'TypeError') throw new Error('无法连接服务，请检查网络后重试。', { cause: error });
+      throw error;
+    }
+    const { response, version } = result;
     if (view !== viewVersion) throw cancelled();
     if (!response.ok || !response.body) {
       await readJson({ response, version });
@@ -291,7 +497,16 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     let buffer = '';
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        let chunk;
+        try { chunk = await reader.read(); }
+        catch (error) {
+          validAuth(version);
+          if (view !== viewVersion || error.name === 'AbortError') throw cancelled();
+          // A terminal event is authoritative even if the connection then fails.
+          if (['completed', 'failed'].includes(state.status)) break;
+          throw new Error(STREAM_INTERRUPTED, { cause: error });
+        }
+        const { done, value } = chunk;
         validAuth(version);
         if (view !== viewVersion) throw cancelled();
         buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
@@ -299,45 +514,110 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
         let boundary;
         while ((boundary = buffer.indexOf('\n\n')) !== -1) {
           const raw = buffer.slice(0, boundary); buffer = buffer.slice(boundary + 2);
-          parseEvent(raw);
+          parseEvent(raw, subscription);
         }
         if (done) break;
       }
-      if (buffer.trim()) parseEvent(buffer);
-      if (state.status === 'running') throw new Error('连接已中断，请重试或查看对话历史。');
+      if (buffer.trim()) parseEvent(buffer, subscription);
+      if (state.status === 'running') throw new Error(STREAM_INTERRUPTED);
     } finally {
       try { await reader.cancel(); } catch { /* The request may already be aborted. */ }
       reader.releaseLock();
     }
   }
+  async function observeRun(runId, view, signal) {
+    const subscription = { runId, cursor: 0, failures: 0, signal, snapshot: false };
+    while (view === viewVersion && !signal.aborted) {
+      try {
+        await runStream(subscription, view);
+        if (subscription.snapshot) {
+          // Restores saved artifacts and full text after a restart or terminal
+          // snapshot, without appending a second copy of partially seen output.
+          const data = await json(`/v1/threads/${encodeURIComponent(state.threadId)}/messages?page=1&page_size=100`);
+          if (view !== viewVersion) return;
+          const messages = historyMessages(data);
+          set({ messages });
+        }
+        return;
+      } catch (error) {
+        if (view !== viewVersion || signal.aborted || error.name === 'AbortError') return;
+        finishAssistant();
+        subscription.failures += 1;
+        set({ streamError: subscription.failures > 3
+          ? '暂时无法连接进度，请重新连接查看任务状态。关闭页面不会停止后台任务。' : STREAM_INTERRUPTED });
+        if (subscription.failures > 3) return;
+        await new Promise((resolve) => {
+          const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); resolve(); };
+          const timer = setTimeout(finish, reconnectDelay * 2 ** (subscription.failures - 1));
+          signal.addEventListener('abort', finish, { once: true });
+        });
+      }
+    }
+  }
+  function finishObservation(view) {
+    if (view !== viewVersion) return;
+    finishAssistant(); controller = null;
+    set({ busy: state.status === 'running', workspaceFiles: { ...state.workspaceFiles,
+      refreshVersion: state.workspaceFiles.refreshVersion + 1 },
+      summaryHistory: { ...state.summaryHistory, refreshVersion: state.summaryHistory.refreshVersion + 1 } });
+  }
   async function send() {
     if (!state.user || state.busy || state.loggingOut) return;
     const text = state.prompt.trim(), imageUrl = state.imageUrl.trim();
-    if (!text && !imageUrl) return;
+    if (!text && !imageUrl && !state.attachments.length) return;
+    if (state.attachments.some((item) => item.status !== 'ready')) {
+      set({ attachmentError: '请等待附件上传完成，或重试、移除上传失败的附件。' }); return;
+    }
+    if (state.attachments.length + Number(!!imageUrl) > MAX_ATTACHMENTS) {
+      set({ attachmentError: '每条消息最多添加 8 个附件（含图片链接）。' }); return;
+    }
+    const expired = state.attachments.filter((item) => item.expiresAt && Date.parse(item.expiresAt) <= Date.now() + 30000);
+    if (expired.length) {
+      for (const item of expired) updateAttachment(item.id, { status: 'failed', error: '上传链接已过期，请重试上传' });
+      return;
+    }
     if (!state.threadId.trim() && !state.agentRole && !state.agentPrompt.trim()) {
       append({ role: 'error', text: '新会话使用 custom prompt 时，需要填写 Agent Prompt' }); return;
     }
     const body = { thread_id: state.threadId.trim() || null, stream: true, content: [] };
     if (text) body.content.push({ type: 'text', text });
     if (imageUrl) body.content.push({ type: 'image', url: imageUrl, mime_type: 'image/png', file_name: imageUrl.split('/').pop() || 'image.png' });
+    const attachments = state.attachments.map((item) => item.content);
+    body.content.push(...attachments);
     if (!body.thread_id) {
       body.agent_role = state.agentRole || null;
       if (!body.agent_role) body.agent_prompt = state.agentPrompt.trim();
       body.active_skill_ids = [...state.selectedSkills];
     }
     const view = ++viewVersion;
+    set({ runId: '-', streamError: '' });
     finishAssistant(); suppressText = false; progressTools.clear();
-    append({ role: 'user', text: [text, imageUrl && `[image] ${imageUrl}`].filter(Boolean).join('\n') });
+    activeUserMessageId = append({ role: 'user', text: [text, imageUrl && `[image] ${imageUrl}`].filter(Boolean).join('\n'),
+      artifacts: attachments });
+    clearAttachments();
     set({ busy: true, status: 'running', prompt: '', imageUrl: '', plan: { ...emptyPlan(), status: 'running' } });
     controller = new AbortController();
-    try { await runStream(body, view); }
+    try {
+      let result;
+      try { result = await request('/v1/runs', { ...post(body), signal: controller.signal }); }
+      catch (error) {
+        if (error.name === 'TypeError') throw new Error('无法连接服务，请重新打开对话确认任务是否已提交。', { cause: error });
+        throw error;
+      }
+      const accepted = await readJson(result);
+      if (view !== viewVersion) return;
+      applyRunMeta(accepted);
+      set({ messages: state.messages.map((message) => message.id === activeUserMessageId
+        ? { ...message, runId: accepted.run_id } : message) });
+      await observeRun(accepted.run_id, view, controller.signal);
+    }
     catch (error) {
       if (view === viewVersion && error.name !== 'AbortError') {
-        finishAssistant(); setPlan(state.plan.todos, 'failed');
+        finishAssistant(); interruptUnfinishedTools(); setPlan(state.plan.todos, 'failed');
         append({ role: 'error', text: errorMessage(error) }); set({ status: 'failed' });
       }
     } finally {
-      if (view === viewVersion) { finishAssistant(); controller = null; set({ busy: false }); }
+      finishObservation(view);
     }
   }
   function structuredMessage(role, blocks) {
@@ -346,20 +626,35 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     return { id: ++nextId, role, text: hideText ? '' : blocks.filter((block) => block.type === 'text').map((block) => block.text).join('\n'),
       artifacts: blocks.filter((block) => ['image', 'file'].includes(block.type)) };
   }
+  function historyMessages(data, activeRunId = null) {
+    return [...(data.messages || [])].reverse().flatMap((conversation) => ['user', 'assistant']
+      .filter((role) => conversation[role]?.content?.length && !(role === 'assistant' && conversation.run_id === activeRunId))
+      .map((role) => ({ ...structuredMessage(role, conversation[role].content), runId: conversation.run_id })));
+  }
   async function openThread(thread) {
     if (!state.user || state.loggingOut) return;
     stopRun(); const view = viewVersion;
+    clearAttachments();
+    fileRevision += 1;
+    previewRevision += 1;
+    summaryRevision += 1;
     set({ threadId: thread.thread_id, agentRole: thread.agent_role || '', busy: false,
-      runId: '-', messages: [], plan: emptyPlan(), prompt: '', imageUrl: '', status: 'idle',
-      subtasks: [], subtaskError: '' });
+      runId: '-', messages: [], plan: emptyPlan(), prompt: '', imageUrl: '', status: 'idle', streamError: '',
+      subtasks: [], subtaskError: '', workspaceFiles: emptyWorkspaceFiles(state.workspaceFiles.open), filePreview: emptyFilePreview(),
+      summaryHistory: emptySummaryHistory(state.summaryHistory.open) });
     try {
       const data = await json(`/v1/threads/${encodeURIComponent(thread.thread_id)}/messages?page=1&page_size=100`);
       if (view !== viewVersion) return;
-      const messages = [...(data.messages || [])].reverse().flatMap((conversation) => ['user', 'assistant']
-        .filter((role) => conversation[role]?.content?.length)
-        .map((role) => structuredMessage(role, conversation[role].content)));
-      set({ messages, status: data.run_status || 'idle' });
+      const messages = historyMessages(data, data.active_run_id);
+      set({ messages, status: data.run_status || 'idle', busy: !!data.active_run_id,
+        runId: data.active_run_id || '-' });
       setPlan(data.todos || [], data.run_status || '');
+      if (data.active_run_id) {
+        activeUserMessageId = messages.find((message) => message.role === 'user' && message.runId === data.active_run_id)?.id;
+        controller = new AbortController();
+        try { await observeRun(data.active_run_id, view, controller.signal); }
+        finally { finishObservation(view); }
+      }
     } catch (error) {
       if (view === viewVersion && error.name !== 'AbortError') append({ role: 'error', text: `历史消息加载失败：${errorMessage(error)}` });
     }
@@ -395,6 +690,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       if (account.user_id === state.user.user_id) {
         if (values.password) { requireLogin('密码已更新，请使用新密码重新登录。'); return; }
         set({ user: { user_id: account.user_id, username: account.username, access_level: account.access_level, is_admin: account.is_admin } });
+        if (!account.is_admin) { summaryRevision += 1; set({ summaryHistory: emptySummaryHistory() }); }
       }
       setAdmin({ saving: false, notice: userId ? '账号已更新。' : '账号已创建。', revision: state.admin.revision + 1 });
       await loadAccounts(0, '');
@@ -406,12 +702,23 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     getSnapshot: () => state,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     start, login, logout, send, openThread, loadThreads, loadAccounts, saveAccount,
-    refreshSubtasks,
+    addFiles, removeAttachment, retryAttachment: uploadAttachment,
+    refreshSubtasks, loadWorkspaceFiles, setWorkspaceFilesOpen, openWorkspaceFile, closeWorkspaceFile, loadSummaryHistory, setSummaryHistoryOpen,
     newThread() { if (state.user && !state.loggingOut) { resetConversation(); set({ selectedSkills: [] }); } },
     configure(patch) {
       const allowed = ['prompt', 'imageUrl', 'imageOpen', 'settingsOpen'];
       if (state.user && !state.loggingOut && !state.busy) allowed.push('threadId', 'agentRole', 'agentPrompt', 'selectedSkills');
-      set(Object.fromEntries(Object.entries(patch).filter(([key]) => allowed.includes(key))));
+      const values = Object.fromEntries(Object.entries(patch).filter(([key]) => allowed.includes(key)));
+      if ('threadId' in values && values.threadId !== state.threadId) {
+        clearAttachments();
+        fileRevision += 1;
+        previewRevision += 1;
+        summaryRevision += 1;
+        values.workspaceFiles = emptyWorkspaceFiles(state.workspaceFiles.open);
+        values.filePreview = emptyFilePreview();
+        values.summaryHistory = emptySummaryHistory(state.summaryHistory.open);
+      }
+      set(values);
     },
     openAdmin() {
       if (!state.user?.is_admin || state.loggingOut) return;
@@ -419,6 +726,6 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       void loadAccounts(0, '');
     },
     closeAdmin() { if (!state.admin.saving) { accountVersion += 1; set({ admin: emptyAdmin() }); } },
-    dispose() { authVersion += 1; stopRun(); disposed = true; listeners.clear(); },
+    dispose() { authVersion += 1; stopRun(); clearAttachments(); disposed = true; listeners.clear(); },
   };
 }

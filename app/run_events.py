@@ -1,0 +1,82 @@
+"""Durable output for background runs, shared by all API workers."""
+
+from psycopg.types.json import Jsonb
+
+from app.business_store import business_store
+
+
+def setup_run_events(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS agent_run_events (
+            run_id TEXT NOT NULL REFERENCES agent_runs(run_id) ON DELETE CASCADE,
+            sequence BIGINT NOT NULL,
+            event TEXT NOT NULL,
+            data JSONB NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (run_id, sequence)
+        )
+    """)
+
+
+class RunEventStore:
+    def connection(self):
+        return business_store.connection()
+
+    def get_run(self, user_id, run_id):
+        with self.connection() as conn:
+            return conn.execute("""
+                SELECT run_id, user_id, thread_id, status, message, usage, error, created_at, completed_at
+                FROM agent_runs WHERE user_id=%s AND run_id=%s
+            """, (user_id, run_id)).fetchone()
+
+    def latest_run(self, user_id, thread_id):
+        with self.connection() as conn:
+            return conn.execute("""
+                SELECT run_id, status FROM agent_runs WHERE user_id=%s AND thread_id=%s
+                ORDER BY created_at DESC LIMIT 1
+            """, (user_id, thread_id)).fetchone()
+
+    def append(self, run_id, events):
+        if not events:
+            return
+        with self.connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.executemany("""
+                    INSERT INTO agent_run_events(run_id, sequence, event, data) VALUES (%s,%s,%s,%s)
+                    ON CONFLICT (run_id, sequence) DO NOTHING
+                """, [(run_id, sequence, event, Jsonb(data)) for sequence, event, data in events])
+            conn.commit()
+
+    def read(self, user_id, run_id, after, limit=200):
+        with self.connection() as conn:
+            return conn.execute("""
+                SELECT e.sequence, e.event, e.data FROM agent_run_events e
+                JOIN agent_runs r ON r.run_id=e.run_id
+                WHERE r.user_id=%s AND e.run_id=%s AND e.sequence>%s
+                ORDER BY e.sequence LIMIT %s
+            """, (user_id, run_id, after, limit)).fetchall()
+
+    def recover_interrupted(self):
+        # A live process owns a session advisory lock. Only mark abandoned
+        # runs; starting another API worker must never stop a live run.
+        import json
+
+        with self.connection() as conn:
+            rows = conn.execute("""
+                SELECT run_id,user_id,thread_id FROM agent_runs WHERE status='running'
+            """).fetchall()
+        for row in rows:
+            with self.connection() as conn:
+                key = json.dumps([row["user_id"], row["thread_id"]], ensure_ascii=True)
+                locked = conn.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,731420)) AS acquired",
+                                      (key,)).fetchone()["acquired"]
+                if locked:
+                    conn.execute("""
+                        UPDATE agent_runs SET status='failed', completed_at=now(),
+                            error='{"code":"AGENT_RUN_FAILED","message":"服务进程中断，任务未完成","retryable":false}'::jsonb
+                        WHERE run_id=%s AND status='running'
+                    """, (row["run_id"],))
+                conn.commit()
+
+
+run_event_store = RunEventStore()

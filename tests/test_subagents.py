@@ -28,13 +28,13 @@ class MemoryQueue:
     def enqueue(self, scope, agent_name, instructions, max_pending):
         task_id = f"sub_{len(self.rows) + 1}"
         row = {**scope, "parent_run_id": scope.get("run_id"), "task_id": task_id, "agent_name": agent_name, "instructions": instructions,
-               "status": "pending", "result": "", "error": "", "todos": [], "usage": {}, "artifacts": []}
+               "status": "pending", "result": "", "error": "", "todos": [], "usage": {}, "artifacts": [], "files": []}
         self.rows[task_id] = row
         return deepcopy(row)
 
     def claim(self, worker_id):
         for row in self.rows.values():
-            if row["status"] == "pending":
+            if row["status"] == "pending" and row.get("sandbox_worker_id", worker_id) == worker_id:
                 row.update(status="running", worker_id=worker_id)
                 return deepcopy(row)
 
@@ -45,10 +45,30 @@ class MemoryQueue:
     def progress(self, task_id, worker_id, progress, todos, usage):
         self.rows[task_id].update(progress=progress, todos=deepcopy(todos), usage=deepcopy(usage))
 
-    def finish(self, task_id, worker_id, status, result="", error="", usage=None, artifacts=None):
+    def finish(self, task_id, worker_id, status, result="", error="", usage=None, artifacts=None, files=None):
         row = self.rows[task_id]
         row.update(status="cancelled" if row["status"] == "cancelling" else status,
-                   result=result, error=error, usage=deepcopy(usage), artifacts=deepcopy(artifacts))
+                   result=result, error=error, usage=deepcopy(usage), artifacts=deepcopy(artifacts), files=deepcopy(files or []))
+
+    def check_workspace_access(self, scope):
+        row = self.rows.get(scope["task_id"], {})
+        if (row.get("status") != "running" or row.get("worker_id") != scope["worker_id"]
+                or row.get("sandbox_worker_id") != scope["worker_id"]
+                or row.get("parent_run_id") != scope["run_id"]
+                or any(row.get(key) != scope[key] for key in ("user_id", "thread_id", "context_version"))):
+            raise PermissionError("子任务已停止或无权访问")
+
+    def stop_sandbox_parent(self, run_id, worker_id):
+        for row in self.rows.values():
+            if row.get("parent_run_id") == run_id and row.get("sandbox_worker_id") == worker_id:
+                if row["status"] in {"pending", "running"}:
+                    row["status"] = "cancelled" if row["status"] == "pending" else "cancelling"
+
+    def finish_sandbox_parent(self, run_id, worker_id):
+        for row in self.rows.values():
+            if (row.get("parent_run_id") == run_id and row.get("sandbox_worker_id") == worker_id
+                    and row["status"] == "cancelling"):
+                row.update(status="cancelled", result="", error="", files=[])
 
     def get(self, user_id, thread_id, context_version, task_id):
         row = self.rows.get(task_id)
@@ -74,7 +94,7 @@ class ToolModel(FakeMessagesListChatModel):
 def settings(**overrides):
     source = Settings()
     return SimpleNamespace(**{**{key: getattr(source, key) for key in dir(source) if not key.startswith("_")},
-                              "agent_backend": "deepagents", "subagents_enabled": True, "max_tool_calls": 20,
+                              "agent_backend": "deepagents", "subagents_enabled": True, "max_tool_calls": 20, "sandbox_enabled": False,
                               **overrides})
 
 

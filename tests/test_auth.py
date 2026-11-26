@@ -124,8 +124,9 @@ def test_relogin_rotates_browser_session(auth_client):
     ("GET", "/v1/threads/mine", None),
     ("GET", "/v1/threads/by-user/user_alice", None),
     ("GET", "/v1/threads/thread/messages?user_id=user_alice", None),
-    ("POST", "/v1/threads/thread/context", {}),
     ("POST", "/v1/runs", {"agent_role": "director", "content": [{"type": "text", "text": "hello"}]}),
+    ("GET", "/v1/runs/unknown", None),
+    ("GET", "/v1/runs/unknown/events", None),
 ])
 def test_business_endpoints_require_login(auth_client, method, path, body):
     response = auth_client.client.request(method, path, json=body)
@@ -137,7 +138,6 @@ def test_business_endpoints_require_login(auth_client, method, path, body):
 @pytest.mark.parametrize("method,path,body", [
     ("GET", "/v1/threads/by-user/user_bob", None),
     ("GET", "/v1/threads/thread/messages?user_id=user_bob", None),
-    ("POST", "/v1/threads/thread/context", {"user_id": "user_bob"}),
     ("POST", "/v1/runs", {"user_id": "user_bob", "agent_role": "director", "content": [{"type": "text", "text": "hello"}]}),
 ])
 def test_user_id_cannot_impersonate_another_user(auth_client, method, path, body):
@@ -171,21 +171,47 @@ def test_run_binds_authenticated_identity_for_json_and_stream(auth_client, monke
     async def validate(self, request):
         seen.append(request.user_id)
 
-    async def stream(self, request):
-        yield "run.started", {"user_id": request.user_id}
+    async def submit(service, request):
+        return {"run_id": "run", "user_id": request.user_id, "thread_id": "thread", "status": "running"}
 
     monkeypatch.setattr(RunService, "run_json", run_json)
     monkeypatch.setattr(RunService, "validate_thread_exists", validate)
-    monkeypatch.setattr(RunService, "run_stream", stream)
+    monkeypatch.setattr("app.api.runs.background_runs.submit", submit)
     login(auth_client)
     body = {"agent_role": "director", "content": [{"type": "text", "text": "hello"}]}
     response = auth_client.client.post("/v1/runs", json={**body, "stream": False})
     assert response.status_code == 200
     assert response.json()["user_id"] == "user_alice"
     response = auth_client.client.post("/v1/runs", json=body)
-    assert response.status_code == 200
+    assert response.status_code == 202
     assert '"user_id":"user_alice"' in response.text
     assert seen == ["user_alice", "user_alice"]
+
+
+def test_run_observation_is_owned_and_cursor_is_validated(auth_client, monkeypatch):
+    observed = []
+
+    def get_run(user_id, run_id):
+        return {"run_id": run_id, "status": "completed"} if user_id == "user_alice" and run_id == "mine" else None
+
+    async def subscribe(user_id, run_id, after):
+        observed.append((user_id, run_id, after))
+        yield 'id: 8\nevent: run.completed\ndata: {"status":"completed"}\n\n'
+
+    monkeypatch.setattr("app.api.runs.run_event_store.get_run", get_run)
+    monkeypatch.setattr("app.api.runs.subscribe_run", subscribe)
+    login(auth_client)
+    assert auth_client.client.get("/v1/runs/other").status_code == 404
+    assert auth_client.client.get("/v1/runs/other/events").status_code == 404
+    assert not observed
+    assert auth_client.client.get("/v1/runs/mine").json()["status"] == "completed"
+    response = auth_client.client.get("/v1/runs/mine/events?after=3", headers={"Last-Event-ID": "7"})
+    assert response.status_code == 200
+    assert observed == [("user_alice", "mine", 7)]
+    assert 'id: 8' in response.text
+    for cursor in ("-1", "invalid", "9223372036854775808"):
+        assert auth_client.client.get("/v1/runs/mine/events", headers={"Last-Event-ID": cursor}).status_code == 422
+    assert auth_client.client.get("/v1/runs/mine/events?after=-1").status_code == 422
 
 
 def test_my_threads_and_history_use_session_identity(auth_client, monkeypatch):
@@ -199,7 +225,6 @@ def test_my_threads_and_history_use_session_identity(auth_client, monkeypatch):
     assert auth_client.client.get("/v1/threads/mine").json()["user_id"] == "user_alice"
     # A known thread ID owned by somebody else remains inaccessible.
     assert auth_client.client.get("/v1/threads/other-users-thread/messages").status_code == 404
-    assert auth_client.client.post("/v1/threads/other-users-thread/context", json={}).status_code == 404
 
 
 def test_cross_origin_cookie_writes_rejected_bearer_clients_supported(auth_client):

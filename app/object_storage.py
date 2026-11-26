@@ -7,15 +7,19 @@ from urllib.parse import quote
 from app.config import Settings
 
 
-def upload_file(settings: Settings, local_file: Path, object_key: str) -> dict[str, str]:
+def cos_client(settings: Settings, *, region: str | None = None):
     from qcloud_cos import CosConfig, CosS3Client
 
-    client = CosS3Client(CosConfig(
-        Region=settings.cos_region,
+    return CosS3Client(CosConfig(
+        Region=region or settings.cos_region,
         SecretId=settings.cos_secret_id,
         SecretKey=settings.cos_secret_key,
-        Scheme=settings.cos_scheme,
+        Scheme=getattr(settings, "cos_scheme", "https"),
     ))
+
+
+def upload_file(settings: Settings, local_file: Path, object_key: str) -> dict[str, str]:
+    client = cos_client(settings)
     mime_type = mimetypes.guess_type(local_file.name)[0] or "application/octet-stream"
     options = {}
     if local_file.suffix.lower() == ".pptx":

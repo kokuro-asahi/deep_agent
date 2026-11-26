@@ -43,7 +43,9 @@ def test_planning_preserves_role_prompt_and_checkpoint(monkeypatch, stream):
     runtime.checkpointer = InMemorySaver()
     monkeypatch.setattr(runtime, 'create_model', lambda: model)
     kwargs = runtime.deep_agent_kwargs()
-    assert [middleware.name for middleware in kwargs['middleware']] == ['RolePromptMiddleware', 'TodoListMiddleware']
+    assert [middleware.name for middleware in kwargs['middleware']] == [
+        'RolePromptMiddleware', 'TodoListMiddleware', 'SummarizationMiddleware',
+    ]
     graph = create_deep_agent(**kwargs)
     monkeypatch.setattr(runtime, 'get_agent', lambda skills: graph)
     monkeypatch.setattr('app.agent.runtime', runtime)
@@ -71,7 +73,7 @@ def test_history_restores_plan_and_terminal_run_status(monkeypatch):
 
     monkeypatch.setattr(business_store, 'get_thread', lambda *args: {'context_version': 2})
     monkeypatch.setattr(business_store, 'paged_conversations', lambda *args: ([], 0))
-    monkeypatch.setattr(business_store, 'latest_run_status', lambda *args: 'completed')
+    monkeypatch.setattr('app.run_events.run_event_store.latest_run', lambda *args: {'run_id': 'run', 'status': 'completed'})
 
     def get_todos(user_id, thread_id, context_version):
         assert (user_id, thread_id, context_version) == ('user', 'thread', 2)
@@ -112,6 +114,14 @@ def test_run_service_forwards_plan_and_preserves_it_on_termination(monkeypatch, 
     monkeypatch.setattr('app.services._db_event', db_event)
     monkeypatch.setattr('app.services._attach_request_context', attach)
     service = RunService()
+    service._run_guard = SimpleNamespace(thread={'thread_id': 'thread', 'context_version': 1}, run_id='test-run')
+
+    async def no_db(*args):
+        pass
+
+    monkeypatch.setattr(service, 'prepare_run', no_db)
+    monkeypatch.setattr(service, 'sync_sandbox', no_db)
+    monkeypatch.setattr(service, 'finish_run', no_db)
     service.agent = SimpleNamespace(astream_events=stream)
     service.model_guard = SimpleNamespace(check=guard)
     request = RunRequest(user_id='user', agent_role='art_director', content=[{'type': 'text', 'text': '请制定创作方案'}])

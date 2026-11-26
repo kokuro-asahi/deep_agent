@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from app.role_prompts import SUPPORTED_AGENT_ROLES, is_supported_agent_role
 
@@ -17,9 +17,21 @@ class ImageContent(BaseModel):
     object_key: str | None = None
     mime_type: str | None = None
     file_name: str | None = None
+    source_file_id: str | None = Field(default=None, max_length=256)
+    size_bytes: int | None = Field(default=None, ge=0)
 
 
-ContentBlock = TextContent | ImageContent
+class FileContent(BaseModel):
+    type: Literal["file"]
+    url: str = Field(min_length=1, max_length=16384,
+                     validation_alias=AliasChoices("url", "download_url"))
+    file_name: str = Field(min_length=1, max_length=200)
+    mime_type: str | None = None
+    size_bytes: int | None = Field(default=None, ge=0)
+    source_file_id: str | None = Field(default=None, max_length=256)
+
+
+ContentBlock = TextContent | ImageContent | FileContent
 
 
 class RunRequest(BaseModel):
@@ -174,14 +186,11 @@ class RunResponse(BaseModel):
     artifacts: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class ContextResetRequest(BaseModel):
-    user_id: str | None = Field(default=None, min_length=1)
-
-
-class ContextResetResponse(BaseModel):
+class RunAccepted(BaseModel):
+    run_id: str
     user_id: str
     thread_id: str
-    context_start_sequence: int
+    status: Literal["running"] = "running"
 
 
 class MessageSide(BaseModel):
@@ -208,6 +217,7 @@ class ThreadMessagesResponse(BaseModel):
     messages: list[ConversationMessage]
     todos: list[TodoItem] = Field(default_factory=list)
     run_status: Literal["pending", "running", "completed", "failed"] | None = None
+    active_run_id: str | None = None
 
 
 class UserListResponse(BaseModel):
