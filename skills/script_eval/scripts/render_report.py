@@ -371,19 +371,31 @@ def main():
     parser = argparse.ArgumentParser(description="根据六席评估数据生成影谱 PDF 报告")
     parser.add_argument("data", type=Path, help="UTF-8 报告 JSON")
     parser.add_argument("output", type=Path, help="新的 .pdf 路径")
+    parser.add_argument("--manifest", type=Path, help="新的交付清单路径，默认 <PDF文件名>.manifest.json")
     args = parser.parse_args()
     if args.output.suffix.lower() != ".pdf":
         parser.error("输出路径必须以 .pdf 结尾")
     if args.output.exists():
         parser.error("输出位置已有文件，请选择新的文件名")
+    manifest_path = args.manifest or args.output.with_suffix(".manifest.json")
+    if manifest_path.suffix.lower() != ".json" or manifest_path.resolve() == args.output.resolve():
+        parser.error("交付清单路径必须为独立的 .json 文件")
+    if manifest_path.exists():
+        parser.error("交付清单位置已有文件，请选择新的文件名")
     try:
         with args.data.open(encoding="utf-8-sig") as file:
             data = json.load(file, object_pairs_hook=unique_keys)
         report = normalize(data)
         pages = render(report, args.output)
+        files = [{"path": str(args.output.resolve())}]
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        with manifest_path.open("x", encoding="utf-8") as handle:
+            json.dump({"version": 1, "files": files}, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
     except (ValueError, OSError, LayoutError) as error:
         parser.exit(1, f"报告生成失败：{error}\n")
     print(json.dumps({
+        "status": "succeeded", "manifest_path": str(manifest_path.resolve()), "files": files,
         "path": str(args.output.resolve()), "pages": pages,
         "body_score": report["body_score"], "risk_score": report["risk_score"],
         "overall_score": report["overall_score"],

@@ -208,3 +208,19 @@ def test_image_tool_returns_workspace_metadata_instead_of_public_url(media, monk
     assert result['path'].startswith('/workspace/generated/images/img_')
     assert result['url'].startswith('/v1/artifacts/sandbox/')
     assert result['preview_url'] != result['url']
+
+
+def test_public_generated_media_links_work_without_login(media, monkeypatch):
+    from app.api import artifacts, public
+
+    result = media.storage.upload(media.image, 'images/img_abc/generated-1.png')
+    monkeypatch.setattr(artifacts, 'get_settings', lambda: media.settings)
+    monkeypatch.setattr(artifacts, 'cos_client', lambda *args, **kwargs: media.client)
+    monkeypatch.setattr(artifacts.business_store, 'get_thread', lambda *args: {'thread_id': 'thread_owned'})
+    app = FastAPI()
+    app.include_router(public.router)
+    with TestClient(app) as client:
+        assert client.get(result['preview_url'], follow_redirects=False).status_code == 307
+        assert media.signatures[-1]['Params']['response-content-disposition'].startswith('inline;')
+        assert client.get(result['url'], follow_redirects=False).status_code == 307
+        assert media.signatures[-1]['Params']['response-content-disposition'].startswith('attachment;')

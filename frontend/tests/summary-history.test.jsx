@@ -20,22 +20,26 @@ async function openPanel(app, events) {
   await events.click(screen.getByRole('button', { name: /对话摘要/ }));
 }
 
-describe('administrator summary history', () => {
-  it('does not expose the panel or make summary requests for ordinary accounts', async () => {
-    const app = makeWorkspace();
+describe.each([['ordinary user', user], ['administrator', admin]])('%s summary history', (_, currentUser) => {
+  it('shows the panel and loads summaries only when expanded', async () => {
+    const app = makeWorkspace({ currentUser, routes: {
+      '/_ui/v1/threads/thread_a/summaries': () => jsonResponse(listing([entry('own', 1, '自己的对话摘要')])),
+    } });
     const events = userEvent.setup();
     render(<App workspace={app.workspace} />);
     await screen.findByRole('button', { name: '退出登录' });
     await act(() => app.workspace.openThread({ thread_id: 'thread_a' }));
     await events.click(screen.getByRole('button', { name: '工作区文件', exact: true }));
-    expect(screen.queryByRole('button', { name: /对话摘要/ })).toBeNull();
-    await act(() => app.workspace.loadSummaryHistory());
+    expect(screen.getByRole('button', { name: '对话摘要' })).toBeTruthy();
+    expect(screen.queryByText('仅管理员')).toBeNull();
     expect(app.fetchImpl.mock.calls.some(([url]) => url.includes('/summaries'))).toBe(false);
+    await events.click(screen.getByRole('button', { name: '对话摘要' }));
+    await screen.findByText('自己的对话摘要');
   });
 
   it('shows summaries under workspace files, filters versions and paginates safely', async () => {
-    const app = makeWorkspace({ currentUser: admin, routes: {
-      '/v1/threads/thread_a/summaries': (url) => {
+    const app = makeWorkspace({ currentUser, routes: {
+      '/_ui/v1/threads/thread_a/summaries': (url) => {
         const params = new URL(url, 'https://test').searchParams;
         return jsonResponse(params.has('context_version') ? listing([entry('old', 1, '旧上下文摘要')])
           : params.has('cursor') ? listing([entry('earlier', 1, '更早的摘要')])
@@ -60,10 +64,10 @@ describe('administrator summary history', () => {
 
   it('shows empty/error states, retries and refreshes after a conversation run', async () => {
     let failed = true, completed = false;
-    const app = makeWorkspace({ currentUser: admin, routes: {
-      '/v1/threads/thread_a/summaries': () => failed ? jsonResponse({ error: { message: '摘要读取失败' } }, 502)
+    const app = makeWorkspace({ currentUser, routes: {
+      '/_ui/v1/threads/thread_a/summaries': () => failed ? jsonResponse({ error: { message: '摘要读取失败' } }, 502)
         : jsonResponse(listing(completed ? [entry('new')] : [])),
-      '/v1/runs': () => { completed = true; return new Response(sse('run.started', { thread_id: 'thread_a' }) + sse('run.completed')); },
+      '/_ui/v1/runs': () => { completed = true; return new Response(sse('run.started', { thread_id: 'thread_a' }) + sse('run.completed')); },
     } });
     const events = userEvent.setup();
     await openPanel(app, events);
@@ -77,10 +81,10 @@ describe('administrator summary history', () => {
   });
 });
 
-describe('summary response isolation', () => {
+describe.each([['ordinary user', user], ['administrator', admin]])('%s summary response isolation', (_, currentUser) => {
   it.each([200, 502])('discards previous-thread results and errors (%s)', async (status) => {
     const pending = deferred();
-    const app = makeWorkspace({ currentUser: admin, routes: { '/v1/threads/thread_a/summaries': () => pending.promise } });
+    const app = makeWorkspace({ currentUser, routes: { '/_ui/v1/threads/thread_a/summaries': () => pending.promise } });
     await app.workspace.start(); await app.workspace.openThread({ thread_id: 'thread_a' });
     const loading = app.workspace.loadSummaryHistory();
     await app.workspace.openThread({ thread_id: 'thread_b' });
@@ -91,8 +95,8 @@ describe('summary response isolation', () => {
 
   it('discards superseded filters and clears summaries after logout', async () => {
     const pending = deferred();
-    const app = makeWorkspace({ currentUser: admin, routes: {
-      '/v1/threads/thread_a/summaries': (url) => url.includes('context_version=1') ? pending.promise
+    const app = makeWorkspace({ currentUser, routes: {
+      '/_ui/v1/threads/thread_a/summaries': (url) => url.includes('context_version=1') ? pending.promise
         : jsonResponse(listing([entry('latest')])),
     } });
     await app.workspace.start(); await app.workspace.openThread({ thread_id: 'thread_a' });

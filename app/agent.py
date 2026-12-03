@@ -5,6 +5,7 @@ from asyncio import to_thread
 from typing import Any
 
 from app.config import Settings
+from app.models import ModelConnectionSpec, ThinkingOptions
 from app.errors import AppError, ErrorCode
 from app.runtime import extract_text, normalize_todos, runtime
 from app.usage import add_usage, empty_usage, usage_from_message, usage_from_messages
@@ -17,13 +18,23 @@ class AgentClient:
     def __init__(self, settings: Settings):
         self.settings = settings
         self._agent = None
+        self.model_id: str | None = None
+        self.model_spec: ModelConnectionSpec | None = None
+        self.thinking_options: ThinkingOptions | None = None
 
     def _ensure_agent(self, active_skill_ids: list[str]) -> Any:
         if self.settings.agent_backend == "echo":
             return None
         if self.settings.agent_backend != "deepagents":
             raise ValueError(f"Unsupported AGENT_BACKEND: {self.settings.agent_backend}")
-        return runtime.get_agent(active_skill_ids)
+        options = {}
+        if self.thinking_options is not None:
+            options["thinking_options"] = self.thinking_options
+        if self.model_spec is not None:
+            options["model_spec"] = self.model_spec
+        if self.model_id is not None:
+            options["model_id"] = self.model_id
+        return runtime.get_agent(active_skill_ids, **options)
 
     async def ainvoke(
         self,

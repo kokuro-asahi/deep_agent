@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 import threading
 from types import SimpleNamespace
 
@@ -88,6 +89,28 @@ def test_material_paths_preserve_quoted_names_and_directory_scope():
     )
 
 
+def test_material_paths_stop_at_chinese_parenthetical_notes():
+    assert material_paths(
+        "先读取 /workspace/changan/00-总纲与分集大纲.md（含全剧设定、人物表），"
+        "再参考（/workspace/materials/）及 `/workspace/带空格 （原稿）.md`。"
+    ) == (
+        "/workspace/changan/00-总纲与分集大纲.md",
+        "/workspace/materials/",
+        "/workspace/带空格 （原稿）.md",
+    )
+
+
+def test_parenthetical_material_note_grants_exact_file_access(sandbox):
+    path = "/workspace/changan/00-总纲与分集大纲.md"
+    backend, _, _ = workspace_for(sandbox, instructions=f"必读输入：{path}（含全剧设定、人物表）")
+    with sandbox.manager.operation(backend.scope) as handle:
+        handle.files.write(path, "全剧已确认设定")
+        handle.files.write("/workspace/changan/private.md", "未分派的材料")
+    assert backend.read(path).file_data["content"] == "全剧已确认设定"
+    assert backend.read("/workspace/changan/private.md").error
+    assert backend.write(path, "覆盖总纲").error
+
+
 @pytest.mark.parametrize("agent_name", ["researcher", "reviewer", "writer", "general-purpose"])
 def test_native_child_file_tools_write_to_sandbox_without_shell(sandbox, monkeypatch, agent_name):
     backend, _, _ = workspace_for(sandbox)
@@ -108,6 +131,42 @@ def test_native_child_file_tools_write_to_sandbox_without_shell(sandbox, monkeyp
     assert "write_file" in model.offered[-1]
     assert not {"execute", "task", "publish_sandbox_files", "delete"} & model.offered[-1]
     assert not runtime._subagents_by_skill_set
+
+
+@pytest.mark.parametrize("agent_name", ["researcher", "reviewer"])
+def test_readonly_child_reads_selected_skill_and_saves_review(sandbox, monkeypatch, agent_name):
+    backend, _, _ = workspace_for(sandbox)
+    skill_id = "yingpu-script-evaluation-agent"
+    instruction_path = f"/skills/{skill_id}/agents/screenwriting-evaluator/AGENT.md"
+    target = backend.directory + "/review.json"
+    model = ToolModel(responses=[
+        AIMessage(content="", tool_calls=[{"name": "read_file", "args": {
+            "file_path": instruction_path}, "id": "rules"}]),
+        AIMessage(content="", tool_calls=[{"name": "read_file", "args": {
+            "file_path": "/skills/ppt-generation/SKILL.md"}, "id": "hidden"}]),
+        AIMessage(content="", tool_calls=[{"name": "write_file", "args": {
+            "file_path": target, "content": '{"role":"编剧","opinion":"有正文依据的独立评审"}'}, "id": "save"}]),
+        AIMessage(content="评审已保存"),
+    ])
+    runtime = AgentRuntime(settings(sandbox_enabled=True,
+        agent_filesystem_root=str(Path(__file__).resolve().parents[1])))
+    runtime.sandbox_manager = sandbox.manager
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+
+    def generate_image(prompt: str) -> str:
+        """Generate an image; unavailable to reviewers."""
+        raise AssertionError("Read-only reviewers must not generate images")
+
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [generate_image])
+    graph = runtime.get_subagent([skill_id], agent_name, workspace=backend)
+    result = asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "按本席规则评审并保存 JSON"}]}))
+    callbacks = {m.tool_call_id: m.text for m in result["messages"] if m.type == "tool"}
+    assert "独立评审助手" in callbacks["rules"]
+    assert "error" in callbacks["hidden"].lower() or "not found" in callbacks["hidden"].lower()
+    assert json.loads(backend.read(target).file_data["content"])["role"] == "编剧"
+    assert skill_id in model.received[0][0].text
+    assert not {"generate_image", "execute", "task", "publish_sandbox_files", "delete"} & model.offered[-1]
+    assert backend.write("/workspace/original.md", "overwrite").error
 
 
 def test_worker_saves_full_response_and_returns_verified_file_paths(sandbox):

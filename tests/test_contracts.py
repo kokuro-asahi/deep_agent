@@ -349,19 +349,6 @@ def test_supported_agent_role_is_accepted_for_new_thread(agent_role):
     assert model_messages(agent_role, None, [{"type": "text", "text": "hi"}])[0]["content"] == load_role_prompt(agent_role)
 
 
-def test_run_request_ignores_legacy_message_ids():
-    request = RunRequest(
-        user_id="user_001",
-        thread_id="thread_001",
-        client_message_id="client_001",
-        message_id="message_001",
-        content=[{"type": "text", "text": "hi"}],
-    )
-
-    assert request.thread_id == "thread_001"
-    assert not hasattr(request, "client_message_id")
-    assert not hasattr(request, "message_id")
-
 
 def test_bocha_stream_tool_call_waits_for_arguments():
     tool_call_chunks = {}

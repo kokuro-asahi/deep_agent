@@ -73,16 +73,16 @@ def main():
                 account = business_store.create_account(dict(username="reference_check_" + uuid4().hex[:12],
                     password=password, access_level=1, is_admin=False, is_active=True))
                 user_id = account["user_id"]
-                require(client.post("/v1/auth/login", json=dict(username=account["username"], password=password)).status_code == 200,
+                require(client.post("/_ui/v1/auth/login", json=dict(username=account["username"], password=password)).status_code == 200,
                         "Diagnostic login failed")
-                response = client.post("/v1/attachments", files={"file": (args.reference.name, reference, mime)})
+                response = client.post("/_ui/v1/attachments", files={"file": (args.reference.name, reference, mime)})
                 require(response.status_code == 201, f"Upload HTTP status {response.status_code}")
                 block = response.json()
                 source_key = unquote(urlsplit(block["url"]).path).lstrip("/")
                 record(stage, file_name=block["file_name"], size_bytes=block["size_bytes"])
 
                 stage = "agent_reference_edit"
-                response = client.post("/v1/runs", json=dict(agent_role="general_assistant", stream=False,
+                response = client.post("/_ui/v1/runs", json=dict(agent_role="general_assistant", stream=False,
                     content=[dict(type="text", text=args.prompt), block]))
                 result = response.json()
                 thread_id = result.get("thread_id")
@@ -107,7 +107,7 @@ def main():
                 stage = "download_edited_image"
                 item = artifacts[0].get("metadata") or artifacts[0]
                 require(item.get("path", "").startswith("/workspace/generated/images/"), "Image is not in workspace")
-                listing = client.get(f"/v1/threads/{thread_id}/files", params={"path": str(Path(item["path"]).parent)})
+                listing = client.get(f"/_ui/v1/threads/{thread_id}/files", params={"path": str(Path(item["path"]).parent)})
                 require(listing.status_code == 200 and any(entry["path"] == item["path"]
                         for entry in listing.json()["entries"]), "Image is missing from workspace file list")
                 redirect = client.get(item["url"], follow_redirects=False)
@@ -136,7 +136,7 @@ def main():
                         store.state(dict(user_id=user_id, thread_id=thread_id), row["sandbox_id"], "absent")
                     record("sandbox_cleanup")
                 if user_id:
-                    client.post("/v1/auth/logout")
+                    client.post("/_ui/v1/auth/logout")
                     with business_store.connection() as conn:
                         conn.execute("UPDATE app_users SET is_active=false WHERE user_id=%s", (user_id,))
                         conn.commit()

@@ -99,7 +99,7 @@ def file_artifacts_from_tool_trace(message: dict[str, Any]) -> list[dict[str, An
     if not isinstance(content, list) or not content or not isinstance(content[0], dict):
         return []
     record = content[0]
-    if record.get("status") == "error" or record.get("tool_name") not in {"generate_ppt", "publish_sandbox_files", "download_video"}:
+    if record.get("status") == "error" or record.get("tool_name") not in {"publish_sandbox_files", "download_video"}:
         return []
     result = tool_result_content(record.get("result"))
     if not isinstance(result, dict) or result.get("status") != "succeeded":
@@ -140,13 +140,9 @@ def _file_preview_metadata(file: dict[str, Any]) -> dict[str, Any]:
         return {"preview_url": preview_url}
     if isinstance(preview_url, str):
         try:
-            preview = urlparse(preview_url)
-            source = urlparse(file["url"])
             own_urls = is_sandbox_artifact_url(preview_url) and is_sandbox_artifact_url(file["url"])
-            public_urls = (preview.scheme in {"http", "https"} and preview.netloc == source.netloc
-                           and not preview.username and not preview.password)
             if (file.get("preview_status") == "ready" and file.get("preview_mime_type") == "application/pdf"
-                    and (own_urls or public_urls) and preview.path.lower().endswith(".pdf")):
+                    and own_urls and preview_url.lower().endswith(".pdf")):
                 metadata.update(preview_url=preview_url, preview_mime_type="application/pdf")
         except ValueError:
             pass

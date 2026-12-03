@@ -27,8 +27,11 @@ AGENT_FILESYSTEM_ROOT=/absolute/path/to/that-project
 AGENT_SKILLS_PATHS=skills
 ```
 
-The receiving project's existing skill registry will discover every skill
-folder. Restart the backend after changing `.env` or skill files, and enable
+The registry discovers only `*/SKILL.md` directly below each configured skills
+directory. Nested skill files are internal modules of their parent package and
+are not separate options in the skill picker. A package can set
+`metadata.display_name` in its frontmatter to show a readable label while keeping
+`name` as its stable skill ID. Restart the backend after changing `.env` or skill files, and enable
 the required skill ID when a new conversation is created.
 
 ## Configuration and executable integrations
@@ -55,7 +58,13 @@ avoids running unrelated helper files as tools.
 For local computation, provide a standalone CLI script instead of `scripts/tools.py`.
 The main agent runs it through sandbox `execute`, saves outputs under `/workspace`,
 and calls `publish_sandbox_files` with an output manifest to deliver download cards.
-The `ppt-generation` skill follows this pattern. Its package is uploaded once per
+The `ppt-generation` and `script_eval` (ID `yingpu-script-evaluation-agent`) skills
+follow this pattern. A skill package is uploaded once per
 new sandbox instance; live instances reuse the uploaded files. Scripts must not
 import server `app` modules or require server credentials. Keep remote service
 adapters such as `enterprise-policy` in the existing opt-in `get_tools()` registry.
+
+Selected skill packages, including fonts and assets, share a configurable
+`SANDBOX_SKILLS_MAX_BYTES` upload budget (64 MiB by default). Child agents can read
+the parent's selected skills; researcher/reviewer tool permissions and task
+workspace boundaries remain restricted independently of skill discovery.

@@ -1,7 +1,10 @@
+import json
+import re
+from dataclasses import dataclass
 from functools import lru_cache
 from os import getenv
 from pathlib import Path
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 try:
     from dotenv import load_dotenv
@@ -48,6 +51,55 @@ def _bool_env(name: str, default: bool) -> bool:
     return value.strip().lower() not in {"0", "false", "no", "off"}
 
 
+@dataclass(frozen=True)
+class ModelProfile:
+    id: str
+    name: str
+    model: str
+    base_url: str
+    api_key_env: str
+
+
+def _model_profiles_env(value: str | None) -> tuple[ModelProfile, ...]:
+    if value is None or not value.strip():
+        return ()
+    try:
+        entries = json.loads(value)
+    except (ValueError, TypeError):
+        raise ValueError("AGENT_MODEL_CONFIGS 必须是有效的 JSON 数组") from None
+    if not isinstance(entries, list):
+        raise ValueError("AGENT_MODEL_CONFIGS 必须是 JSON 数组")
+    profiles = []
+    seen = set()
+    for index, entry in enumerate(entries, 1):
+        prefix = f"AGENT_MODEL_CONFIGS 第 {index} 项"
+        allowed = {"id", "name", "model", "base_url", "api_key_env"}
+        if not isinstance(entry, dict) or set(entry) - allowed:
+            raise ValueError(f"{prefix}仅支持 id、name、model、base_url、api_key_env 字段")
+        if any(not isinstance(item, str) or not item.strip() for item in entry.values()):
+            raise ValueError(f"{prefix}的字段必须是非空字符串")
+        fields = {key: item.strip() for key, item in entry.items()}
+        if not {"id", "base_url", "api_key_env"} <= fields.keys():
+            raise ValueError(f"{prefix}缺少 id、base_url 或 api_key_env")
+        if len(fields["id"]) > 256 or fields["id"] in seen:
+            raise ValueError(f"{prefix}的 id 重复或超过 256 个字符")
+        try:
+            url = urlsplit(fields["base_url"])
+            valid_url = (url.scheme in {"http", "https"} and url.hostname and not url.username
+                         and not url.password and not url.query and not url.fragment)
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            raise ValueError(f"{prefix}的 base_url 必须为不含凭证的 HTTP(S) 地址")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fields["api_key_env"]):
+            raise ValueError(f"{prefix}的 api_key_env 必须是环境变量名称")
+        profiles.append(ModelProfile(id=fields["id"], name=fields.get("name", fields["id"]),
+            model=fields.get("model", fields["id"]), base_url=fields["base_url"],
+            api_key_env=fields["api_key_env"]))
+        seen.add(fields["id"])
+    return tuple(profiles)
+
+
 class Settings:
     auth_session_ttl_seconds: int = max(60, _int_env("AUTH_SESSION_TTL_SECONDS", 86400))
     auth_cookie_secure: bool = _bool_env("AUTH_COOKIE_SECURE", False)
@@ -66,6 +118,8 @@ class Settings:
         "POLICY_MCP_ENV_FILE", "/opt/Workspace/CRX/enterprice_policy_kb/.env"
     )
     agent_model: str = getenv("AGENT_MODEL") or getenv("MODEL", "qwen-plus")
+    agent_models: tuple[str, ...] = tuple(_csv_env(getenv("AGENT_MODELS")))
+    agent_model_configs: tuple[ModelProfile, ...] = _model_profiles_env(getenv("AGENT_MODEL_CONFIGS"))
     agent_summary_trigger_tokens: int = max(1, _int_env("AGENT_SUMMARY_TRIGGER_TOKENS", 100000))
     agent_filesystem_root: str = getenv("AGENT_FILESYSTEM_ROOT", str(PROJECT_ROOT))
     agent_skills_paths: tuple[str, ...] = tuple(_csv_env(getenv("AGENT_SKILLS_PATHS"), "skills"))
@@ -80,9 +134,13 @@ class Settings:
     sandbox_cos_region: str = getenv("SANDBOX_COS_REGION", "")
     sandbox_ttl_seconds: int = _int_env("SANDBOX_TTL_SECONDS", 3600)
     sandbox_command_timeout_seconds: int = _int_env("SANDBOX_COMMAND_TIMEOUT_SECONDS", 120)
+    sandbox_skills_max_bytes: int = max(1, _int_env("SANDBOX_SKILLS_MAX_BYTES", 64 * 1024 * 1024))
     sandbox_user: str = getenv("SANDBOX_USER", "user")
     sandbox_artifact_prefix: str = getenv("SANDBOX_ARTIFACT_PREFIX", "sandbox-artifacts")
     max_tool_calls: int = _int_env("MAX_TOOL_CALLS", 10)
+    subagent_max_tool_calls: int | None = (
+        _int_env("SUBAGENT_MAX_TOOL_CALLS", max_tool_calls) if getenv("SUBAGENT_MAX_TOOL_CALLS") else None
+    )
     subagents_enabled: bool = _bool_env("SUBAGENTS_ENABLED", True)
     subagent_concurrency: int = max(1, min(16, _int_env("SUBAGENT_CONCURRENCY", 4)))
     subagent_max_pending: int = max(1, _int_env("SUBAGENT_MAX_PENDING", 32))
@@ -105,11 +163,10 @@ class Settings:
     attachment_max_bytes: int = max(1, _int_env("ATTACHMENT_MAX_BYTES", 50 * 1024 * 1024))
 
     pdf_parsing_enabled: bool = _bool_env("PDF_PARSING_ENABLED", True)
-    pdf_parsing_secret_id: str | None = getenv("PDF_PARSING_SECRET_ID") or cos_secret_id
-    pdf_parsing_secret_key: str | None = getenv("PDF_PARSING_SECRET_KEY") or cos_secret_key
-    pdf_parsing_region: str = getenv("PDF_PARSING_REGION", "ap-guangzhou")
-    pdf_parsing_timeout_seconds: int = max(10, _int_env("PDF_PARSING_TIMEOUT_SECONDS", 600))
-    pdf_parsing_poll_seconds: int = max(1, _int_env("PDF_PARSING_POLL_SECONDS", 3))
+    pdf_parsing_timeout_seconds: int = max(10, _int_env("PDF_PARSING_TIMEOUT_SECONDS", 120))
+    document_parsing_enabled: bool = _bool_env("DOCUMENT_PARSING_ENABLED", pdf_parsing_enabled)
+    document_parsing_timeout_seconds: int = max(10, _int_env("DOCUMENT_PARSING_TIMEOUT_SECONDS", pdf_parsing_timeout_seconds))
+    document_parsing_office_command: str = getenv("DOCUMENT_PARSING_OFFICE_COMMAND", "libreoffice")
 
     ppt_generation_enabled: bool = _bool_env("PPT_GENERATION_ENABLED", True)
     ppt_upload_prefix: str = getenv("PPT_UPLOAD_PREFIX", "presentations")

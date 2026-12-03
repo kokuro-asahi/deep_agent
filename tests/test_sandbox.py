@@ -130,6 +130,20 @@ def test_backend_rejects_missing_context(sandbox):
     assert not sandbox.provider.created
 
 
+def test_skill_upload_budget_is_configurable_and_shared(sandbox, tmp_path):
+    for name in ("first", "second"):
+        directory = tmp_path / "skills" / name
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Test.\n---\n")
+        (directory / "asset.bin").write_bytes(b"x" * 600)
+    sandbox.config.sandbox_skills_max_bytes = 1024
+    assert selected_skills_backend(sandbox.config, ("first",))[1]
+    with pytest.raises(ValueError, match="SANDBOX_SKILLS_MAX_BYTES"):
+        selected_skills_backend(sandbox.config, ("first", "second"))
+    sandbox.config.sandbox_skills_max_bytes = 2048
+    assert len(selected_skills_backend(sandbox.config, ("first", "second"))[1]) == 4
+
+
 def test_file_protocol_and_standalone_skill_execution(sandbox):
     backend = TencentSandboxBackend(sandbox.manager, (("/skills/test/scripts/check.py", b"print('SKILL_OK')"),))
     config = {"configurable": {"sandbox_scope": dict(user_id="a", thread_id="chat", run_id="run")}}

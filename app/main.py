@@ -11,11 +11,13 @@ from app.api.auth import router as auth_router
 from app.api.admin import router as admin_router
 from app.config import get_settings
 from app.api.runs import router as runs_router
+from app.api.models import router as models_router
 from app.api.artifacts import router as artifacts_router
 from app.api.skills import router as skills_router
 from app.api.threads import router as threads_router
 from app.api.subagents import router as subagents_router
 from app.api.uploads import router as uploads_router
+from app.api.public import router as public_router
 from app.subagents import subagent_worker
 from app.background_runs import background_runs
 from app.run_events import run_event_store
@@ -40,14 +42,12 @@ def create_app() -> FastAPI:
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
-    app.include_router(auth_router)
-    app.include_router(admin_router)
-    app.include_router(runs_router)
-    app.include_router(artifacts_router)
-    app.include_router(skills_router)
-    app.include_router(threads_router)
-    app.include_router(subagents_router)
-    app.include_router(uploads_router)
+    app.include_router(public_router)
+    # Only the bundled workspace uses login and account management. Its routes
+    # are separate from the public integration contract and OpenAPI schema.
+    for router in (auth_router, admin_router, runs_router, artifacts_router,
+                   skills_router, threads_router, subagents_router, uploads_router, models_router):
+        app.include_router(router, prefix="/_ui", include_in_schema=False)
 
     @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     async def index() -> FileResponse:

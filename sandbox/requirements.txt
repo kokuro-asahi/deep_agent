@@ -1,0 +1,4 @@
+# Install in the sandbox image, not in the API worker's runtime.
+pypdf==6.21.4
+# DOCX extraction uses only Python's standard library.
+# For legacy .doc files, also install the OS package libreoffice-writer.

@@ -27,12 +27,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, help="Optional local JSON report (no API key).")
     parser.add_argument("--cleanup-sandbox", help="Only retire the given diagnostic instance; do not create one.")
-    parser.add_argument("--ppt", action="store_true", help="Validate the standalone PPT skill in one fresh sandbox.")
-    parser.add_argument("--ppt-index-url", help="Optional public pip index for the diagnostic sandbox only.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ppt", action="store_true", help="Validate the standalone PPT skill in one fresh sandbox.")
+    mode.add_argument("--script-eval", action="store_true", help="Validate script evaluation PDF rendering in one fresh sandbox.")
+    parser.add_argument("--pip-index-url", "--ppt-index-url", dest="pip_index_url",
+                        help="Optional public pip index for the diagnostic sandbox only.")
     args = parser.parse_args()
     settings = copy.copy(get_settings())
     # Keep the validation cost bounded independently of the production TTL.
-    settings.sandbox_ttl_seconds = 300 if args.ppt else 120
+    settings.sandbox_ttl_seconds = 300 if args.ppt or args.script_eval else 120
     provider = TencentProvider(settings)
     thread_id = f"thread_{uuid4().hex}"
     other_thread_id = f"thread_{uuid4().hex}"
@@ -70,9 +73,10 @@ def main():
         return dict(error_type=type(exc).__name__, message=message[:1500])
 
     skills = (("/skills/sandbox-check/scripts/check.py", b"print('SKILL_OK')\n"),)
-    if args.ppt:
+    if args.ppt or args.script_eval:
         from app.sandbox.backend import selected_skills_backend
-        _, skills = selected_skills_backend(settings, ("ppt-generation",))
+        skill_id = "ppt-generation" if args.ppt else "yingpu-script-evaluation-agent"
+        _, skills = selected_skills_backend(settings, (skill_id,))
     if args.cleanup_sandbox:
         try:
             provider.kill(args.cleanup_sandbox)
@@ -93,12 +97,47 @@ def main():
         assert run(first, "printf SHELL_OK") == "SHELL_OK", "Unexpected shell output"
         record(stage, working_directory=run(first, "pwd"))
 
-        if args.ppt:
+        if args.script_eval:
+            stage = "script_eval_dependencies"
+            base = "/skills/yingpu-script-evaluation-agent"
+            probe = provider.run(first, "python3 -c 'import reportlab, pypdf, PIL'", timeout=15)
+            if probe.exit_code:
+                # Match the public index used when building the AGS image.
+                index_url = args.pip_index_url or "https://mirrors.cloud.tencent.com/pypi/simple"
+                index = " --index-url " + shlex.quote(index_url)
+                run(first, "python3 -m pip install --user --timeout 10 --retries 1" + index + " -r "
+                    + base + "/requirements.txt", timeout=120)
+            record(stage)
+            stage = "script_eval_render"
+            output = json.loads(run(first, "python3 -X utf8 " + base + "/scripts/render_report.py "
+                + base + "/examples/report-data.json /workspace/script-evaluation-check.pdf", timeout=120))
+            assert output["status"] == "succeeded"
+            assert output["body_score"] == "49.0" and output["overall_score"] == 60
+            program = (
+                "import json; from pypdf import PdfReader; "
+                "pdf=PdfReader('/workspace/script-evaluation-check.pdf'); "
+                "text='\\n'.join(p.extract_text() or '' for p in pdf.pages); "
+                "assert '打分细则' in text and '优化与改写建议' in text; "
+                "print(json.dumps({'pages':len(pdf.pages)}))"
+            )
+            details = json.loads(run(first, "python3 -c " + shlex.quote(program)))
+            assert details["pages"] == output["pages"]
+            from app.sandbox.artifacts import SandboxManifest
+            manifest = SandboxManifest.model_validate_json(first.files.read(
+                output["manifest_path"], user=settings.sandbox_user))
+            assert manifest.files[0].path == output["path"]
+            content = first.files.read(output["path"], format="bytes", user=settings.sandbox_user)
+            assert content[:5] == b"%PDF-"
+            provider.flush(first)
+            record(stage, manifest_path=output["manifest_path"], file=output["path"],
+                   size_bytes=len(content), pages=output["pages"])
+
+        elif args.ppt:
             stage = "ppt_dependencies"
             probe = provider.run(first, "python3 -c 'import pptx, pydantic, httpx'", timeout=15)
             if probe.exit_code:
                 # The same isolated installation described by the Skill.
-                index = " --index-url " + shlex.quote(args.ppt_index_url) if args.ppt_index_url else ""
+                index = " --index-url " + shlex.quote(args.pip_index_url) if args.pip_index_url else ""
                 run(first, "python3 -m pip install --user --timeout 10 --retries 1" + index
                     + " -r /skills/ppt-generation/scripts/requirements.txt", timeout=120)
             record(stage)

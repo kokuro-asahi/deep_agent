@@ -1,4 +1,4 @@
-"""Save provider output in the authenticated workspace's private COS mount."""
+"""Save provider output in the current workspace's private COS mount."""
 
 from contextlib import contextmanager
 import hashlib

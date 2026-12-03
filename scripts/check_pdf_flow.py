@@ -1,8 +1,8 @@
-"""Live PDF upload -> Tencent parsing -> AGS -> model diagnostic.
+"""Live Word/PDF upload -> forced sandbox text extraction -> model diagnostic.
 
 Uses one generated page, a disposable PostgreSQL schema and a fresh sandbox.
 Exercises JSON and SSE with the same PDF to verify cache reuse. Real cloud
-parsing, model and AGS usage may incur charges. Reports contain no credentials,
+model, AGS and storage usage may incur charges. Reports contain no credentials,
 signed URLs or authentication tokens. Existing application data is untouched.
 """
 
@@ -12,11 +12,14 @@ import hashlib
 import json
 import logging
 import os
+from io import BytesIO
 from pathlib import Path
 import secrets
 import sys
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
+from xml.sax.saxutils import escape
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,9 +51,35 @@ def make_pdf(code):
     return bytes(result)
 
 
+def make_docx(code):
+    """Create a minimal Word document with paragraphs and a real table."""
+    document = ('<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+        '<w:p><w:r><w:t>WORD PARSING CHECK</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>Verification code: ' + escape(code) + '</w:t></w:r></w:p>'
+        '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Budget</w:t></w:r></w:p></w:tc>'
+        '<w:tc><w:p><w:r><w:t>32000 CNY</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        '<w:sectPr/></w:body></w:document>')
+    output = BytesIO()
+    with ZipFile(output, "w") as archive:
+        archive.writestr('[Content_Types].xml',
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/word/document.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+        archive.writestr('_rels/.rels',
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="word/document.xml"/></Relationships>')
+        archive.writestr('word/document.xml', document)
+    return output.getvalue()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--format", choices=("pdf", "docx"), default="pdf")
     args = parser.parse_args()
     logging.basicConfig(level=logging.ERROR)
     for name in ("httpx", "httpcore", "qcloud_cos", "e2b", "openai"):
@@ -61,7 +90,7 @@ def main():
     from psycopg import sql
     from app.business_store import business_store
     from app.config import get_settings
-    from app.document_parsing import PARSER_VERSION, _read_object
+    from app.document_parsing import _read_object, parsing_enabled
     from app.errors import AppError, ErrorCode
     from app.main import create_app
     from app.object_storage import cos_client
@@ -76,7 +105,7 @@ def main():
     schema = "pdf_check_" + test_id
     code = "PDFCHECK" + "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZ") for _ in range(12))
     checks = []
-    report = dict(test_id=test_id, started_at=datetime.now(timezone.utc).isoformat(), checks=checks)
+    report = dict(test_id=test_id, format=args.format, started_at=datetime.now(timezone.utc).isoformat(), checks=checks)
     stage, user_id, thread_id = "configuration", None, None
     source_key, admin, created_schema = None, None, False
     original_options = os.environ.get("PGOPTIONS")
@@ -96,7 +125,7 @@ def main():
             raise RuntimeError(message)
 
     def history_pdf(client):
-        response = client.get(f"/v1/threads/{thread_id}/messages")
+        response = client.get(f"/_ui/v1/threads/{thread_id}/messages")
         require(response.status_code == 200, "Cannot read persisted PDF metadata")
         history = response.json()
         require("q-signature" not in json.dumps(history), "Signed URL leaked into history")
@@ -104,9 +133,11 @@ def main():
             for block in (message.get("user") or {}).get("content", [])
             if block.get("parsed_document", {}).get("status") == "ready")
 
-    def saved_job(own_client, bucket, block):
+    def saved_cache(own_client, bucket, block):
         owner = hashlib.sha256((user_id + ":" + thread_id).encode()).hexdigest()
-        key = f"pdf-parser-jobs/{owner}/{block['sha256']}/{PARSER_VERSION}.json"
+        parsed = block["parsed_document"]
+        prefix = "pdf-text-cache" if parsed.get("format", "pdf") == "pdf" else "document-text-cache"
+        key = f"{prefix}/{owner}/{block['sha256']}/{parsed['parser']}.json"
         return json.loads(_read_object(own_client, bucket, key, 2 * 1024 * 1024))
 
     def check_answer(run_id, answer):
@@ -122,9 +153,8 @@ def main():
                 "Model attempted to read the original PDF")
 
     try:
-        require(settings.pdf_parsing_enabled and settings.sandbox_enabled and settings.agent_backend == "deepagents",
-                "PDF parsing and the DeepAgents sandbox must be enabled")
-        require(bool(settings.pdf_parsing_secret_id and settings.pdf_parsing_secret_key), "Missing Tencent credentials")
+        require(parsing_enabled(settings) and settings.sandbox_enabled and settings.agent_backend == "deepagents",
+                "Document parsing and the DeepAgents sandbox must be enabled")
         bucket, region = mounted_storage(settings)
         own_client = cos_client(settings, region=region)
         upload_client = cos_client(settings)
@@ -148,18 +178,19 @@ def main():
                 account = business_store.create_account(dict(username="pdf_check_" + test_id[:12],
                     password=password, access_level=1, is_admin=False, is_active=True))
                 user_id = account["user_id"]
-                login = client.post("/v1/auth/login", json=dict(username=account["username"], password=password))
+                login = client.post("/_ui/v1/auth/login", json=dict(username=account["username"], password=password))
                 require(login.status_code == 200, "Diagnostic login failed")
-                pdf = make_pdf(code)
-                uploaded = client.post("/v1/attachments", files={"file": ("PDF验收.pdf", pdf, "application/pdf")})
+                document = make_pdf(code) if args.format == "pdf" else make_docx(code)
+                mime = "application/pdf" if args.format == "pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                uploaded = client.post("/_ui/v1/attachments", files={"file": ("文档验收." + args.format, document, mime)})
                 require(uploaded.status_code == 201, f"PDF upload HTTP {uploaded.status_code}")
                 source = uploaded.json()
                 source_key = unquote(urlsplit(source["url"]).path).lstrip("/")
-                record(stage, file_bytes=len(pdf))
+                record(stage, file_bytes=len(document))
 
                 stage = "json_pdf_run"
-                prompt = "请实际读取上传 PDF 的解析正文，只报告 Verification code 和 Budget；不要分派子任务。"
-                response = client.post("/v1/runs", json=dict(stream=False, agent_role="general_assistant",
+                prompt = "请实际读取上传文档的解析正文，只报告 Verification code 和 Budget；不要分派子任务。"
+                response = client.post("/_ui/v1/runs", json=dict(stream=False, agent_role="general_assistant",
                     content=[dict(type="text", text=prompt), source]))
                 require(response.status_code == 200, f"PDF Run HTTP {response.status_code}")
                 result = response.json()
@@ -179,26 +210,27 @@ def main():
                     mounted_object_key(settings, row["storage_key"], path), 4 * 1024 * 1024).decode("utf-8-sig")
                     for path in parsed["markdown_paths"])
                 require(code in text and "32000" in text, "Stored Markdown did not contain PDF text")
-                initial_job = saved_job(own_client, bucket, block)
-                require(initial_job["status"] == "ready", "Missing durable parser job")
-                record(stage, success_pages=parsed["success_pages"], failed_page_count=parsed["failed_page_count"],
+                initial_cache = saved_cache(own_client, bucket, block)
+                require(initial_cache["status"] == "ready", "Missing durable text extraction cache")
+                record(stage, success_pages=parsed.get("success_pages"), failed_page_count=parsed.get("failed_page_count"),
+                       block_count=parsed.get("block_count"), format=parsed.get("format"),
                        markdown_paths=parsed["markdown_paths"], json_files=len(parsed["json_paths"]))
 
                 stage = "sse_cache_reuse"
-                response = client.post("/v1/runs", json=dict(stream=True, thread_id=thread_id,
+                response = client.post("/_ui/v1/runs", json=dict(stream=True, thread_id=thread_id,
                     content=[dict(type="text", text=prompt + "本轮必须重新使用工具读取。"), source]))
                 require(response.status_code == 202, "SSE submission failed")
                 run_id = response.json()["run_id"]
-                output = client.get(f"/v1/runs/{run_id}/events")
+                output = client.get(f"/_ui/v1/runs/{run_id}/events")
                 require(output.status_code == 200, "SSE subscription failed")
                 names = [line[7:] for line in output.text.splitlines() if line.startswith("event: ")]
                 require("attachments.parsing" in names and "attachments.parsed" in names, "Missing PDF progress events")
-                result = client.get(f"/v1/runs/{run_id}").json()
+                result = client.get(f"/_ui/v1/runs/{run_id}").json()
                 require(result.get("status") == "completed", "Cached PDF run failed")
                 check_answer(run_id, result["message"])
-                require(saved_job(own_client, bucket, block)["task_id"] == initial_job["task_id"],
-                        "Cached PDF created another Tencent task")
-                record(stage, run_id=run_id, events=names, answer=result["message"], same_task_id=True)
+                require(saved_cache(own_client, bucket, block) == initial_cache,
+                        "Identical PDF did not reuse its text extraction cache")
+                record(stage, run_id=run_id, events=names, answer=result["message"], same_cache=True)
             finally:
                 if user_id and thread_id:
                     row = SandboxStore().get(user_id, thread_id)

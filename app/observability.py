@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from time import perf_counter
 from typing import Any
+from app.credential_redaction import redact_credentials
 
 
 logger = logging.getLogger("app.observability")
@@ -73,8 +74,8 @@ def log_agent_event(
             output_summary=output_summary,
             error=_error_payload(error),
         )
-    except Exception:
-        logger.exception("failed to record agent event")
+    except Exception as exc:
+        logger.error("failed to record agent event: %s", redact_credentials(str(exc)))
 
 
 def duration_ms(start_time: float) -> int:
@@ -85,5 +86,5 @@ def _error_payload(error: BaseException | dict[str, Any] | None) -> dict[str, An
     if error is None:
         return None
     if isinstance(error, dict):
-        return error
-    return {"type": error.__class__.__name__, "message": str(error)}
+        return redact_credentials(error)
+    return {"type": error.__class__.__name__, "message": redact_credentials(str(error))}

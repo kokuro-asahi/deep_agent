@@ -3,7 +3,7 @@ import { renderMarkdown } from '../markdown.js';
 
 export function workspaceFileUrl(threadId, path, download = false) {
   const params = new URLSearchParams({ path, ...(download ? { download: 'true' } : {}) });
-  return `/v1/threads/${encodeURIComponent(threadId)}/files/content?${params}`;
+  return `/_ui/v1/threads/${encodeURIComponent(threadId)}/files/content?${params}`;
 }
 
 export default function WorkspaceFilePreview({ state, workspace }) {

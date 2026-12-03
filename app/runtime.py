@@ -4,6 +4,7 @@ from urllib.parse import quote_plus
 
 from app.config import Settings, get_settings
 from app.tools import get_agent_tools
+from app.models import ModelConnectionSpec, ThinkingOptions
 
 
 class AgentRuntime:
@@ -12,7 +13,7 @@ class AgentRuntime:
         self._checkpointer_pool: Any | None = None
         self.checkpointer: Any | None = None
         self.agent: Any | None = None
-        self._agents_by_skill_set: dict[tuple[str, ...], Any] = {}
+        self._agents_by_skill_set: dict[tuple[str, tuple[str, ...]], Any] = {}
         self._subagents_by_skill_set: dict[tuple[str, ...], Any] = {}
         self.sandbox_manager: Any | None = None
 
@@ -45,13 +46,20 @@ class AgentRuntime:
         # Agent graphs are built lazily per selected skill set. This keeps skills
         # that were not selected for a thread out of that thread's discovery scope.
 
-    def deep_agent_kwargs(self, skill_paths: list[str] | None = None, active_skill_ids: tuple[str, ...] = (), *, child: bool = False) -> dict[str, Any]:
+    def deep_agent_kwargs(self, skill_paths: list[str] | None = None, active_skill_ids: tuple[str, ...] = (), *, child: bool = False, model_id: str | None = None, model_spec: ModelConnectionSpec | None = None, thinking_options: ThinkingOptions | None = None) -> dict[str, Any]:
         from langchain.agents.middleware import TodoListMiddleware
 
         from app.agent_middleware import RolePromptMiddleware
 
+        model_options = {}
+        if model_spec is not None:
+            model_options["model_spec"] = model_spec
+        if model_id is not None:
+            model_options["model_id"] = model_id
+        if thinking_options is not None:
+            model_options["thinking_options"] = thinking_options
         kwargs: dict[str, Any] = {
-            "model": self.create_model(),
+            "model": self.create_model(**model_options),
             "tools": get_agent_tools(active_skill_ids),
             "checkpointer": self.checkpointer,
             "middleware": [RolePromptMiddleware(), TodoListMiddleware()],
@@ -60,7 +68,9 @@ class AgentRuntime:
             from app.subagents import CONTROL_TOOLS, SubagentControlMiddleware, compiled_subagents
 
             if not child:
-                kwargs["middleware"].append(SubagentControlMiddleware())
+                from app.task_contract import subagent_tool_limit
+                kwargs["middleware"].append(SubagentControlMiddleware(
+                    getattr(self.settings, "max_tool_calls", 0), subagent_tool_limit(self.settings)))
                 kwargs["tools"] = [*kwargs["tools"], *CONTROL_TOOLS]
                 kwargs["subagents"] = compiled_subagents()
         if child:
@@ -124,18 +134,27 @@ class AgentRuntime:
             truncate_args_settings=defaults["truncate_args_settings"],
         )
 
-    def get_agent(self, active_skill_ids: list[str]) -> Any:
+    def get_agent(self, active_skill_ids: list[str], *, model_id: str | None = None, model_spec: ModelConnectionSpec | None = None, thinking_options: ThinkingOptions | None = None) -> Any:
         if self.settings.agent_backend == "echo":
             return None
         if self.checkpointer is None:
             self.start()
         from app.skills import SkillRegistry
         from deepagents import create_deep_agent
+        from app.models import resolve_model
 
-        key = tuple(sorted(set(active_skill_ids)))
+        selected = tuple(sorted(set(active_skill_ids)))
+        if model_spec is not None or thinking_options is not None:
+            # Request-specific graphs do not retain credentials in the shared cache.
+            return create_deep_agent(**self.deep_agent_kwargs(
+                SkillRegistry(self.settings).paths_for(selected), selected, model_id=model_id,
+                model_spec=model_spec, thinking_options=thinking_options))
+        resolved_model = resolve_model(model_id, self.settings)
+        key = (resolved_model, selected)
         if key not in self._agents_by_skill_set:
             self._agents_by_skill_set[key] = create_deep_agent(
-                **self.deep_agent_kwargs(SkillRegistry(self.settings).paths_for(key), key)
+                **self.deep_agent_kwargs(SkillRegistry(self.settings).paths_for(selected), selected,
+                                         model_id=model_id)
             )
         return self._agents_by_skill_set[key]
 
@@ -147,13 +166,15 @@ class AgentRuntime:
         from deepagents.backends.state import StateBackend
         from deepagents.middleware.filesystem import FilesystemMiddleware
         from deepagents.middleware.skills import SkillsMiddleware
+        from app.subagent_budget import SubagentToolBudgetMiddleware
+        from app.task_contract import subagent_tool_limit
 
         if agent_name not in SUBAGENTS:
             raise ValueError(f"未知子 agent 类型：{agent_name}")
         read_only = agent_name in {"researcher", "reviewer"}
         selected = tuple(sorted(set(active_skill_ids)))
-        if read_only:
-            selected = tuple(skill for skill in selected if skill == "enterprise-policy")
+        # All children may read the parent's selected skill instructions. Tool
+        # permissions and workspace writes are restricted independently below.
         key = (agent_name, *selected)
         if workspace is not None or key not in self._subagents_by_skill_set:
             kwargs = self.deep_agent_kwargs(
@@ -184,6 +205,7 @@ class AgentRuntime:
             if skills:
                 kwargs["middleware"].append(SkillsMiddleware(backend=backend, sources=skills))
             kwargs["middleware"].extend([self.create_summary_middleware(kwargs["model"], backend), ModelRefusalMiddleware()])
+            kwargs["middleware"].append(SubagentToolBudgetMiddleware(subagent_tool_limit(self.settings)))
             # CompiledSubAgent accepts native LangChain graphs. Constructing the
             # child explicitly means no default task tool or recursive delegation.
             graph = create_agent(**kwargs)
@@ -234,18 +256,17 @@ class AgentRuntime:
         self._subagents_by_skill_set.clear()
         self.sandbox_manager = None
 
-    def create_model(self, *, temperature: float = 0.2) -> Any:
+    def create_model(self, *, temperature: float = 0.2, model_id: str | None = None, model_spec: ModelConnectionSpec | None = None, thinking_options: ThinkingOptions | None = None) -> Any:
         from langchain_openai import ChatOpenAI
+        from app.models import model_connection, spec_connection
 
-        if not self.settings.openai_api_key:
-            raise RuntimeError("缺少 DASHSCOPE_API_KEY 或 OPENAI_API_KEY")
-        if not self.settings.openai_base_url:
-            raise RuntimeError("缺少 BASE_URL 或 OPENAI_BASE_URL")
+        options = {"temperature": temperature}
+        if thinking_options is not None:
+            options.update(thinking_options.model_kwargs())
         return ChatOpenAI(
-            model=self.settings.agent_model,
-            api_key=self.settings.openai_api_key,
-            base_url=self.settings.openai_base_url,
-            temperature=temperature,
+            **(spec_connection(model_spec, self.settings) if model_spec is not None
+               else model_connection(model_id, self.settings)),
+            **options,
             stream_usage=True,
             max_retries=2,
             timeout=60,

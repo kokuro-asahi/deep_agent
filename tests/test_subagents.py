@@ -374,20 +374,20 @@ def test_api_scopes_tasks_to_authenticated_thread_and_context(api_client, monkey
     queue.enqueue({**SCOPE, "context_version": 2}, "writer", "另一个上下文", 32)
     monkeypatch.setattr("app.api.subagents.subagent_store", queue)
     monkeypatch.setattr(business_store, "get_thread", lambda user, thread: {"context_version": 1} if (user, thread) == ("alice", "chat") else None)
-    response = api_client.get("/v1/threads/chat/subtasks")
+    response = api_client.get("/_ui/v1/threads/chat/subtasks")
     assert response.status_code == 200
     tasks = response.json()["tasks"]
     assert [task["instructions"] for task in tasks] == ["我的任务"]
     assert not ({"user_id", "role_prompt", "active_skill_ids", "worker_id"} & tasks[0].keys())
-    assert api_client.get("/v1/threads/other/subtasks").status_code == 404
-    assert api_client.post("/v1/threads/chat/subtasks", json={"instructions": "任务", "user_id": "bob"}).status_code == 405
+    assert api_client.get("/_ui/v1/threads/other/subtasks").status_code == 404
+    assert api_client.post("/_ui/v1/threads/chat/subtasks", json={"instructions": "任务", "user_id": "bob"}).status_code == 405
 
 
 def test_api_requires_authentication():
     client = TestClient(create_app())
     try:
-        assert client.get("/v1/subagents").status_code == 401
-        assert client.get("/v1/threads/chat/subtasks").status_code == 401
+        assert client.get("/_ui/v1/subagents").status_code == 401
+        assert client.get("/_ui/v1/threads/chat/subtasks").status_code == 401
     finally:
         client.close()
 
@@ -400,9 +400,9 @@ def test_task_api_is_read_only_and_cancellation_tool_is_not_exposed(api_client, 
     monkeypatch.setattr(business_store, "get_thread", lambda *args: {
         "context_version": 1, "agent_prompt": "用户设定的角色", "active_skill_ids": ["ppt-generation"],
     })
-    assert api_client.post("/v1/threads/chat/subtasks", json={"instructions": "手动任务"}).status_code == 405
+    assert api_client.post("/_ui/v1/threads/chat/subtasks", json={"instructions": "手动任务"}).status_code == 405
     task = queue.enqueue(SCOPE, "writer", "自动分派的任务", 32)
-    assert api_client.post(f'/v1/threads/chat/subtasks/{task["task_id"]}/cancel').status_code == 404
+    assert api_client.post(f'/_ui/v1/threads/chat/subtasks/{task["task_id"]}/cancel').status_code == 404
     assert queue.get("alice", "chat", 1, task["task_id"])["status"] == "pending"
-    assert api_client.post("/v1/threads/chat/subtasks/missing/cancel").status_code == 404
+    assert api_client.post("/_ui/v1/threads/chat/subtasks/missing/cancel").status_code == 404
     assert "cancel_subagent_task" not in {tool.name for tool in CONTROL_TOOLS}

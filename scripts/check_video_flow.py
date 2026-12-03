@@ -79,14 +79,14 @@ def main():
             account = business_store.create_account(dict(username='video_check_' + uuid4().hex[:12],
                 password=password, access_level=1, is_admin=False, is_active=True))
             user_id = account['user_id']
-            require(client.post('/v1/auth/login', json=dict(username=account['username'], password=password)).status_code == 200,
+            require(client.post('/_ui/v1/auth/login', json=dict(username=account['username'], password=password)).status_code == 200,
                     'Diagnostic login failed')
             blocks = []
             inputs = [('reference.png', image_data, 'image/png')]
             if args.audio:
                 inputs.append((args.audio.name, args.audio.read_bytes(), 'application/octet-stream'))
             for name, content, mime in inputs:
-                response = client.post('/v1/attachments', files={'file': (name, content, mime)})
+                response = client.post('/_ui/v1/attachments', files={'file': (name, content, mime)})
                 require(response.status_code == 201, f'Attachment upload failed: {response.status_code}')
                 block = response.json()
                 source_keys.append(unquote(urlsplit(block['url']).path).lstrip('/'))
@@ -97,7 +97,7 @@ def main():
             prompt += ('frame_num=17。' if args.kind == 'i2v' else
                        'frame_num=16、num_clip=1，使用上传音频让人物说话。')
             prompt += '提交后继续等待该任务完成并交付 MP4 文件，不要只提供提示词。'
-            response = client.post('/v1/runs', json=dict(agent_role='general_assistant', stream=False,
+            response = client.post('/_ui/v1/runs', json=dict(agent_role='general_assistant', stream=False,
                 content=[dict(type='text', text=prompt), *blocks]))
             result = response.json()
             thread_id = result.get('thread_id')
@@ -125,7 +125,7 @@ def main():
                    tools=[call.get('tool_name') for call in calls])
             item = artifacts[0]['metadata']
             require(item.get('path', '').startswith('/workspace/generated/videos/'), 'Video is not in workspace')
-            listing = client.get(f'/v1/threads/{thread_id}/files', params={'path': str(Path(item['path']).parent)})
+            listing = client.get(f'/_ui/v1/threads/{thread_id}/files', params={'path': str(Path(item['path']).parent)})
             require(listing.status_code == 200 and any(entry['path'] == item['path']
                     for entry in listing.json()['entries']), 'Video is missing from workspace file list')
             redirect = client.get(item['url'], follow_redirects=False)

@@ -11,6 +11,7 @@ from deepagents.backends.protocol import (
     FileUploadResponse, GlobResult, GrepResult, LsResult, ReadResult, WriteResult,
 )
 from deepagents.backends.sandbox import BaseSandbox
+from app.task_contract import parse_task_contract
 
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -25,10 +26,12 @@ def task_directory(task_id):
 def material_paths(instructions):
     """Only paths explicitly supplied by the parent grant input access.
 
-    Backticks support names containing spaces. A trailing slash grants access
-    to a directory tree; otherwise the grant covers exactly one path.
+    Backticks support names containing spaces or parentheses. Unquoted paths
+    stop at explanatory punctuation, including Chinese parentheses. A trailing
+    slash grants access to a directory tree; otherwise the grant covers exactly
+    one path.
     """
-    paths = re.findall(r"`(/workspace/[^`\n]+)`|(/workspace/[^\s`\"'<>\[\]{}()，。；：、]+)", instructions)
+    paths = re.findall(r"`(/workspace/[^`\n]+)`|(/workspace/[^\s`\"'<>\[\]{}()（），。；：、]+)", instructions)
     return tuple(dict.fromkeys(quoted or bare.rstrip(",;.") for quoted, bare in paths))
 
 
@@ -72,7 +75,34 @@ class SubagentWorkspaceBackend(BackendProtocol):
         self.scope = {key: row[key] for key in ("user_id", "thread_id", "context_version", "task_id")}
         self.scope.update(run_id=row["parent_run_id"], worker_id=worker_id)
         self.directory = task_directory(row["task_id"])
-        self.inputs = material_paths(row["instructions"])
+        contract = parse_task_contract(row["instructions"])
+        self.inputs = (tuple(item.path for item in contract.inputs) if contract is not None
+                       else material_paths(row["instructions"]))
+
+    def preflight_inputs(self, contract):
+        """Check declared required material before spending model calls."""
+        failure = None
+        with self._operation() as transport:
+            for item in contract.inputs:
+                if not item.required:
+                    continue
+                path = self._path(item.path)
+                try:
+                    self._check_path(transport, path)
+                    program = "\n".join([
+                        "import pathlib",
+                        f"p=pathlib.Path({path!r})",
+                        "assert p.is_dir()" if item.path.endswith("/") else "assert p.is_file()",
+                        "next(p.iterdir(), None)" if item.path.endswith("/") else "p.open('rb').close()",
+                    ])
+                    if transport.execute("python3 -c " + shlex.quote(program)).exit_code:
+                        raise PermissionError("材料不存在或不可读取")
+                except PermissionError as exc:
+                    failure = f"必读输入不可用：{item.path}；{exc}"
+                    break
+        # Expected input gaps are domain failures, not sandbox transport errors.
+        if failure is not None:
+            raise ValueError(failure)
 
     def _path(self, path, *, write=False):
         p = PurePosixPath(path)

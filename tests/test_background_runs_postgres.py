@@ -101,30 +101,30 @@ def test_real_http_disconnect_then_reconnect_completes_without_resubmission(run_
             time.sleep(0.01)
         assert server.started
         with httpx.Client(base_url=f"http://127.0.0.1:{sock.getsockname()[1]}", timeout=10) as client:
-            assert client.post("/v1/auth/login", json={"username": "run-check", "password": "test-password"}).status_code == 200
-            response = client.post("/v1/runs", json={"agent_role": "general_assistant", "content": [{"type": "text", "text": "验证断连"}]})
+            assert client.post("/_ui/v1/auth/login", json={"username": "run-check", "password": "test-password"}).status_code == 200
+            response = client.post("/_ui/v1/runs", json={"agent_role": "general_assistant", "content": [{"type": "text", "text": "验证断连"}]})
             assert response.status_code == 202
             run_id, thread_id = response.json()["run_id"], response.json()["thread_id"]
-            assert entered.wait(5), client.get(f"/v1/runs/{run_id}").json()
-            history = client.get(f"/v1/threads/{thread_id}/messages").json()
+            assert entered.wait(5), client.get(f"/_ui/v1/runs/{run_id}").json()
+            history = client.get(f"/_ui/v1/threads/{thread_id}/messages").json()
             assert history["active_run_id"] == run_id
-            with client.stream("GET", f"/v1/runs/{run_id}/events") as response:
+            with client.stream("GET", f"/_ui/v1/runs/{run_id}/events") as response:
                 for line in response.iter_lines():
                     if line == "event: run.started":
                         break
             # The TCP/SSE subscriber has left. Execution and its RunGuard survive.
-            assert client.get(f"/v1/runs/{run_id}").json()["status"] == "running"
-            assert client.post("/v1/runs", json={"thread_id": thread_id, "content": [{"type": "text", "text": "重复"}]}).status_code == 409
+            assert client.get(f"/_ui/v1/runs/{run_id}").json()["status"] == "running"
+            assert client.post("/_ui/v1/runs", json={"thread_id": thread_id, "content": [{"type": "text", "text": "重复"}]}).status_code == 409
             release.set()
-            restored = client.get(f"/v1/runs/{run_id}/events?after=1")
+            restored = client.get(f"/_ui/v1/runs/{run_id}/events?after=1")
             assert restored.status_code == 200
             assert "run.completed" in restored.text or "run.snapshot" in restored.text
             assert "run.started" not in restored.text
-            result = client.get(f"/v1/runs/{run_id}").json()
+            result = client.get(f"/_ui/v1/runs/{run_id}").json()
             assert result["status"] == "completed"
             assert result["message"] == "开始执行。后台执行完成。"
             assert calls == [True]
-            history = client.get(f"/v1/threads/{thread_id}/messages").json()
+            history = client.get(f"/_ui/v1/threads/{thread_id}/messages").json()
             assert history["active_run_id"] is None
             assert history["messages"][0]["assistant"]["content"][0]["text"] == result["message"]
     finally:

@@ -26,8 +26,8 @@ it('rejects unsafe video URLs', () => {
 });
 
 it('uses the authenticated inline preview for private MP4 files and keeps downloads separate', () => {
-  const url = '/v1/artifacts/sandbox/download.' + 'a'.repeat(64) + '/result.mp4';
-  const preview = '/v1/artifacts/sandbox/inline.' + 'b'.repeat(64) + '/result.mp4';
+  const url = '/_ui/v1/artifacts/sandbox/download.' + 'a'.repeat(64) + '/result.mp4';
+  const preview = '/_ui/v1/artifacts/sandbox/inline.' + 'b'.repeat(64) + '/result.mp4';
   const { container } = render(<Artifact block={{ type: 'file', metadata: {
     url, preview_url: preview, file_name: 'result.mp4', mime_type: 'video/mp4' } }} />);
   expect(container.querySelector('video').getAttribute('src')).toBe(preview);

@@ -1,10 +1,8 @@
 """Serve generated PDF previews inline when COS forces attachment downloads."""
 
-import re
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
-import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse, Response
 
 from app.auth import get_current_user
@@ -21,14 +19,18 @@ MAX_PREVIEW_BYTES = 50 * 1024 * 1024
 
 @router.get("/sandbox/{token}/{file_name}")
 def sandbox_artifact(token: str, file_name: str, user: CurrentUser = Depends(get_current_user)) -> Response:
+    return artifact_response(token, file_name, user.user_id)
+
+
+def artifact_response(token: str, file_name: str, user_id: str | None = None) -> Response:
     settings = get_settings()
     try:
         file = decode_artifact(settings, token)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="文件链接无效") from exc
-    if file["user_id"] != user.user_id or file["file_name"] != file_name:
+    if (user_id is not None and file["user_id"] != user_id) or file["file_name"] != file_name:
         raise HTTPException(status_code=404, detail="文件不存在")
-    if not business_store.get_thread(user.user_id, file["thread_id"]):
+    if not business_store.get_thread(file["user_id"], file["thread_id"]):
         raise HTTPException(status_code=404, detail="会话不存在")
 
     try:
@@ -77,39 +79,3 @@ def sandbox_artifact(token: str, file_name: str, user: CurrentUser = Depends(get
         if status == "412":
             raise HTTPException(status_code=409, detail="原文件已被修改，请重新交付") from exc
         raise HTTPException(status_code=502, detail="文件加载失败，请稍后重试") from exc
-
-
-@router.get("/ppt-preview")
-def ppt_preview(url: str = Query(min_length=1, max_length=8192)) -> Response:
-    settings = get_settings()
-    host = f"{settings.cos_bucket}.cos.{settings.cos_region}.myqcloud.com"
-    prefix = quote(settings.ppt_upload_prefix.strip("/"), safe="/")
-    path_prefix = f"/{prefix}/" if prefix else "/"
-    try:
-        parsed = urlparse(url)
-        valid = (parsed.scheme == "https" and parsed.netloc == host
-                 and not parsed.query and not parsed.fragment and not parsed.username and not parsed.password
-                 and re.fullmatch(re.escape(path_prefix) + r"ppt_[0-9a-f]{32}/preview\.pdf", parsed.path))
-    except ValueError:
-        valid = False
-    if not valid:
-        raise HTTPException(status_code=400, detail="预览地址无效")
-
-    try:
-        content = bytearray()
-        # Only our generated PDF objects can be fetched; never follow redirects.
-        with httpx.stream("GET", url, timeout=30, follow_redirects=False) as upstream:
-            upstream.raise_for_status()
-            for chunk in upstream.iter_bytes():
-                content.extend(chunk)
-                if len(content) > MAX_PREVIEW_BYTES:
-                    raise ValueError("Preview exceeds size limit")
-        if not content.startswith(b"%PDF-"):
-            raise ValueError("Invalid PDF")
-    except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail="预览加载失败，请稍后重试或下载 PPT") from exc
-    return Response(bytes(content), media_type="application/pdf", headers={
-        "Content-Disposition": 'inline; filename="preview.pdf"',
-        "Cache-Control": "private, max-age=300",
-        "X-Content-Type-Options": "nosniff",
-    })

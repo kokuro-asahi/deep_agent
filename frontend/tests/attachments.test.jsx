@@ -13,10 +13,10 @@ const descriptor = (name = 'notes.txt') => ({ type: name.endsWith('.png') ? 'ima
 describe('draft attachments', () => {
   it('uploads multipart without needing a thread and sends attachment-only messages', async () => {
     let upload, message;
-    const ownedUrl = '/v1/threads/saved/files/content?path=%2Fworkspace%2Fuploads%2Fnotes.txt&download=true';
+    const ownedUrl = '/_ui/v1/threads/saved/files/content?path=%2Fworkspace%2Fuploads%2Fnotes.txt&download=true';
     const app = makeWorkspace({ routes: {
-      '/v1/attachments': (_, options) => { upload = options; return jsonResponse(descriptor()); },
-      '/v1/runs': (_, options) => {
+      '/_ui/v1/attachments': (_, options) => { upload = options; return jsonResponse(descriptor()); },
+      '/_ui/v1/runs': (_, options) => {
         message = JSON.parse(options.body);
         return new Response(sse('run.started', { thread_id: 'saved' }) + sse('attachments.imported', {
           attachments: [{ ...descriptor(), url: ownedUrl }] }) + sse('run.completed'));
@@ -37,11 +37,11 @@ describe('draft attachments', () => {
 
   it('blocks sending while uploading and supports failed-upload retry', async () => {
     const pending = deferred(); let attempts = 0;
-    const app = makeWorkspace({ routes: { '/v1/attachments': () => ++attempts === 1 ? pending.promise : jsonResponse(descriptor()) } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/attachments': () => ++attempts === 1 ? pending.promise : jsonResponse(descriptor()) } });
     await app.workspace.start();
     const adding = app.workspace.addFiles([new File(['abc'], 'notes.txt')]);
     await app.workspace.send();
-    expect(app.fetchImpl.mock.calls.some(([path]) => path === '/v1/runs')).toBe(false);
+    expect(app.fetchImpl.mock.calls.some(([path]) => path === '/_ui/v1/runs')).toBe(false);
     pending.resolve(jsonResponse({ error: { message: '网络错误' } }, 502));
     await adding;
     expect(app.state().attachments[0]).toMatchObject({ status: 'failed', error: '网络错误' });
@@ -51,7 +51,7 @@ describe('draft attachments', () => {
 
   it('aborts removed uploads and ignores late responses after a new chat', async () => {
     const pending = deferred(); let signal;
-    const app = makeWorkspace({ routes: { '/v1/attachments': (_, options) => { signal = options.signal; return pending.promise; } } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/attachments': (_, options) => { signal = options.signal; return pending.promise; } } });
     await app.workspace.start();
     const adding = app.workspace.addFiles([new File(['abc'], 'notes.txt')]);
     app.workspace.newThread();
@@ -61,7 +61,7 @@ describe('draft attachments', () => {
   });
 
   it('enforces count, image format and size limits before uploading', async () => {
-    const app = makeWorkspace({ routes: { '/v1/attachments': () => jsonResponse(descriptor()) } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/attachments': () => jsonResponse(descriptor()) } });
     await app.workspace.start();
     await app.workspace.addFiles([new File(['x'], 'unsupported.svg', { type: 'image/svg+xml' })]);
     expect(app.state().attachmentError).toContain('PNG');
@@ -77,7 +77,7 @@ describe('draft attachments', () => {
     const create = vi.fn(() => 'blob:preview'), revoke = vi.fn();
     vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: create, revokeObjectURL: revoke }));
     try {
-      const app = makeWorkspace({ routes: { '/v1/attachments': () => jsonResponse(descriptor('photo.png')) } });
+      const app = makeWorkspace({ routes: { '/_ui/v1/attachments': () => jsonResponse(descriptor('photo.png')) } });
       await app.workspace.start(); await app.workspace.addFiles([new File(['png'], 'photo.png', { type: 'image/png' })]);
       app.workspace.removeAttachment(app.state().attachments[0].id);
       expect(revoke).toHaveBeenCalledWith('blob:preview');
@@ -91,7 +91,7 @@ describe('draft attachments', () => {
 
 describe('composer upload interactions', () => {
   it('accepts file drops and clipboard images with a minimal composer', async () => {
-    const app = makeWorkspace({ routes: { '/v1/attachments': (_, options) =>
+    const app = makeWorkspace({ routes: { '/_ui/v1/attachments': (_, options) =>
       jsonResponse(descriptor(options.body.get('file').name)) } });
     render(<App workspace={app.workspace} />);
     await screen.findByRole('button', { name: '退出登录' });
@@ -121,11 +121,11 @@ describe('composer upload interactions', () => {
 
 describe('authenticated uploaded-file links', () => {
   it('allows only the scoped workspace content endpoint', () => {
-    const url = '/v1/threads/thread_owned/files/content?path=%2Fworkspace%2Fuploads%2Ffile.txt&download=true';
+    const url = '/_ui/v1/threads/thread_owned/files/content?path=%2Fworkspace%2Fuploads%2Ffile.txt&download=true';
     expect(safeHttpUrl(url)).toBe(url);
-    for (const bad of ['/v1/threads/x/files/content?path=/etc/passwd',
-      '/v1/threads/x/files/content?path=/workspace/../secret',
-      '/v1/threads/x/files/content?path=/workspace/a&redirect=https://evil.test',
-      '//evil.test/v1/threads/x/files/content?path=/workspace/a']) expect(safeHttpUrl(bad)).toBe('');
+    for (const bad of ['/_ui/v1/threads/x/files/content?path=/etc/passwd',
+      '/_ui/v1/threads/x/files/content?path=/workspace/../secret',
+      '/_ui/v1/threads/x/files/content?path=/workspace/a&redirect=https://evil.test',
+      '//evil.test/_ui/v1/threads/x/files/content?path=/workspace/a']) expect(safeHttpUrl(bad)).toBe('');
   });
 });

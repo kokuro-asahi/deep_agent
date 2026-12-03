@@ -24,3 +24,16 @@ python -X utf8 scripts/render_report.py examples/report-data.json example-report
 示例 JSON 为虚构项目的排版演示，报告分数和内容均来自该 JSON。正式使用时，由主评按 [数据规约](references/chief-evaluator.md#渲染数据) 整理本次六席原始分、60 条逐项评分理由、从整体到逐项的改稿方案和正文，将示例输入替换为本次 JSON，并指定新 PDF 路径。脚本计算剧作本体、稿面风险和综合分，并按[文本达标规则](references/scoring-system.md#文本达标)判定达标，生成带封面、评分图表、打分细则、详细意见及优化与改写建议的 PDF。成功时标准输出返回 PDF 路径、页数、分数和达标结论。已有 PDF 不会被覆盖。
 
 品牌资源与中文字体在 [assets](assets) 下随包提供，安装依赖后渲染可离线运行。使用具备所需依赖的宿主 Python 也可直接执行第二条命令。
+
+## 在本项目中使用
+
+重启后端后，新建会话选择 `yingpu-script-evaluation-agent` 技能，并提交稿件和稿件类型。
+现有技能列表接口自动发现该入口，不需要增加前端专用按钮或新的 Agent 类型。
+六席使用独立的 `reviewer` 子任务，主 Agent 汇总并在沙箱渲染 PDF，随后发布下载卡片。
+
+渲染脚本在 PDF 同目录自动创建 `<PDF文件名>.manifest.json`（已有文件不会覆盖），
+成功输出中的 `manifest_path` 可直接交给 `publish_sandbox_files`。
+可用 `--manifest <新的清单.json>` 显式指定清单路径。
+示例数据只用于测试版式，正式评估必须使用本次稿件的六席结果。
+
+所需开关、沙箱依赖和技能包大小配置见 [环境配置](references/environment.md)。

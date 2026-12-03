@@ -3,6 +3,7 @@ from asyncio import to_thread
 from typing import Any
 
 from app.config import Settings
+from app.models import ModelConnectionSpec, ThinkingOptions
 
 
 MODEL_DISCLOSURE_RESPONSE = (
@@ -31,6 +32,9 @@ _CLASSIFIER_SYSTEM_PROMPT = """你是一个请求分类器，只输出 JSON。
 class ModelDisclosureGuard:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.model_spec: ModelConnectionSpec | None = None
+        self.model_id: str | None = None
+        self.thinking_options: ThinkingOptions | None = None
 
     async def check(self, content: list[dict[str, Any]]) -> dict[str, Any]:
         if not self.settings.model_guard_enabled:
@@ -47,7 +51,14 @@ class ModelDisclosureGuard:
 
         # The guard is a binary classifier, so keep its output deterministic instead
         # of inheriting the main conversation model's creative sampling setting.
-        model = runtime.create_model(temperature=0)
+        options = {"temperature": 0}
+        if self.model_spec is not None:
+            options["model_spec"] = self.model_spec
+        if self.model_id is not None:
+            options["model_id"] = self.model_id
+        if self.thinking_options is not None:
+            options["thinking_options"] = self.thinking_options
+        model = runtime.create_model(**options)
         result = await to_thread(
             model.invoke,
             [

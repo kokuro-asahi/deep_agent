@@ -26,19 +26,21 @@ export function makeWorkspace({ currentUser = user, routes = {} } = {}) {
       const response = await handler(path, options);
       // Rendering fixtures may describe an entire conversation as an SSE
       // response. Expose it through the separate submission/subscription calls.
-      if (path === '/v1/runs' && response.status === 200 && response.headers
+      if (path === '/_ui/v1/runs' && response.status === 200 && response.headers
         && !response.headers.get('content-type')?.includes('application/json')) {
         const runId = `run-test-${++nextRun}`;
-        eventResponses.set(`/v1/runs/${runId}/events`, response);
+        eventResponses.set(`/_ui/v1/runs/${runId}/events`, response);
         return jsonResponse({ run_id: runId, thread_id: JSON.parse(options.body).thread_id || 'saved', status: 'running' }, 202);
       }
       return response;
     }
-    if (path === '/v1/auth/me') return currentUser ? jsonResponse(currentUser) : jsonResponse({}, 401);
-    if (path === '/v1/auth/login') return jsonResponse({ user });
-    if (path === '/v1/skills') return jsonResponse({ skills: [{ id: 'ppt-generation', name: 'PPT 生成', description: '制作 PPT', enabled_by_default: false }] });
-    if (path === '/v1/threads/mine') return jsonResponse({ threads: [] });
-    if (path.startsWith('/v1/admin/users')) return jsonResponse({ users: [], total: 0 });
+    if (path === '/_ui/v1/auth/me') return currentUser ? jsonResponse(currentUser) : jsonResponse({}, 401);
+    if (path === '/_ui/v1/auth/login') return jsonResponse({ user });
+    if (path === '/_ui/v1/models') return jsonResponse({ default_model: 'qwen-plus',
+      models: [{ id: 'qwen-plus', name: 'qwen-plus' }, { id: 'qwen-turbo', name: 'qwen-turbo' }] });
+    if (path === '/_ui/v1/skills') return jsonResponse({ skills: [{ id: 'ppt-generation', name: 'PPT 生成', description: '制作 PPT', enabled_by_default: false }] });
+    if (path === '/_ui/v1/threads/mine') return jsonResponse({ threads: [] });
+    if (path.startsWith('/_ui/v1/admin/users')) return jsonResponse({ users: [], total: 0 });
     return jsonResponse();
   });
   const workspace = createWorkspace({ fetchImpl,

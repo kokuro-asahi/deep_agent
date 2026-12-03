@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -172,10 +173,6 @@ class BusinessStore:
             conn.execute("ALTER TABLE api_request_logs ADD COLUMN IF NOT EXISTS run_id TEXT")
             conn.execute("ALTER TABLE api_request_logs ADD COLUMN IF NOT EXISTS user_id TEXT")
             conn.execute("ALTER TABLE api_request_logs ADD COLUMN IF NOT EXISTS thread_id TEXT")
-            conn.execute("ALTER TABLE agent_runs DROP CONSTRAINT IF EXISTS agent_runs_user_id_client_message_id_key")
-            conn.execute("ALTER TABLE agent_runs DROP COLUMN IF EXISTS client_message_id")
-            conn.execute("ALTER TABLE api_request_logs DROP COLUMN IF EXISTS client_message_id")
-            conn.execute("ALTER TABLE agent_event_logs DROP COLUMN IF EXISTS client_message_id")
             conn.execute("ALTER TABLE agent_threads ADD COLUMN IF NOT EXISTS agent_prompt TEXT")
             conn.execute("ALTER TABLE agent_threads ADD COLUMN IF NOT EXISTS active_skill_ids JSONB NOT NULL DEFAULT '[]'::jsonb")
             conn.execute("ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS message_order INTEGER NOT NULL DEFAULT 0")
@@ -477,6 +474,55 @@ class BusinessStore:
                 (user_id, thread_id),
             ).fetchone()
         return row["status"] if row else None
+
+    def delete_thread(self, user_id: str, thread_id: str) -> bool:
+        """Delete owned conversation data atomically, serialized with Run admission."""
+        from fastapi import HTTPException
+        from app.errors import ErrorCode, error_info
+
+        def busy():
+            return HTTPException(409, detail={"error": error_info(
+                ErrorCode.SESSION_BUSY, "会话或后台子任务仍在执行，请完成后再删除")})
+
+        with self.connection() as conn:
+            args = (user_id, thread_id)
+            if not conn.execute("SELECT 1 FROM agent_threads WHERE user_id=%s AND thread_id=%s", args).fetchone():
+                return False
+            key = json.dumps([user_id, thread_id], ensure_ascii=True)
+            acquired = conn.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 731420)) AS acquired", (key,)
+            ).fetchone()["acquired"]
+            if not acquired:
+                raise busy()
+            thread = conn.execute("""
+                SELECT checkpoint_thread_id, context_version FROM agent_threads
+                WHERE user_id=%s AND thread_id=%s FOR UPDATE
+            """, args).fetchone()
+            if not thread:
+                return False
+            if conn.execute("""
+                SELECT 1 FROM agent_subtasks WHERE user_id=%s AND thread_id=%s
+                AND status IN ('pending','running','cancelling') LIMIT 1
+            """, args).fetchone():
+                raise busy()
+
+            # Echo installations may not have checkpoint tables. Match exact
+            # versioned IDs, not LIKE prefixes containing user-controlled text.
+            for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
+                if conn.execute("SELECT to_regclass(%s) AS name", (table,)).fetchone()["name"] is not None:
+                    conn.execute(sql.SQL("""
+                        DELETE FROM {} WHERE thread_id=%s OR thread_id IN (
+                            SELECT %s || version::text FROM generate_series(1,%s) AS version)
+                    """).format(sql.Identifier(table)), (
+                        thread["checkpoint_thread_id"], f"{user_id}:{thread_id}:v", thread["context_version"],
+                    ))
+            for table in ("agent_messages", "agent_subtasks", "agent_video_jobs",
+                          "agent_session_sandboxes", "agent_session_runs", "agent_runs", "agent_threads"):
+                conn.execute(sql.SQL("DELETE FROM {} WHERE user_id=%s AND thread_id=%s").format(
+                    sql.Identifier(table)), args)
+            # agent_run_events is removed by agent_runs' ON DELETE CASCADE.
+            conn.commit()
+        return True
 
     def list_users(self, limit: int = 100) -> list[str]:
         """Return user IDs that have created at least one thread, newest first."""

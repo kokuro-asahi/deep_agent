@@ -1,18 +1,22 @@
 import asyncio
 from contextlib import contextmanager
+import hashlib
 from io import BytesIO
 import json
-import logging
+import mimetypes
+from pathlib import Path
+import shlex
+import subprocess
+import sys
 from types import SimpleNamespace
-from zipfile import ZipFile, ZipInfo
 
-import httpx
 import pytest
 
 from app import document_parsing as parsing
 from app.errors import AppError, ErrorCode
 from app.model_messages import to_model_message
 from app.sandbox.delivery import mounted_object_key
+from scripts.check_pdf_flow import make_pdf, make_docx
 
 
 SCOPE = dict(user_id="alice", thread_id="thread_owned", run_id="run_test")
@@ -26,30 +30,32 @@ class Missing(Exception):
         return 404
 
 
-def zip_bytes(files):
-    output = BytesIO()
-    with ZipFile(output, "w") as archive:
-        for name, data in files:
-            archive.writestr(name, data)
-    return output.getvalue()
-
-
 @pytest.fixture
-def parser(monkeypatch):
-    settings = SimpleNamespace(pdf_parsing_enabled=True, pdf_parsing_secret_id="test-id",
-        pdf_parsing_secret_key="test-secret", pdf_parsing_region="ap-guangzhou",
-        pdf_parsing_timeout_seconds=10, pdf_parsing_poll_seconds=1,
+def parser(monkeypatch, tmp_path):
+    pytest.importorskip("pypdf", reason="PDF extraction tests require the sandbox's pypdf dependency")
+    settings = SimpleNamespace(pdf_parsing_enabled=True, pdf_parsing_timeout_seconds=10,
+        attachment_max_bytes=50 * 1024 * 1024,
         cos_bucket="frontend-123", cos_region="ap-shanghai", cos_secret_id="unit-only",
         cos_secret_key="unit-only", sandbox_cos_bucket="sandbox-123", sandbox_cos_region="ap-shanghai",
         sandbox_cos_path="data/{reuse_key}", sandbox_user="user")
-    state = SimpleNamespace(settings=settings, objects={}, api=[], writes=[], heads=[], acls=[],
-        source_signs=[], visible=True, sleeps=[], downloads=0, query_results=[], submit_result=None,
-        archive=zip_bytes([("result/doc.md", "# 标题\n\n|数值|\n|---|\n|42|\n![](images/a.png)"),
-                           ("result/doc.json", '{"pages":[{"page":1}]}'), ("result/images/a.png", b"image")]))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state = SimpleNamespace(settings=settings, objects={}, commands=[], acls=[], extracts=0,
+                            workspace=workspace, error=None, result=None, script_replace=None, flush_error=False)
+
+    def set_pdf(data, name="材料.pdf"):
+        sha = hashlib.sha256(data).hexdigest()
+        state.pdf = {**PDF, "sha256": sha, "file_name": name, "path": f"/workspace/uploads/{sha}/{name}",
+                     "mime_type": mimetypes.guess_type(name)[0] or "application/octet-stream"}
+        source = workspace / Path(state.pdf["path"]).relative_to("/workspace")
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(data)
+
+    state.set_pdf = set_pdf
+    set_pdf(make_pdf("LOCALCHECK123"))
 
     def put_object(**kwargs):
-        data = kwargs["Body"]
-        state.objects[kwargs["Key"]] = data.read() if hasattr(data, "read") else data
+        state.objects[kwargs["Key"]] = kwargs["Body"]
         assert kwargs["ACL"] == "private"
 
     def get_object(Bucket, Key):
@@ -59,119 +65,267 @@ def parser(monkeypatch):
         return {"Body": SimpleNamespace(get_stream=lambda **kw: iter([stream.read()]), get_raw_stream=lambda: stream)}
 
     def head_object(Bucket, Key):
-        state.heads.append(Key)
         if Key not in state.objects:
             raise Missing()
         return {"Content-Length": str(len(state.objects[Key]))}
 
-    def presign(**kwargs):
-        state.source_signs.append(kwargs)
-        return "https://sandbox-123.cos.ap-shanghai.myqcloud.com/owned.pdf?q-signature=SOURCE_SECRET"
-
     state.client = SimpleNamespace(put_object=put_object, get_object=get_object, head_object=head_object,
-        put_object_acl=lambda **kw: state.acls.append(kw), get_presigned_download_url=presign)
+                                  put_object_acl=lambda **kw: state.acls.append(kw))
     monkeypatch.setattr(parsing, "cos_client", lambda *a, **kw: state.client)
-
-    def write(path, data, **kwargs):
-        state.writes.append(path)
-        state.objects[mounted_object_key(settings, "thread_owned", path)] = data.read()
-        state.visible = True
 
     @contextmanager
     def operation(scope, skill_files):
-        assert scope == SCOPE
-        yield SimpleNamespace(files=SimpleNamespace(write=write))
+        yield SimpleNamespace()
+
+    def flush(sandbox):
+        if state.flush_error:
+            raise RuntimeError("PRIVATE_SYNC_ERROR")
+        for path in workspace.rglob("*"):
+            if path.is_file():
+                key = mounted_object_key(settings, "thread_owned", "/workspace/" + str(path.relative_to(workspace)))
+                state.objects[key] = path.read_bytes()
+
+    def execute(sandbox, command, **kwargs):
+        state.commands.append((command, kwargs))
+        is_extraction = "class ExtractionError" in command
+        if is_extraction:
+            state.extracts += 1
+            if state.result:
+                return state.result
+            if state.error:
+                return SimpleNamespace(exit_code=1, stdout=json.dumps(dict(status="failed", error=state.error)))
+        # Run the real sandbox program in a subprocess, mapping its mount into
+        # the test's temporary directory. No PDF parser or extraction is mocked.
+        args = shlex.split(command)
+        assert args[:2] == ["python3", "-c"]
+        args[0] = sys.executable
+        args = [arg.replace("/workspace", str(workspace)) for arg in args]
+        if is_extraction and state.script_replace:
+            args[2] = args[2].replace(*state.script_replace)
+        result = subprocess.run(args, capture_output=True, text=True, timeout=kwargs["timeout"], cwd=tmp_path)
+        return SimpleNamespace(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
 
     state.manager = SimpleNamespace(store=SimpleNamespace(get=lambda *a: None), operation=operation,
-        provider=SimpleNamespace(flush=lambda *a: None, run=lambda *a, **kw:
-            SimpleNamespace(exit_code=0, stdout="True\n" if state.visible else "False\n")))
-
-    def serve(request):
-        if request.method == "GET":
-            state.downloads += 1
-            return httpx.Response(200, content=state.archive)
-        params = json.loads(request.content)
-        action = request.headers["X-TC-Action"]
-        state.api.append((action, params, dict(request.headers)))
-        if action == "SubmitMultimodalDocParseJob":
-            result = state.submit_result or {"TaskId": "task-123"}
-        elif state.query_results:
-            result = state.query_results.pop(0)
-        else:
-            result = {"Status": "Success", "SuccessPageNum": 2, "FailPageNum": 0,
-                      "ResultUrl": "https://results-123.cos.ap-guangzhou.myqcloud.com/result.zip?q-signature=RESULT_SECRET"}
-        return httpx.Response(200, json={"Response": result})
-
-    real_client = httpx.Client
-    monkeypatch.setattr(parsing.httpx, "Client", lambda **kwargs:
-                        real_client(transport=httpx.MockTransport(serve), **kwargs))
-    monkeypatch.setattr(parsing.time, "sleep", lambda seconds: state.sleeps.append(seconds))
+                                   provider=SimpleNamespace(flush=flush, run=execute))
     return state
 
 
-def run(state, content=None):
-    return parsing.parse_pdf_attachments(state.settings, state.manager, SCOPE, content or [PDF])
+def run(state, content=None, scope=None):
+    return parsing.parse_document_attachments(state.settings, state.manager, scope or SCOPE,
+                                         [state.pdf] if content is None else content)
 
 
-def job(state):
-    return json.loads(next(value for key, value in state.objects.items() if key.startswith("pdf-parser-jobs/")))
+def cache(state):
+    return json.loads(next(value for key, value in state.objects.items()
+                           if key.startswith(("pdf-text-cache/", "document-text-cache/"))))
 
 
-def test_async_parse_uses_owned_source_and_publishes_private_outputs_before_model(parser, caplog):
-    caplog.set_level(logging.DEBUG, logger="httpx")
+def local_path(state, path):
+    return state.workspace / Path(path).relative_to("/workspace")
+
+
+def multi_page_pdf(*kinds):
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import DictionaryObject, NameObject, NumberObject, DecodedStreamObject
+
+    writer = PdfWriter()
+    for kind in kinds:
+        if kind == "text":
+            writer.add_page(PdfReader(BytesIO(make_pdf("LOCALCHECK123"))).pages[0])
+        else:
+            page = writer.add_blank_page(width=595, height=842)
+            if kind == "image":
+                image = DecodedStreamObject()
+                image.set_data(b"\x00\x00\x00")
+                for key, value in {"/Type": NameObject("/XObject"), "/Subtype": NameObject("/Image"),
+                    "/Width": NumberObject(1), "/Height": NumberObject(1),
+                    "/ColorSpace": NameObject("/DeviceRGB"), "/BitsPerComponent": NumberObject(8)}.items():
+                    image[NameObject(key)] = value
+                page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"):
+                    DictionaryObject({NameObject("/Im0"): writer._add_object(image)})})
+                drawing = DecodedStreamObject()
+                drawing.set_data(b"q 200 0 0 200 50 50 cm /Im0 Do Q")
+                page[NameObject("/Contents")] = writer._add_object(drawing)
+    out = BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def test_text_extracted_in_sandbox_with_private_outputs_before_model(parser):
     block = run(parser)[0]
-    assert parser.source_signs[0]["Key"] == PDF["object_key"]
-    action, params, headers = parser.api[0]
-    assert action == "SubmitMultimodalDocParseJob"
-    assert params["FileType"] == 1 and params["ResultType"] == 9 and params["EnableSubImg"] is True
-    assert headers["authorization"].startswith("TC3-HMAC-SHA256 Credential=test-id/")
-    assert headers["x-tc-version"] == "2018-11-19"
     parsed = block["parsed_document"]
-    assert parsed["status"] == "ready"
-    assert len(parsed["markdown_paths"]) == len(parsed["json_paths"]) == 1
-    assert "42" in parser.objects[mounted_object_key(parser.settings, "thread_owned", parsed["markdown_paths"][0])].decode()
-    assert len(parser.acls) == 4
+    assert parsed["status"] == "ready" and parsed["parser"] == "pdf-text-v1"
+    assert parsed["success_pages"] == parsed["total_pages"] == 1
+    assert parsed["failed_page_count"] == 0
+    text = local_path(parser, parsed["markdown_paths"][0]).read_text()
+    assert "LOCALCHECK123" in text and "32000" in text and "第 1 页" in text
+    pages = json.loads(local_path(parser, parsed["json_paths"][0]).read_text())
+    assert pages["pages"][0]["page"] == 1 and "32000" in pages["pages"][0]["text"]
+    assert len(parser.acls) == 2 and all(acl["ACL"] == "private" for acl in parser.acls)
+    assert cache(parser)["status"] == "ready"
     message = str(to_model_message("user", [block]))
     assert parsed["markdown_paths"][0] in message
-    assert PDF["path"] not in message and "image_url" not in message
-    assert "SOURCE_SECRET" not in str(job(parser)) + caplog.text + message
-    assert "RESULT_SECRET" not in str(job(parser)) + caplog.text + message
-    assert "test-secret" not in str(job(parser)) + caplog.text + message
+    assert parser.pdf["path"] not in message and "LOCALCHECK123" not in message
+    assert "不包含图片" in message
+    assert parser.extracts == 1
+    assert parser.commands[0][1]["timeout"] == parser.settings.pdf_parsing_timeout_seconds
 
 
 def test_identical_pdf_reuses_cache_even_with_a_different_filename(parser):
     first = run(parser)[0]
-    second = run(parser, [{**PDF, "file_name": "renamed.pdf"}])[0]
+    second = run(parser, [{**parser.pdf, "file_name": "renamed.pdf"}])[0]
     assert first["parsed_document"] == second["parsed_document"]
-    assert [a for a, _, _ in parser.api].count("SubmitMultimodalDocParseJob") == 1
-    assert parser.downloads == 1
+    assert parser.extracts == 1
 
 
-def test_cached_outputs_repair_negative_mount_cache_without_provider_call(parser):
-    run(parser)
-    calls = len(parser.api)
-    parser.visible = False
-    run(parser)
-    assert len(parser.api) == calls
-    assert len(parser.writes) == 8
-
-
-def test_deleted_cached_output_is_restored_from_existing_provider_task(parser):
+@pytest.mark.parametrize("damage", ["deleted", "modified"])
+def test_missing_or_modified_cache_is_reextracted(parser, damage):
     block = run(parser)[0]
-    key = mounted_object_key(parser.settings, "thread_owned", block["parsed_document"]["markdown_paths"][0])
-    del parser.objects[key]
-    parser.visible = False
+    path = local_path(parser, block["parsed_document"]["markdown_paths"][0])
+    if damage == "deleted":
+        path.unlink()
+    else:
+        path.write_bytes(b"x" * path.stat().st_size)
     run(parser)
-    assert key in parser.objects
-    assert [a for a, _, _ in parser.api].count("SubmitMultimodalDocParseJob") == 1
-    assert parser.downloads == 2
+    assert parser.extracts == 2 and "LOCALCHECK123" in path.read_text()
 
 
-def test_empty_markdown_is_not_reported_as_ready(parser):
-    parser.archive = zip_bytes([("doc.md", " \n"), ("doc.json", "{}")])
-    with pytest.raises(AppError, match="没有可读取的正文"):
+def test_cache_is_scoped_by_user_and_session(parser):
+    parser.manager.store.get = lambda *a: {"storage_key": "thread_owned"}
+    run(parser)
+    run(parser, scope={**SCOPE, "user_id": "bob"})
+    run(parser, scope={**SCOPE, "thread_id": "another_thread"})
+    assert len([key for key in parser.objects if key.startswith("pdf-text-cache/")]) == 3
+    assert parser.extracts == 3
+
+
+def test_chinese_text_layer_is_preserved(parser):
+    from pypdf import PdfWriter
+    from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject, ArrayObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=595, height=842)
+    cmap = DecodedStreamObject()
+    cmap.set_data(b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap "
+        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def "
+        b"/CMapName /Test def /CMapType 2 def "
+        b"1 begincodespacerange <0000> <FFFF> endcodespacerange "
+        b"4 beginbfchar <0001> <4E2D> <0002> <6587> <0003> <6D4B> <0004> <8BD5> endbfchar "
+        b"endcmap CMapName currentdict /CMap defineresource pop end end")
+    descendant = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/CIDFontType2"), NameObject("/BaseFont"): NameObject("/Test")})
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type0"), NameObject("/BaseFont"): NameObject("/Test"),
+        NameObject("/Encoding"): NameObject("/Identity-H"),
+        NameObject("/DescendantFonts"): ArrayObject([writer._add_object(descendant)]),
+        NameObject("/ToUnicode"): writer._add_object(cmap)})
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"):
+        DictionaryObject({NameObject("/F1"): writer._add_object(font)})})
+    drawing = DecodedStreamObject()
+    drawing.set_data(b"BT /F1 18 Tf 50 780 Td <0001000200030004> Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(drawing)
+    out = BytesIO()
+    writer.write(out)
+    parser.set_pdf(out.getvalue())
+    block = run(parser)[0]
+    assert "中文测试" in local_path(parser, block["parsed_document"]["markdown_paths"][0]).read_text()
+
+
+@pytest.mark.parametrize("kind", ["image", "blank"])
+def test_pdf_without_text_is_rejected_without_ready_cache(parser, kind):
+    parser.set_pdf(multi_page_pdf(kind))
+    with pytest.raises(AppError, match="没有可提取的文字") as caught:
         run(parser)
-    assert job(parser)["status"] != "ready"
+    assert caught.value.code == ErrorCode.DOCUMENT_PARSE_FAILED
+    assert not any(key.startswith("pdf-text-cache/") for key in parser.objects)
+
+
+def test_mixed_pages_preserve_original_page_numbers_and_mark_missing_text(parser):
+    parser.set_pdf(multi_page_pdf("image", "text", "blank", "text"))
+    block = run(parser)[0]
+    parsed = block["parsed_document"]
+    assert parsed["total_pages"] == 4 and parsed["success_pages"] == 2
+    assert parsed["failed_pages"] == [{"PageNumber": 1, "reason": "no_text"}, {"PageNumber": 3, "reason": "no_text"}]
+    pages = json.loads(local_path(parser, parsed["json_paths"][0]).read_text())["pages"]
+    assert [p["page"] for p in pages] == [1, 2, 3, 4]
+    assert pages[0]["text"] == "" and "LOCALCHECK123" in pages[1]["text"]
+    assert "不要声称已经读完全文" in str(to_model_message("user", [block]))
+    assert sorted(p.name for p in local_path(parser, parsed["resource_dir"]).iterdir()) == ["document.md", "pages.json"]
+
+
+def test_encrypted_pdf_is_rejected(parser):
+    from pypdf import PdfReader, PdfWriter
+    writer = PdfWriter()
+    writer.append(PdfReader(BytesIO(make_pdf("SECRET"))))
+    writer.encrypt("password")
+    out = BytesIO()
+    writer.write(out)
+    parser.set_pdf(out.getvalue())
+    with pytest.raises(AppError, match="加密"):
+        run(parser)
+
+
+def test_corrupt_pdf_and_changed_source_are_rejected(parser):
+    parser.set_pdf(b"not a valid PDF PRIVATE_SOURCE_TEXT")
+    with pytest.raises(AppError, match="损坏") as caught:
+        run(parser)
+    assert "PRIVATE_SOURCE_TEXT" not in str(caught.value)
+    local_path(parser, parser.pdf["path"]).write_bytes(b"changed")
+    with pytest.raises(AppError, match="不一致"):
+        run(parser)
+
+
+@pytest.mark.parametrize("limit", ["input", "pages", "text"])
+def test_extraction_limits_are_enforced(parser, limit):
+    parser.set_pdf(multi_page_pdf("text", "text"))
+    if limit == "input":
+        parser.settings.attachment_max_bytes = 1
+    elif limit == "pages":
+        parser.script_replace = ("MAX_PAGES = 5000", "MAX_PAGES = 1")
+    else:
+        parser.script_replace = ("MAX_TEXT_BYTES = 32 * 1024 * 1024", "MAX_TEXT_BYTES = 1")
+    with pytest.raises(AppError, match="超过处理限制"):
+        run(parser)
+    assert not any(key.startswith("pdf-text-cache/") for key in parser.objects)
+
+
+def test_filename_is_passed_as_data_without_shell_expansion(parser):
+    parser.set_pdf(make_pdf("SAFEFILENAME"), "报告 ' $(touch injected).pdf")
+    block = run(parser)[0]
+    assert "SAFEFILENAME" in local_path(parser, block["parsed_document"]["markdown_paths"][0]).read_text()
+    assert not (parser.workspace.parent / "injected").exists()
+
+
+@pytest.mark.parametrize("exit_code, stdout, expected", [
+    (124, "PRIVATE_TIMEOUT_TEXT", "超时"),
+    (137, "PRIVATE_LIMIT_TEXT", "资源限制"),
+    (1, "PRIVATE_TRACEBACK_TEXT", "未完成"),
+    (1, '{"status":"failed","error":"dependency_missing"}', "预装 pypdf"),
+    (1, '{"status":"failed","error":"PRIVATE_UNKNOWN_TEXT"}', "文字提取失败"),
+])
+def test_sandbox_failures_are_safe_and_explicit(parser, exit_code, stdout, expected):
+    parser.result = SimpleNamespace(exit_code=exit_code, stdout=stdout)
+    with pytest.raises(AppError, match=expected) as caught:
+        run(parser)
+    assert "PRIVATE_" not in str(caught.value)
+    assert not any(key.startswith("pdf-text-cache/") for key in parser.objects)
+
+
+def test_failed_sync_never_commits_ready_cache_and_retry_can_succeed(parser):
+    parser.flush_error = True
+    with pytest.raises(AppError):
+        run(parser)
+    assert not any(key.startswith("pdf-text-cache/") for key in parser.objects)
+    parser.flush_error = False
+    assert run(parser)[0]["parsed_document"]["status"] == "ready"
+
+
+def test_non_pdf_and_disabled_parser_preserve_existing_behavior(parser):
+    txt = {**parser.pdf, "file_name": "notes.txt", "mime_type": "text/plain"}
+    assert run(parser, [txt]) == [txt]
+    parser.settings.pdf_parsing_enabled = False
+    assert run(parser) == [parser.pdf]
+    assert not parser.commands and not parser.objects
 
 
 def test_failed_document_message_does_not_expose_original_pdf_to_model():
@@ -181,119 +335,11 @@ def test_failed_document_message_does_not_expose_original_pdf_to_model():
     assert "没有可用正文" in message
 
 
-def test_timeout_retains_task_and_next_attempt_resumes_without_new_submission(parser, monkeypatch):
-    clock = iter([0, 11])
-    monkeypatch.setattr(parsing.time, "monotonic", lambda: next(clock))
-    parser.query_results = [{"Status": "Processing"}]
-    with pytest.raises(AppError, match="超时"):
-        run(parser)
-    assert job(parser)["task_id"] == "task-123"
-    monkeypatch.setattr(parsing.time, "monotonic", lambda: 0)
-    run(parser)
-    assert [a for a, _, _ in parser.api].count("SubmitMultimodalDocParseJob") == 1
-
-
-def test_partial_page_failures_are_preserved_and_warn_model(parser):
-    parser.query_results = [{"Status": "Success", "SuccessPageNum": 1, "FailPageNum": 1,
-        "FailedPages": [{"PageNumber": 2}],
-        "ResultUrl": "https://results-123.cos.ap-guangzhou.myqcloud.com/result.zip"}]
-    block = run(parser)[0]
-    assert block["parsed_document"]["failed_pages"] == [{"PageNumber": 2}]
-    assert "不要声称已经读完全文" in str(to_model_message("user", [block]))
-
-
-def test_provider_failure_is_explicit_and_never_echoes_error_urls(parser):
-    parser.query_results = [{"Status": "Failed", "ErrorMessage": "https://secret.example/?token=PRIVATE"}]
-    with pytest.raises(AppError) as caught:
-        run(parser)
-    assert caught.value.code == ErrorCode.DOCUMENT_PARSE_FAILED
-    assert "PRIVATE" not in str(caught.value)
-    assert job(parser)["status"] == "failed" and not parser.writes
-
-
-@pytest.mark.parametrize("code, expected", [
-    ("AuthFailure.UnauthorizedOperation", "ocr:SubmitMultimodalDocParseJob"),
-    ("FailedOperation.UnOpenError", "控制台开通"),
-])
-def test_provider_setup_errors_explain_required_action_without_leaking_details(parser, code, expected):
-    parser.submit_result = {"Error": {"Code": code, "Message": "https://private.example/?token=PROVIDER_TOKEN_VALUE"}}
-    with pytest.raises(AppError) as caught:
-        run(parser)
-    assert expected in str(caught.value)
-    assert "PROVIDER_TOKEN_VALUE" not in str(caught.value)
-    assert caught.value.retryable is False
-    assert job(parser)["status"] == "failed"
-    assert "task_id" not in job(parser)
-    assert not parser.writes
-
-
-def test_broken_download_requeries_existing_task_on_retry(parser):
-    original = parser.archive
-    parser.archive = b"broken archive"
-    with pytest.raises(AppError, match="损坏"):
-        run(parser)
-    parser.archive = original
-    run(parser)
-    assert [a for a, _, _ in parser.api].count("SubmitMultimodalDocParseJob") == 1
-
-
-@pytest.mark.parametrize("path", ["../escape.md", "/workspace/escape.md", "a/../../escape.md", "a\\evil.md"])
-def test_archive_paths_rejected_before_any_sandbox_write(parser, path):
-    parser.archive = zip_bytes([("doc.md", "safe"), (path, "escape")])
-    with pytest.raises(AppError, match="路径"):
-        run(parser)
-    assert not parser.writes
-
-
-def test_symlinks_and_expanded_size_limits_are_rejected(parser, monkeypatch):
-    info = ZipInfo("doc.md")
-    info.external_attr = (0o120777 << 16)
-    parser.archive = zip_bytes([(info, "target")])
-    with pytest.raises(AppError, match="路径"):
-        run(parser)
-    parser.archive = zip_bytes([("doc.md", "too large")])
-    monkeypatch.setattr(parsing, "MAX_OUTPUT_BYTES", 1)
-    with pytest.raises(AppError, match="大小"):
-        run(parser)
-    assert not parser.writes
-
-
-@pytest.mark.parametrize("url", ["http://results-123.cos.ap-guangzhou.myqcloud.com/x", "https://127.0.0.1/x",
-                                     "https://evil.example/x", "https://a-123.cos.ap-guangzhou.myqcloud.com.evil/x"])
-def test_result_urls_are_restricted_to_https_cos(parser, url):
-    parser.query_results = [{"Status": "Success", "ResultUrl": url}]
-    with pytest.raises(AppError, match="地址"):
-        run(parser)
-    assert parser.downloads == 0
-
-
-def test_unknown_submission_is_not_automatically_repeated(parser, monkeypatch):
-    original = parsing.TencentDocumentClient.call
-
-    def call(self, action, params):
-        if action == "SubmitMultimodalDocParseJob":
-            raise httpx.ReadTimeout("sensitive-source-url")
-        return original(self, action, params)
-
-    monkeypatch.setattr(parsing.TencentDocumentClient, "call", call)
-    with pytest.raises(AppError) as caught:
-        run(parser)
-    assert "sensitive-source-url" not in str(caught.value)
-    with pytest.raises(AppError, match="提交结果未知"):
-        run(parser)
-    assert len(parser.source_signs) == 1
-
-
-def test_non_pdf_and_disabled_parser_preserve_existing_behavior(parser):
-    txt = {**PDF, "file_name": "notes.txt", "mime_type": "text/plain"}
-    assert run(parser, [txt]) == [txt]
-    parser.settings.pdf_parsing_enabled = False
-    assert run(parser) == [PDF]
-    assert not parser.api and not parser.objects
-
-
 @pytest.mark.parametrize("failure", [False, True])
-def test_prepare_documents_persists_status_and_never_dispatches_raw_pdf(parser, monkeypatch, failure):
+@pytest.mark.parametrize("kind", ["pdf", "docx"])
+def test_prepare_documents_persists_status_and_never_dispatches_raw_pdf(parser, monkeypatch, failure, kind):
+    if kind == "docx":
+        parser.set_pdf(make_docx("WORDCHECK"), "材料.docx")
     import app.services as services
     from app.schemas import RunRequest
 
@@ -309,21 +355,24 @@ def test_prepare_documents_persists_status_and_never_dispatches_raw_pdf(parser, 
     service._run_guard = SimpleNamespace(run_id="run_test", scope=SCOPE)
     request = RunRequest(user_id="alice", thread_id="thread_owned", content=[dict(type="text", text="分析 PDF")])
     if failure:
-        parser.query_results = [{"Status": "Failed"}]
+        parser.error = "no_text"
         with pytest.raises(AppError):
-            asyncio.run(service.prepare_documents([PDF], request, "thread_owned", 1, []))
+            asyncio.run(service.prepare_documents([parser.pdf], request, "thread_owned", 1, []))
         assert saved[-1][0]["parsed_document"]["status"] == "failed"
     else:
-        content = asyncio.run(service.prepare_documents([PDF], request, "thread_owned", 1, []))
+        content = asyncio.run(service.prepare_documents([parser.pdf], request, "thread_owned", 1, []))
         assert saved[-1] == content
         assert saved[-1][0]["parsed_document"]["status"] == "ready"
-        assert PDF["path"] not in str(to_model_message("user", content))
+        assert parser.pdf["path"] not in str(to_model_message("user", content))
     assert saved[0][0]["parsed_document"]["status"] == "processing"
 
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("failure", [False, True])
-def test_run_waits_for_parsing_and_does_not_call_model_on_failure(parser, monkeypatch, stream, failure):
+@pytest.mark.parametrize("kind", ["pdf", "docx"])
+def test_run_waits_for_parsing_and_does_not_call_model_on_failure(parser, monkeypatch, stream, failure, kind):
+    if kind == "docx":
+        parser.set_pdf(make_docx("WORDCHECK"), "材料.docx")
     import app.services as services
     from app.schemas import RunRequest
 
@@ -347,7 +396,7 @@ def test_run_waits_for_parsing_and_does_not_call_model_on_failure(parser, monkey
 
     async def invoke(messages, *args):
         models.append(messages)
-        assert job(parser)["status"] == "ready"
+        assert cache(parser)["status"] == "ready"
         return {"message": "解析完成", "usage": {}}
 
     async def events(messages, *args):
@@ -361,13 +410,13 @@ def test_run_waits_for_parsing_and_does_not_call_model_on_failure(parser, monkey
     monkeypatch.setattr(services, "_db_event", db_event)
     monkeypatch.setattr(services, "_attach_request_context", noop)
     monkeypatch.setattr(services, "log_agent_event", lambda **kw: None)
-    monkeypatch.setattr(services, "import_attachments", lambda *a: [PDF])
+    monkeypatch.setattr(services, "import_attachments", lambda *a: [parser.pdf])
     monkeypatch.setattr(services.runtime, "get_sandbox_manager", lambda: parser.manager)
     monkeypatch.setattr("app.sandbox.backend.selected_skills_backend", lambda *a: (None, ()))
     service.model_guard = SimpleNamespace(check=allow)
     service.agent = SimpleNamespace(ainvoke=invoke, astream_events=events)
     if failure:
-        parser.query_results = [{"Status": "Failed"}]
+        parser.error = "no_text"
     request = RunRequest(user_id="alice", thread_id="thread_owned", stream=stream,
         content=[dict(type="file", file_name="材料.pdf", url="https://frontend.example/file.pdf")])
 
@@ -386,4 +435,120 @@ def test_run_waits_for_parsing_and_does_not_call_model_on_failure(parser, monkey
     assert len(models) == (0 if failure else 1)
     assert saved[-1][0]["parsed_document"]["status"] == ("failed" if failure else "ready")
     if models:
-        assert PDF["path"] not in str(models)
+        assert parser.pdf["path"] not in str(models)
+
+
+def test_docx_is_forced_through_program_and_preserves_table_order(parser):
+    parser.set_pdf(make_docx("中文WORDCHECK"), "材料.docx")
+    block = run(parser)[0]
+    parsed = block["parsed_document"]
+    assert parsed["format"] == "docx" and parsed["parser"] == "word-text-v1"
+    assert parsed["block_count"] == 3 and "total_pages" not in parsed
+    structure = json.loads(local_path(parser, parsed["json_paths"][0]).read_text())
+    assert structure["page_numbers_available"] is False
+    assert [b["type"] for b in structure["blocks"]] == ["paragraph", "paragraph", "table"]
+    assert structure["blocks"][2]["rows"] == [["Budget", "32000 CNY"]]
+    text = local_path(parser, parsed["markdown_paths"][0]).read_text()
+    assert text.index("WORD PARSING CHECK") < text.index("中文WORDCHECK") < text.index("32000 CNY")
+    message = str(to_model_message("user", [block]))
+    assert "Word 结果不提供可靠页码" in message and "无需重新解析原始文件" in message
+    assert parser.pdf["path"] not in message and "32000 CNY" not in message
+    run(parser)
+    assert parser.extracts == 1
+    assert any(k.startswith("document-text-cache/") for k in parser.objects)
+
+
+def test_mixed_word_pdf_and_other_files_preserve_order_and_separate_results(parser):
+    pdf = parser.pdf
+    parser.set_pdf(make_docx("MIXEDWORD"), "材料.docx")
+    word = parser.pdf
+    other = dict(type="file", file_name="notes.txt", mime_type="text/plain")
+    result = run(parser, [pdf, other, word])
+    assert result[0]["parsed_document"]["format"] == "pdf"
+    assert result[1] == other
+    assert result[2]["parsed_document"]["format"] == "docx"
+    assert result[0]["parsed_document"]["resource_dir"] != result[2]["parsed_document"]["resource_dir"]
+    assert parser.extracts == 2
+
+
+def rewrite_docx(data, **parts):
+    from zipfile import ZipFile
+    out = BytesIO()
+    with ZipFile(BytesIO(data)) as source, ZipFile(out, "w") as target:
+        for name in source.namelist():
+            target.writestr(name, parts.pop(name, source.read(name)))
+        for name, value in parts.items():
+            target.writestr(name, value)
+    return out.getvalue()
+
+
+def test_docx_preserves_headers_footnotes_tabs_breaks_and_ignores_deleted_text(parser):
+    data = make_docx("WORDCHECK")
+    from zipfile import ZipFile
+    with ZipFile(BytesIO(data)) as archive:
+        xml = archive.read("word/document.xml").decode().replace('<w:sectPr/>',
+            '<w:p><w:r><w:t>前文</w:t><w:tab/><w:t>后文</w:t><w:br/><w:t>第二行</w:t></w:r>'
+            '<w:del><w:r><w:t>DELETEDSECRET</w:t></w:r></w:del></w:p><w:sectPr/>')
+    supplement = '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>页眉</w:t></w:r></w:p></w:hdr>'
+    parser.set_pdf(rewrite_docx(data, **{"word/document.xml": xml, "word/header1.xml": supplement}), "附录.docx")
+    parsed = run(parser)[0]["parsed_document"]
+    text = local_path(parser, parsed["markdown_paths"][0]).read_text()
+    assert "前文\t后文\n第二行" in text and "页眉" in text and "DELETEDSECRET" not in text
+
+
+def test_strict_ooxml_document_is_supported(parser):
+    from zipfile import ZipFile
+    data = make_docx("STRICTWORD")
+    with ZipFile(BytesIO(data)) as archive:
+        xml = archive.read("word/document.xml").replace(
+            b"http://schemas.openxmlformats.org/wordprocessingml/2006/main", b"http://purl.oclc.org/ooxml/wordprocessingml/main")
+    parser.set_pdf(rewrite_docx(data, **{"word/document.xml": xml}), "严格.docx")
+    parsed = run(parser)[0]["parsed_document"]
+    assert "STRICTWORD" in local_path(parser, parsed["markdown_paths"][0]).read_text()
+
+
+@pytest.mark.parametrize("data, expected", [
+    (b"PRIVATE_CORRUPT_WORD", "损坏或加密"),
+    (rewrite_docx(make_docx("empty"), **{"word/document.xml": '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>'}), "没有可提取的文字"),
+    (rewrite_docx(make_docx("evil"), **{"word/document.xml": '<!DOCTYPE doc [<!ENTITY evil "PRIVATE_ENTITY">]><doc>&evil;</doc>'}), "损坏或加密"),
+])
+def test_invalid_empty_and_entity_docx_fail_without_model_fallback(parser, data, expected):
+    parser.set_pdf(data, "无效.docx")
+    with pytest.raises(AppError, match=expected) as caught:
+        run(parser)
+    assert "PRIVATE_" not in str(caught.value)
+    assert not any(k.startswith("document-text-cache/") for k in parser.objects)
+
+
+def test_word_zip_size_is_bounded(parser):
+    parser.set_pdf(make_docx("LIMITCHECK"), "过大.docx")
+    parser.script_replace = ("MAX_ZIP_BYTES = 128 * 1024 * 1024", "MAX_ZIP_BYTES = 1")
+    with pytest.raises(AppError, match="超过处理限制"):
+        run(parser)
+
+
+def test_legacy_doc_missing_office_is_explicit(parser):
+    parser.settings.document_parsing_office_command = "nonexistent-word-converter"
+    parser.set_pdf(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1test", "旧版.doc")
+    with pytest.raises(AppError, match="LibreOffice Writer"):
+        run(parser)
+
+
+def test_legacy_doc_conversion_and_text_extraction(parser, tmp_path):
+    import shutil
+    office = shutil.which("libreoffice")
+    if not office:
+        pytest.skip("Legacy Word integration requires LibreOffice Writer")
+    source = tmp_path / "legacy-source.docx"
+    source.write_bytes(make_docx("LEGACYWORDCHECK"))
+    profile = (tmp_path / "fixture-profile").as_uri()
+    converted = subprocess.run([office, "-env:UserInstallation=" + profile, "--headless", "--convert-to",
+        "doc:MS Word 97", "--outdir", str(tmp_path), str(source)], capture_output=True, text=True, timeout=45)
+    doc = tmp_path / "legacy-source.doc"
+    if converted.returncode or not doc.is_file():
+        pytest.fail("LibreOffice Writer could not generate the legacy Word test fixture")
+    parser.set_pdf(doc.read_bytes(), "旧版.doc")
+    parsed = run(parser)[0]["parsed_document"]
+    assert parsed["format"] == "doc" and "total_pages" not in parsed
+    text = local_path(parser, parsed["markdown_paths"][0]).read_text()
+    assert "LEGACYWORDCHECK" in text and "32000" in text

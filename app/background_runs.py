@@ -8,6 +8,7 @@ from time import monotonic
 from app.errors import classify_run_error
 from app.run_events import run_event_store
 from app.sse import encode_sse
+from app.credential_redaction import redact_credentials
 
 
 logger = logging.getLogger(__name__)
@@ -34,8 +35,8 @@ class BackgroundRuns:
             self.tasks.pop(guard.run_id, None)
             if not completed.cancelled() and completed.exception() is not None:
                 error = completed.exception()
-                logger.error("Background run cleanup failed: %s", guard.run_id,
-                             exc_info=(type(error), error, error.__traceback__))
+                logger.error("Background run cleanup failed: %s: %s", guard.run_id,
+                             redact_credentials(str(error)))
         task.add_done_callback(finished)
         return {"run_id": guard.run_id, "user_id": request.user_id,
                 "thread_id": guard.thread_id, "status": "running"}
@@ -102,7 +103,7 @@ class BackgroundRuns:
             if isinstance(exc, asyncio.CancelledError):
                 error = {"code": "AGENT_RUN_FAILED", "message": "服务停止，任务执行已中断", "retryable": False}
             else:
-                logger.exception("Background run failed: %s", run_id)
+                logger.error("Background run failed: %s: %s", run_id, redact_credentials(str(exc)))
                 error = classify_run_error(exc)
             try:
                 if not terminal:
@@ -111,8 +112,9 @@ class BackgroundRuns:
                     pending.append(("run.failed", {"run_id": run_id, "thread_id": service._run_guard.thread_id,
                                                    "status": "failed", "error": error}))
                     await flush()
-            except Exception:
-                logger.exception("Could not persist background run failure: %s", run_id)
+            except Exception as persist_error:
+                logger.error("Could not persist background run failure: %s: %s", run_id,
+                             redact_credentials(str(persist_error)))
         finally:
             producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)

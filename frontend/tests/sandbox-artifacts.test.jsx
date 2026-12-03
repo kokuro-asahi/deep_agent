@@ -25,8 +25,18 @@ describe('sandbox file delivery', () => {
 
 describe('private mounted COS artifacts', () => {
   const token = 'signed_payload.' + 'a'.repeat(64);
-  const url = `/v1/artifacts/sandbox/${token}/report.pptx`;
-  const previewUrl = `/v1/artifacts/sandbox/${token}/preview.pdf`;
+  const url = `/_ui/v1/artifacts/sandbox/${token}/report.pptx`;
+  const previewUrl = `/_ui/v1/artifacts/sandbox/${token}/preview.pdf`;
+
+  it('uses workspace login routes for public API links returned in messages', async () => {
+    const { safeHttpUrl, pdfPreviewUrl } = await import('../src/artifacts.js');
+    const source = `/v1/artifacts/sandbox/${token}/report.pptx`;
+    const preview = `/v1/artifacts/sandbox/${token}/preview.pdf`;
+    expect(safeHttpUrl(source)).toBe(`/_ui${source}`);
+    expect(pdfPreviewUrl({ preview_url: preview })).toBe(`/_ui${preview}`);
+    const attachment = '/v1/threads/thread_1/files/content?user_id=external&path=%2Fworkspace%2Freport.txt&download=true';
+    expect(safeHttpUrl(attachment)).toBe(`/_ui${attachment}`);
+  });
 
   it('renders same-origin downloads and uses the authenticated preview endpoint directly', async () => {
     const { fireEvent, waitFor } = await import('@testing-library/react');
@@ -43,8 +53,8 @@ describe('private mounted COS artifacts', () => {
     await waitFor(() => expect(frame.getAttribute('src')).toBe(`${previewUrl}#view=FitH`));
   });
 
-  it.each(['//evil.example/report.csv', '/v1/artifacts/sandbox/bad/report.csv',
-    `/v1/artifacts/sandbox/${token}/report.csv?redirect=evil`, '/other/report.csv'])
+  it.each(['//evil.example/report.csv', '/_ui/v1/artifacts/sandbox/bad/report.csv',
+    `/_ui/v1/artifacts/sandbox/${token}/report.csv?redirect=evil`, '/other/report.csv'])
   ('rejects unrecognized relative download links: %s', (url) => {
     const { container } = render(<Artifact block={{ type: 'file', metadata: { url } }} />);
     expect(container.children).toHaveLength(0);

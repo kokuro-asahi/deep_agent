@@ -16,7 +16,7 @@ def settings(tmp_path):
     return SimpleNamespace(
         sandbox_enabled=True, sandbox_template="custom-test", sandbox_domain="test.tencentags.com",
         sandbox_api_key="test-only", sandbox_cos_mount="session-files", sandbox_ttl_seconds=120,
-        sandbox_command_timeout_seconds=20, sandbox_user="user", agent_backend="deepagents",
+        sandbox_command_timeout_seconds=20, sandbox_user="user", agent_backend="deepagents", agent_model="test-model",
         subagents_enabled=False, agent_filesystem_root=str(tmp_path), agent_skills_paths=("skills",),
     )
 

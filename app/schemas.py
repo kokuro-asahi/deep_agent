@@ -1,9 +1,10 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool, field_validator, model_validator
 
 from app.role_prompts import SUPPORTED_AGENT_ROLES, is_supported_agent_role
+from app.models import validate_base_url
 
 
 class TextContent(BaseModel):
@@ -23,8 +24,7 @@ class ImageContent(BaseModel):
 
 class FileContent(BaseModel):
     type: Literal["file"]
-    url: str = Field(min_length=1, max_length=16384,
-                     validation_alias=AliasChoices("url", "download_url"))
+    url: str = Field(min_length=1, max_length=16384)
     file_name: str = Field(min_length=1, max_length=200)
     mime_type: str | None = None
     size_bytes: int | None = Field(default=None, ge=0)
@@ -40,11 +40,47 @@ class RunRequest(BaseModel):
     user_id: str = Field(min_length=1)
     thread_id: str | None = None
     stream: bool = True
+    model: str | None = Field(default=None, min_length=1, max_length=256)
+    base_url: str | None = Field(default=None, min_length=1, max_length=2048)
+    api_key: SecretStr | None = Field(default=None, min_length=1, max_length=16384,
+                                    description="本轮模型服务的真实 API Key")
+    enable_thinking: StrictBool | None = None
+    thinking_parameter: Literal["enable_thinking", "chat_template_kwargs"] = "enable_thinking"
     content: list[ContentBlock] = Field(min_length=1)
     agent_role: str | None = None
     agent_prompt: str | None = None
     active_skill_ids: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("model", "base_url", "api_key", mode="before")
+    @classmethod
+    def trim_model_parameters(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_model_base_url(cls, value):
+        return validate_base_url(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def require_model_connection_parameters(self):
+        if self.base_url is not None or self.api_key is not None:
+            if not self.model or not self.base_url or self.api_key is None:
+                raise ValueError("自定义模型需要同时提供 model、base_url 和 api_key（真实 Key）")
+        return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_request_key_environment(cls, value):
+        if isinstance(value, dict) and "api_key_env" in value:
+            raise ValueError("请使用 api_key 传入真实 API Key，不再接受 api_key_env")
+        return value
+
+    @model_validator(mode="after")
+    def validate_thinking_parameters(self):
+        if self.thinking_parameter != "enable_thinking" and self.enable_thinking is None:
+            raise ValueError("chat_template_kwargs 格式需要同时提供 enable_thinking")
+        return self
 
     @field_validator("agent_role")
     @classmethod
@@ -89,7 +125,7 @@ class Usage(BaseModel):
 
 
 class RunCreateRequest(RunRequest):
-    # Optional legacy field; the API binds the actual identity from the session.
+    # Bundled workspace only; the public API uses RunRequest with a required user_id.
     user_id: str | None = Field(default=None, min_length=1)
 
 

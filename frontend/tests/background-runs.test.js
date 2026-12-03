@@ -7,14 +7,14 @@ const accepted = () => jsonResponse({ run_id: 'r1', thread_id: 'chat', status: '
 it('submits once and reconnects with the last event ID without duplicating text', async () => {
   const first = streamResponse(); let subscriptions = 0;
   const app = makeWorkspace({ routes: {
-    '/v1/runs/r1/events': (path) => {
+    '/_ui/v1/runs/r1/events': (path) => {
       subscriptions += 1;
       if (subscriptions === 1) return first.response;
       expect(path).toContain('after=2');
       return new Response(event(2, 'message.delta', { text: '第一段' })
         + event(3, 'message.delta', { text: '第二段' }) + event(4, 'run.completed', { run_id: 'r1' }));
     },
-    '/v1/runs': accepted,
+    '/_ui/v1/runs': accepted,
   } });
   await app.workspace.start(); app.workspace.configure({ prompt: '生成长文' });
   const running = app.workspace.send();
@@ -27,16 +27,16 @@ it('submits once and reconnects with the last event ID without duplicating text'
   expect(app.state()).toMatchObject({ status: 'completed', busy: false, streamError: '' });
   expect(app.state().messages.filter((message) => message.role === 'assistant').map((message) => message.text).join(''))
     .toBe('第一段第二段');
-  expect(app.fetchImpl.mock.calls.filter(([path, options]) => path === '/v1/runs' && options.method === 'POST')).toHaveLength(1);
+  expect(app.fetchImpl.mock.calls.filter(([path, options]) => path === '/_ui/v1/runs' && options.method === 'POST')).toHaveLength(1);
 });
 
 it('reopening an active conversation replays progress and restores its user attachment mapping', async () => {
   const output = streamResponse(); let subscribed = false;
   const app = makeWorkspace({ routes: {
-    '/v1/threads/chat/messages': () => jsonResponse({ active_run_id: 'r1', run_status: 'running',
+    '/_ui/v1/threads/chat/messages': () => jsonResponse({ active_run_id: 'r1', run_status: 'running',
       messages: [{ run_id: 'r1', user: { content: [{ type: 'text', text: '原始问题' }] },
         assistant: { content: [{ type: 'text', text: '已保存但尚未结束的内容' }] } }] }),
-    '/v1/runs/r1/events': () => { subscribed = true; return output.response; },
+    '/_ui/v1/runs/r1/events': () => { subscribed = true; return output.response; },
   } });
   await app.workspace.start();
   const opening = app.workspace.openThread({ thread_id: 'chat' });
@@ -48,15 +48,15 @@ it('reopening an active conversation replays progress and restores its user atta
   output.close(); await opening;
   expect(app.state().messages.map((message) => message.text)).toEqual(['原始问题', '重新回放的内容']);
   expect(app.state().busy).toBe(false);
-  expect(app.fetchImpl.mock.calls.some(([path]) => path === '/v1/runs')).toBe(false);
+  expect(app.fetchImpl.mock.calls.some(([path]) => path === '/_ui/v1/runs')).toBe(false);
 });
 
 it('switching conversations aborts only the subscription and ignores its late result', async () => {
   const output = streamResponse(); let signal;
   const app = makeWorkspace({ routes: {
-    '/v1/runs/r1/events': (_, options) => { signal = options.signal; return output.response; },
-    '/v1/runs': accepted,
-    '/v1/threads/other/messages': () => jsonResponse({ messages: [] }),
+    '/_ui/v1/runs/r1/events': (_, options) => { signal = options.signal; return output.response; },
+    '/_ui/v1/runs': accepted,
+    '/_ui/v1/threads/other/messages': () => jsonResponse({ messages: [] }),
   } });
   await app.workspace.start(); app.workspace.configure({ prompt: '后台任务' });
   const running = app.workspace.send();
@@ -71,10 +71,10 @@ it('switching conversations aborts only the subscription and ignores its late re
 
 it('a terminal snapshot restores the saved result and artifacts once', async () => {
   const app = makeWorkspace({ routes: {
-    '/v1/runs/r1/events': () => new Response(event(1, 'message.delta', { text: '部分内容' })
+    '/_ui/v1/runs/r1/events': () => new Response(event(1, 'message.delta', { text: '部分内容' })
       + sse('run.snapshot', { run_id: 'r1', status: 'completed', message: '完整内容' })),
-    '/v1/runs': accepted,
-    '/v1/threads/chat/messages': () => jsonResponse({ run_status: 'completed', messages: [{ run_id: 'r1',
+    '/_ui/v1/runs': accepted,
+    '/_ui/v1/threads/chat/messages': () => jsonResponse({ run_status: 'completed', messages: [{ run_id: 'r1',
       user: { content: [{ type: 'text', text: '问题' }] }, assistant: { content: [
         { type: 'text', text: '完整内容' }, { type: 'file', file_name: 'draft.md', url: '/download' },
       ] } }] }),

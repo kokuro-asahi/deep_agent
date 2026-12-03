@@ -87,7 +87,7 @@ def main():
 
     def upload(name, data, mime, api_client=None):
         if args.via_upload_api:
-            response = api_client.post("/v1/attachments", files={"file": (name, data, mime)})
+            response = api_client.post("/_ui/v1/attachments", files={"file": (name, data, mime)})
             require(response.status_code == 201, f"Bundled upload HTTP status {response.status_code}")
             block = response.json()
             source_keys.append(unquote(urlsplit(block["url"]).path).lstrip("/"))
@@ -103,7 +103,7 @@ def main():
                     source_file_id=f"{test_id}:{name}")
 
     def imported_from_history(client):
-        response = client.get(f"/v1/threads/{thread_id}/messages", params={"page_size": 100})
+        response = client.get(f"/_ui/v1/threads/{thread_id}/messages", params={"page_size": 100})
         require(response.status_code == 200, "Cannot read persisted conversation")
         payload = response.json()
         require("q-signature" not in json.dumps(payload), "Source signature leaked into history")
@@ -155,7 +155,7 @@ def main():
                 account = business_store.create_account(dict(username="attachment_check_" + test_id[:12],
                     password=password, access_level=1, is_admin=False, is_active=True))
                 user_id = account["user_id"]
-                login = client.post("/v1/auth/login", json=dict(username=account["username"], password=password))
+                login = client.post("/_ui/v1/auth/login", json=dict(username=account["username"], password=password))
                 require(login.status_code == 200, "Diagnostic login failed")
                 record(stage, user_id=user_id)
 
@@ -166,7 +166,7 @@ def main():
                     record(stage, files=[dict(file_name=b["file_name"], size_bytes=b["size_bytes"]) for b in source_blocks])
 
                 stage = "first_message_json"
-                response = client.post("/v1/runs", json=dict(stream=False, agent_role="general_assistant",
+                response = client.post("/_ui/v1/runs", json=dict(stream=False, agent_role="general_assistant",
                     content=[dict(type="text", text="请实际读取上传的文本附件，报告项目名称、预算、验收码；"
                         "同时看上传图片，描述左右两侧各是什么颜色和形状。简短回答即可。不要分派子任务。"), *source_blocks]))
                 require(response.status_code == 200, f"Run HTTP status {response.status_code}")
@@ -197,10 +197,10 @@ def main():
 
                 stage = "existing_session_sse"
                 followup = upload("补充资料.txt", f"本轮新增验收码：{next_code}\n".encode(), "text/plain", client)
-                response = client.post("/v1/runs", json=dict(thread_id=thread_id, stream=True, content=[
+                response = client.post("/_ui/v1/runs", json=dict(thread_id=thread_id, stream=True, content=[
                     dict(type="text", text="读取本轮新上传的补充资料，告诉我新增验收码。"), followup]))
                 require(response.status_code == 202, "Background submission failed")
-                response = client.get(f"/v1/runs/{response.json()['run_id']}/events")
+                response = client.get(f"/_ui/v1/runs/{response.json()['run_id']}/events")
                 require(response.status_code == 200, "SSE HTTP request failed")
                 events = []
                 for raw in response.text.replace("\r\n", "\n").split("\n\n"):
@@ -230,7 +230,7 @@ def main():
 
                 stage = "sandbox_recreation"
                 retire()
-                response = client.post("/v1/runs", json=dict(thread_id=thread_id, stream=False, content=[dict(
+                response = client.post("/_ui/v1/runs", json=dict(thread_id=thread_id, stream=False, content=[dict(
                     type="text", text="请重新从沙箱文件读取最初上传的验收资料.txt，告诉我其中的验收码。"
                     "必须用文件工具或 execute 重新读取，不要只引用对话记忆。")]))
                 result = response.json()
@@ -246,7 +246,7 @@ def main():
                 retire()
                 record("sandbox_cleanup")
                 if user_id:
-                    client.post("/v1/auth/logout")
+                    client.post("/_ui/v1/auth/logout")
                     # Preserve reviewable conversation evidence without leaving
                     # an enabled diagnostic login in the account list.
                     with business_store.connection() as conn:

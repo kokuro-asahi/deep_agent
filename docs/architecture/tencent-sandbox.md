@@ -39,11 +39,11 @@ SANDBOX_USER=user
   不会按 TTL 回收；这与 COS 文件持久化、数据卷保留是不同设置。
 
 程序创建实例时传入 `metadata={"thread_id": thread_id}`，由工具的存储模板解析目录。
-不再传旧版 `x-mounts/subPath` 覆盖项。`SANDBOX_COS_MOUNT` 标识控制台中预配置的
+`SANDBOX_COS_MOUNT` 标识控制台中预配置的
 挂载项；新版创建请求由工具继承挂载，而不是用该名称覆盖存储来源。
 同一 Thread 重建实例时仍使用同一目录。Thread ID 是服务端生成的 UUID，客户端
 不能任意指定新建 Thread 的 ID；查询和 Run 锁仍按 `user_id + thread_id` 校验。
-COS 长期密钥不传入命令、工具参数或 Skill 包。此版本不迁移旧版哈希目录。
+COS 长期密钥不传入命令、工具参数或 Skill 包。
 
 镜像必须提供 envd、Python/Python3、Bash、GNU coreutils（包括 `timeout`、`sync`）
 和 `mountpoint`。`SANDBOX_USER` 仅支持 SDK 的 `user` / `root` 身份。
@@ -67,7 +67,9 @@ COS 长期密钥不传入命令、工具参数或 Skill 包。此版本不迁移
 同样可使用 Shell / Python。支持独立 Python / Shell 脚本，不提供 Jupyter 内存上下文。
 每次 Shell 调用独立，`cd` 和环境变量不会跨调用自动保留，默认目录是 `/workspace`。
 
-Skill 包不能包含符号链接，总体上限 10 MiB；发布后的 Skill 文件应保持不变直到重启。
+Skill 包不能包含符号链接；所选技能文件合计大小由 `SANDBOX_SKILLS_MAX_BYTES` 限制，
+默认 64 MiB（包含字体、图片等资源），在读取文件和上传前逐项检查。这是本项目的限制。
+发布后的 Skill 文件应保持不变直到重启。
 `enterprise-policy/scripts/tools.py:get_tools()` 继续在服务器注册 MCP 接口封装。
 PPT 不再提供此入口，由主 Agent 执行 `/skills/ppt-generation/scripts/render.py`，然后调用
 `publish_sandbox_files(manifest_path)`。服务器只读取当前 Session 的交付清单及文件元信息，执行同步并用 COS HEAD 确认对象存在和大小，
@@ -87,7 +89,6 @@ SSE、JSON、消息历史和前端文件卡片保留原有字段；API 客户端
 下载接口检查当前用户及会话归属，再生成有效期五分钟的 COS 签名地址并 307 跳转；
 历史保存应用地址，每次点击重新签名，避免保存已过期的 COS 地址。
 PDF 预览由该接口带后端凭据读取并以内联 PDF 返回，兼容私有挂载桶。
-历史中已有的 COS 下载 URL 和 `/v1/artifacts/ppt-preview` 预览协议继续支持。
 
 交付不再创建独立文件副本。文件被删除后下载返回 404；文件被覆盖且 ETag 或大小改变时返回 409，
 需要重新交付。需要保留多个版本时应在 `/workspace` 使用不同文件名或目录。
@@ -201,6 +202,17 @@ conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py 
 在该镜像项目目录执行 `docker build --platform linux/amd64 -t YOUR_TCR_IMAGE:TAG .`，
 推送后更新 AGS 工具镜像。Dockerfile 的 Python 包版本应与 Skill 的 `scripts/requirements.txt` 一致。
 如果网络策略禁止下载依赖，应提前在镜像安装，脚本不会回退到宿主服务器渲染。
+
+剧本评估技能同样可独立验收：
+
+```bash
+conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py --script-eval --report /tmp/ags-script-eval-check.json
+```
+
+该模式使用包含字体的完整技能包，在一个新实例中检查或安装 ReportLab、pypdf、Pillow，
+用虚构项目示例验证 PDF、评分、打分细则、改写建议及文件交付清单，结束后清理实例。
+依赖默认使用沙箱镜像构建时的腾讯云公开源，可用 `--pip-index-url` 覆盖。
+它不运行六席模型评审，不把示例报告当作真实稿件评估。
 
 参考：[AGS 存储模板](https://cloud.tencent.com/document/product/1814/138792)、
 [挂载存储](https://cloud.tencent.com/document/product/1814/138794)、

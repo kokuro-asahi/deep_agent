@@ -39,8 +39,8 @@ it('keeps the task area hidden when there are no automatic tasks', () => {
 
 it('discards a late task list after switching conversations and clears it at logout', async () => {
   const pending = deferred();
-  const app = makeWorkspace({ routes: { '/v1/threads/old/subtasks': () => pending.promise,
-    '/v1/threads/new/subtasks': () => jsonResponse({ tasks: [task] }) } });
+  const app = makeWorkspace({ routes: { '/_ui/v1/threads/old/subtasks': () => pending.promise,
+    '/_ui/v1/threads/new/subtasks': () => jsonResponse({ tasks: [task] }) } });
   await app.workspace.start(); app.workspace.configure({ threadId: 'old' });
   const loading = app.workspace.refreshSubtasks();
   await app.workspace.openThread({ thread_id: 'new' }); await app.workspace.refreshSubtasks();
@@ -52,7 +52,7 @@ it('discards a late task list after switching conversations and clears it at log
 it('prevents an older poll from overwriting a newer task result', async () => {
   const pending = deferred(); let polls = 0;
   const completed = { ...task, status: 'completed', result: '完成结果' };
-  const app = makeWorkspace({ routes: { '/v1/threads/chat/subtasks': () => ++polls === 2
+  const app = makeWorkspace({ routes: { '/_ui/v1/threads/chat/subtasks': () => ++polls === 2
     ? pending.promise : jsonResponse({ tasks: [polls > 2 ? completed : task] }) } });
   await app.workspace.start(); app.workspace.configure({ threadId: 'chat' });
   await app.workspace.refreshSubtasks(); const oldPoll = app.workspace.refreshSubtasks();
@@ -64,7 +64,7 @@ it('prevents an older poll from overwriting a newer task result', async () => {
 
 it('ignores an older failed poll after a newer task response succeeds', async () => {
   const pending = deferred(); let polls = 0;
-  const app = makeWorkspace({ routes: { '/v1/threads/chat/subtasks': () => ++polls === 1
+  const app = makeWorkspace({ routes: { '/_ui/v1/threads/chat/subtasks': () => ++polls === 1
     ? pending.promise : jsonResponse({ tasks: [task] }) } });
   await app.workspace.start(); app.workspace.configure({ threadId: 'chat' });
   const oldPoll = app.workspace.refreshSubtasks();
@@ -76,7 +76,7 @@ it('ignores an older failed poll after a newer task response succeeds', async ()
 
 it('keeps an empty conversation free of execution chrome', async () => {
   const app = makeWorkspace({ routes: {
-    '/v1/threads/chat/messages': () => jsonResponse({ messages: [], run_status: 'idle' }),
+    '/_ui/v1/threads/chat/messages': () => jsonResponse({ messages: [], run_status: 'idle' }),
   } });
   const { container } = render(<App workspace={app.workspace} />);
   await screen.findByRole('button', { name: '退出登录' });
@@ -87,8 +87,8 @@ it('keeps an empty conversation free of execution chrome', async () => {
 
 it('separates the execution sidebar from the conversation and keeps polling when collapsed', async () => {
   const app = makeWorkspace({ routes: {
-    '/v1/subagents': () => jsonResponse({ enabled: true, agents: [{ id: 'writer', name: '内容撰写' }] }),
-    '/v1/threads/chat/subtasks': () => jsonResponse({ tasks: [task] }),
+    '/_ui/v1/subagents': () => jsonResponse({ enabled: true, agents: [{ id: 'writer', name: '内容撰写' }] }),
+    '/_ui/v1/threads/chat/subtasks': () => jsonResponse({ tasks: [task] }),
   } });
   const { container } = render(<App workspace={app.workspace} />);
   await screen.findByRole('button', { name: '退出登录' });
@@ -119,7 +119,7 @@ it('shows a recoverable sync warning without marking cached tasks as failed', as
 });
 
 it('groups tool operations in the transcript and opens their records in the sidebar', async () => {
-  const app = makeWorkspace({ routes: { '/v1/runs': () => new Response(
+  const app = makeWorkspace({ routes: { '/_ui/v1/runs': () => new Response(
     sse('run.started', { thread_id: 'chat' })
     + sse('tool.call.started', { tool_type: 'read_file', tool_call_id: 'read', arguments: { file_path: '/workspace/notes.md' } })
     + sse('tool.call.completed', { tool_type: 'read_file', tool_call_id: 'read', result: '资料内容' })
@@ -143,7 +143,7 @@ it('groups tool operations in the transcript and opens their records in the side
 });
 
 it('keeps the automatic parent summary after a child returns image artifacts', async () => {
-  const app = makeWorkspace({ routes: { '/v1/runs': () => new Response(
+  const app = makeWorkspace({ routes: { '/_ui/v1/runs': () => new Response(
     sse('run.started', { thread_id: 'chat' })
     + sse('tool.call.started', { tool_type: 'task', tool_call_id: 'child' })
     + sse('tool.call.completed', { tool_type: 'task', tool_call_id: 'child', result: { status: 'completed' } })

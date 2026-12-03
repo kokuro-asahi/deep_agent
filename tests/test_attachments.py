@@ -92,7 +92,7 @@ def test_cross_bucket_import_has_owned_path_private_acl_and_stable_history(impor
     assert block["sha256"] == hashlib.sha256(importer.body).hexdigest()
     assert all(call["ACL"] == "private" for call in importer.calls if "ACL" in call)
     assert "q-signature" not in json.dumps(attachments.stored_content([block]))
-    assert block["url"].startswith("/v1/threads/thread_owned/files/content?path=")
+    assert block["url"].startswith("/v1/threads/thread_owned/files/content?user_id=alice&path=")
     assert block["url"].endswith("&download=true")
     message = to_model_message("user", [block])
     assert block["path"] in message["content"][0]["text"]
@@ -194,9 +194,9 @@ def test_invalid_downloads_never_write_to_destination(importer, failure):
     assert not importer.objects
 
 
-def test_request_accepts_frontend_download_url_but_not_internal_model_or_path_fields():
+def test_file_request_uses_url_without_internal_model_or_path_fields():
     request = RunRequest(user_id="alice", agent_role="general_assistant", content=[dict(
-        type="file", download_url=SOURCE, file_name="material.txt", path="/etc/passwd",
+        type="file", url=SOURCE, file_name="material.txt", path="/etc/passwd",
         _model_url="https://evil.test/image")])
     block = request.content[0].model_dump(exclude_none=True)
     assert block["url"] == SOURCE

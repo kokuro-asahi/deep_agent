@@ -9,8 +9,8 @@ Phase-one backend for the Agent interface described in the attached API and tech
   execution continues independently of the browser. `stream=false` retains the synchronous JSON response.
   - `GET /v1/runs/{run_id}/events` subscribes to persisted SSE output. Each event has an `id`;
     reconnect with `?after=<id>` or `Last-Event-ID` to replay only later events.
-  - `GET /v1/runs/{run_id}` returns durable status and the final result. Both GET endpoints require
-    login and run ownership; administrators cannot read other users' runs.
+  - `GET /v1/runs/{run_id}` returns durable status and the final result. Both GET endpoints take a required `user_id` query parameter matching the run.
+    The integration API does not require login, cookies, or bearer tokens.
   - When `thread_id` is empty, provide either `agent_role` or `agent_prompt`.
   - `agent_role` must be one of `general_assistant`, `enterprise_policy_advisor`, `子健diy`, `director`, `cinematographer`, `art_director`, `screenwriter`, or `storyboard_artist`, or `null`.
   - The frontend starts with `general_assistant` (通用助手), also the default for a new chat. Skills remain opt-in; existing chats retain their saved role and skills.
@@ -18,6 +18,7 @@ Phase-one backend for the Agent interface described in the attached API and tech
   - When `thread_id` is provided, it must already exist; unknown threads return `404`.
   - Role system prompts are loaded from `app/prompts/roles/*.md`.
 - `GET /v1/threads/{thread_id}/messages` for reverse chronological Q&A pagination.
+- `DELETE /v1/threads/{thread_id}?user_id=...` permanently deletes an idle conversation and its stored context.
 - Custom DeepAgents tools are registered from `app/tools.py`, including time lookup and Bocha web search.
 - DeepAgents/LangGraph `PostgresSaver` stores model checkpoints in PostgreSQL.
 - Business tables store API-facing data in PostgreSQL:
@@ -39,7 +40,6 @@ Phase-one backend for the Agent interface described in the attached API and tech
 执行由当前后端进程托管，进度存入 PostgreSQL 的 `agent_run_events`。服务停止或进程崩溃
 仍会中断未完成任务；启动时仅把没有执行锁持有者的旧运行标记为失败，不自动重放外部操作。
 若最后的 SSE 事件尚未保存或是旧任务，订阅可返回 `run.snapshot` 终态，客户端按状态和消息历史恢复结果。
-本次接口调整要求前端与后端一起更新；使用旧版 POST SSE 的客户端需改为先提交、再 GET 订阅。
 
 ## Local Setup
 
@@ -88,17 +88,16 @@ npm run build
 右上角边缘拖柄拉开，双击复位。点击文件可直接预览 Markdown、文本/代码、图片、MP4 和
 PDF；Markdown 可切换阅读和源码视图。Office 等其他格式提供下载；目录中已有同名
 PDF 时可打开该 PDF。文本仅读取前 256 KB，图片和 PDF 预览上限为 50 MB。
-`GET /v1/threads/{thread_id}/files/preview?path=...` 返回预览信息，
-`GET /v1/threads/{thread_id}/files/content?path=...` 读取图片/PDF，MP4 返回私有 COS 内联播放签名，支持浏览器 Range 播放；增加 `download=true`
-可下载原文件。接口校验登录、会话归属及工作区路径，直接读取已保存的存储对象，
+`GET /v1/threads/{thread_id}/files/preview?user_id=...&path=...` 返回预览信息，
+`GET /v1/threads/{thread_id}/files/content?user_id=...&path=...` 读取图片/PDF，MP4 返回私有 COS 内联播放签名，支持浏览器 Range 播放；增加 `download=true`
+可下载原文件。对外接口按业务 user_id、会话及工作区路径定位数据，直接读取已保存的存储对象，
 不会启动沙箱。修改后端后需重启服务（开发模式 `--reload` 会自动加载）。
 
-管理员打开右上角“工作区”后，可在文件列表下方展开“对话摘要”，查看当前会话
+登录用户打开右上角“工作区”后，可在文件列表下方展开“对话摘要”，查看自己当前会话
 所有已保存上下文版本的压缩摘要。支持按版本筛选、展开正文、
 刷新和加载更早摘要；摘要按压缩事件去重，不会为继承同一摘要的每条 checkpoint
 重复展示。没有触发过压缩的版本显示空状态，对话运行结束后自动刷新展开的摘要区。
-`GET /v1/threads/{thread_id}/summaries` 在后端校验管理员身份和会话归属，普通账户返回
-`403`；接口接受 `context_version`、`cursor` 和 `limit`（默认 20，最多 100），只读取
+`GET /v1/threads/{thread_id}/summaries` 按业务 `user_id` 和会话定位摘要；接口必填 query `user_id`，并接受 `context_version`、`cursor` 和 `limit`（默认 20，最多 100），只读取
 主 Agent 的摘要状态，不读取整段消息历史。历史摘要能否查看取决于对应 checkpoint
 和摘要 blob 是否仍保留；旧序列化格式无法解码时单独提示该条记录。
 
@@ -116,57 +115,132 @@ VITE_API_PROXY_TARGET=http://127.0.0.1:8000 npm run dev
 ```
 
 打开 Vite 输出的开发地址（默认 `http://localhost:5173/static/`）。
-开发服务器代理 `/v1` 和 `/health` 到 `http://127.0.0.1:8089`，沿用同源 Cookie 认证。
+开发服务器代理 `/_ui`、`/v1` 和 `/health` 到 `http://127.0.0.1:8089`，沿用同源 Cookie 认证。
 `VITE_API_PROXY_TARGET` 仅供开发代理使用，生产 API 始终与页面同源。
 
 前端验证：`cd frontend && npm test`。测试覆盖 React 交互、流式消息、Markdown、
 PPT 预览、登录失效清理、请求竞态和管理员账户操作。
 
 `AGENT_BACKEND=echo` is the default development mode. Set `AGENT_BACKEND=deepagents` and provide model credentials to use Deep Agents.
+
+输入框右下角选择「自定义模型…」，填写模型 ID、API 基础地址和真实 API Key，
+每次发送均将三个参数一起提交。同一对话可每轮修改，原有上下文会继续保留。
+接口须兼容 OpenAI Chat Completions，并支持 Agent 所需的工具调用。
+网页 Key 输入框使用密码样式，仅在当前页面内存暂存；刷新页面或退出登录后清除，不写入浏览器本地存储。
+
+`POST /v1/runs` 和 `POST /_ui/v1/runs` 的请求体使用以下三个同级字段：
+
+```json
+{
+  "model": "qwen3.7-plus",
+  "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "api_key": "sk-your-real-api-key"
+}
+```
+
+`model` 是实际传给服务的模型 ID，不要求预先加入后端模型列表；自定义连接的三个字段必须一起传。
+`base_url` 为接口基础地址，不加 `/chat/completions`；`api_key` 直接填写调用方的真实 Key，
+不填写环境变量名称。无需在后端配置该 Key 或地址绑定，模型请求使用调用方提供的地址和 Key。
+本地服务无需鉴权时也需传非空占位值，例如 `"api_key": "EMPTY"`。
+参数不完整、Key 为空或地址格式无效时返回 HTTP 422，JSON 与流式运行均支持。
+请求不再接受 `api_key_env`；该字段仅用于服务端 `AGENT_MODEL_CONFIGS` 预设配置。
+Key 不写入会话、消息或运行元数据；请求对象与运行连接隐藏 Key，模型异常和审计错误中的 Key 会脱敏。
+修改本轮参数无需重启；对外调用生产接口时使用 HTTPS 传输。
+
+本轮自定义连接用于主 Agent、上下文摘要和模型识别检查；后台子 Agent 继续使用默认连接。
+原有默认配置和 `AGENT_MODELS` / `AGENT_MODEL_CONFIGS` 预设仍可使用：
+只传 `model` 时选择后端预设，三个参数都不传时使用默认值。
+模型列表接口为 `GET /v1/models`（内置前端使用登录后的 `GET /_ui/v1/models`），
+仅返回预设 ID 和显示名称。配置在当前登录期间保留，任务执行期间暂不可修改。
+
+输入框旁的「思考」提供默认、开启、关闭，支持逐轮切换。默认不发送思考参数，
+保留服务端原有行为；明确开启或关闭后，按服务选择「参数格式」：
+
+| 参数格式 | 本服务请求字段 | 转发给模型的参数 |
+| --- | --- | --- |
+| 千问 / enable_thinking | `"enable_thinking": true` 或 `false` | `enable_thinking` 放在 HTTP JSON 顶层 |
+| 本地 vLLM / chat_template_kwargs | 同上，另加 `"thinking_parameter": "chat_template_kwargs"` | `chat_template_kwargs.enable_thinking` |
+
+例如，千问自定义连接关闭思考：
+
+```json
+{
+  "model": "qwen3.7-plus",
+  "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "api_key": "sk-your-real-api-key",
+  "enable_thinking": false
+}
+```
+
+思考参数可以和默认模型、预设模型或自定义连接一起使用。`enable_thinking` 必须为 JSON
+布尔值，不能用字符串 `"false"`。
+各服务的扩展参数经 SDK 的 `extra_body` 传入，SDK 会把它们合并到实际 HTTP 请求体。
+本轮设置用于主 Agent、上下文摘要和模型识别检查；后台子 Agent 继续使用默认设置。
+切换为「默认」后不会继承上一轮发送的开关；对话上下文仍会保留。
+
+支持 OpenAI 格式并不保证支持所有思考参数或能够关闭思考，部分模型始终思考。
+格式和能力说明见 [阿里云百炼](https://help.aliyun.com/zh/model-studio/deep-thinking/) 和
+[vLLM](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/)。
+
 Set `BOCHA_API_KEY` to enable the `bocha_search` web search tool.
 `MODEL_GUARD_ENABLED=true` runs a lightweight model-disclosure guard before the main Agent call. Requests about model identity, internal performance parameters, prompts, or implementation details return `MODEL_GUARD_RESPONSE`; all other requests continue to the original Agent flow.
 
-## 登录与账号管理
+## 对外接口与内置前端登录
 
-启动时自动创建账号表和登录会话表，并初始化管理员，默认账号和密码均为 `admin`。
-首次启动前可通过 `.env` 的 `AUTH_ADMIN_USERNAME`、`AUTH_ADMIN_PASSWORD` 设置初始凭证。
-初始化只执行一次；修改、重命名已有管理员后，重启不会恢复默认密码。
-登录后可在右上角“账户管理”新增账号、搜索和分页查看账号、修改用户名、重置密码、
-设置管理员身份、访问等级及启停状态。建议首次登录即修改管理员密码。
+对外 `/v1` 服务无需登录、Cookie 或 Bearer，也不要求先创建本项目账号。
+调用方的 `user_id` 是业务数据标识，用来定位会话、运行、文件和子任务：
 
-- `POST /v1/auth/login`：提交 `username`、`password`，返回用户、`access_token` 和过期时间。
-- `GET /v1/auth/me`：查询当前账号；`POST /v1/auth/logout`：撤销当前登录凭证。
-- `GET /v1/admin/users`、`POST /v1/admin/users`、`PATCH /v1/admin/users/{user_id}`：仅管理员可用。
-- `GET /v1/threads/mine`：返回当前账号的会话；消息及运行接口均使用登录身份。
-  客户端不再需要传 `user_id`；兼容传入时必须等于登录账号的 `user_id`，否则返回 `403`。
-  管理员也不能通过替换 `user_id` 读取他人的对话。
-- `/`、`/static`、`/health` 可公开访问；技能、对话、运行及 PPT 预览接口均需登录。
-  未登录、凭证过期或账号停用返回 `401`，流式运行在建立 SSE 前完成认证。
-
-浏览器使用 `HttpOnly`、`SameSite=Lax` Cookie 保存登录状态，刷新页面可恢复会话；
-页面不将密码或令牌写入 localStorage。退出或失去登录状态会清空页面中的私有对话、
-草稿和账号列表，停止当前请求，并屏蔽旧请求的迟到响应。
-密码以加盐 PBKDF2-SHA256 哈希保存，数据库仅保存会话令牌的 SHA-256 摘要。
-重置密码或停用账号会撤销该账号的全部登录会话；不能停用自己或取消自己的管理员身份。
-访问等级 1–3 目前仅作为账号配置，尚未控制知识库检索范围。
-
-`AUTH_SESSION_TTL_SECONDS` 默认 86400 秒。HTTPS 部署设置 `AUTH_COOKIE_SECURE=true`；
-前后端默认同源，跨域前端通过 `CORS_ALLOWED_ORIGINS` 配置明确的允许来源（逗号分隔），
-`PUBLIC_BASE_URL` 应设置为实际对外地址。Cookie 名为 `deepagent_session`。
-现有对话保留原 `user_id`，不会自动分配给新账号；迁移历史数据时需明确对应的账号。
-
-API 客户端可以使用 Cookie 或 `Authorization: Bearer <access_token>`：
+- `POST /v1/runs` 在 JSON 中必填 `user_id`，新建和续聊都需要。
+- 运行状态、事件订阅、历史、工作区、摘要、子任务、`/v1/threads/mine`
+  和附件上传在 query 中必填 `user_id`。
+- `GET /v1/threads/by-user/{user_id}` 直接使用路径中的 ID。
+- 技能、子 Agent 类型、健康检查无需用户参数；已交付文件使用返回的完整链接。
+- 同一会话或运行需搭配创建时的业务 `user_id`；不匹配返回 404，表示没有对应数据。
 
 ```bash
-curl -c /tmp/deepagent-cookies.txt http://127.0.0.1:8000/v1/auth/login \
+curl http://127.0.0.1:8089/v1/runs \
   -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"admin"}'
-curl -b /tmp/deepagent-cookies.txt http://127.0.0.1:8000/v1/threads/mine
+  -d '{"user_id":"business-user-001","agent_role":"general_assistant","content":[{"type":"text","text":"你好"}]}'
+curl -N 'http://127.0.0.1:8089/v1/runs/<run_id>/events?user_id=business-user-001&after=0'
+curl 'http://127.0.0.1:8089/v1/threads/by-user/business-user-001'
 ```
 
-测试：`python -m pytest -q`、`node tests/frontend.test.cjs`。
-真实 PostgreSQL 验证：`python -m pytest -q tests/test_auth_postgres.py --auth-postgres`，
-仅在临时独立 schema 中创建测试表并于结束时清理。
+内置网页仍保留登录和账户管理，通过独立 `/_ui/v1` 接口调用：
+`/_ui/v1/auth/login`、`/_ui/v1/auth/me`、`/_ui/v1/auth/logout`、
+`/_ui/v1/admin/users`，以及对应的工作区业务接口。这些路径不纳入对外 OpenAPI。
+
+左侧每条对话右侧的垃圾桶按钮可删除指定会话，确认后调用删除接口。
+删除当前对话后自动回到空白对话；删除其他对话不会打断当前对话。
+
+```http
+DELETE /v1/threads/{thread_id}?user_id={business_user_id}
+```
+
+对外接口沿用业务 `user_id` 约定，query 中必填；内置网页使用
+`DELETE /_ui/v1/threads/{thread_id}`，从登录态取得所属用户，不能指定其他账号。
+成功返回 **204 No Content**；不存在或不属于指定用户返回 **404 THREAD_NOT_FOUND**；
+主 Agent 执行锁仍被占用，或有待执行、运行中、停止中的子任务时返回 **409 SESSION_BUSY**。
+删除不会强制终止任务，可在任务结束后重试。
+
+删除在同一数据库事务内清理会话、消息、运行及其 SSE 事件、子任务、视频任务记录、
+沙箱映射，以及全部已知上下文版本的 LangGraph 检查点、blob、pending writes（含历史摘要）。
+检查点表尚未创建的 echo 环境也可删除；任一步失败会回滚，其他用户和其他会话的数据保留。
+运维审计日志、云端 COS 文件及外部视频服务任务不会被清理或取消；沙箱实例按原 TTL 到期。
+
+验证：`cd frontend && npm test`；后端接口与权限测试为
+`python -m pytest tests/test_thread_deletion.py tests/test_auth.py`。
+真实 PostgreSQL 清理、隔离、运行锁与回滚验证：
+`python -m pytest tests/test_thread_deletion_postgres.py --thread-postgres`，仅操作随机临时 schema。
+内置网页的业务身份仍由登录会话绑定，保留账号停用、密码重置、管理员权限及跨用户检查。
+
+内置账号首次启动时初始化管理员，默认账号密码均为 `admin`；
+`AUTH_ADMIN_USERNAME`、`AUTH_ADMIN_PASSWORD` 仅用于首次初始化。
+`AUTH_SESSION_TTL_SECONDS` 默认 86400 秒，HTTPS 部署设置 `AUTH_COOKIE_SECURE=true`。
+内置网页使用 HttpOnly、SameSite=Lax Cookie，重置密码或停用账号撤销其登录会话。
+这些账号设置不控制对外业务 API 或外部用户的子任务执行。
+
+跨域浏览器调用通过 `CORS_ALLOWED_ORIGINS` 配置允许的页面来源；
+`PUBLIC_BASE_URL` 设置为实际对外地址。修改后需要重启后端并部署重新构建的前端。
 
 ## 图片生成与参考图编辑
 
@@ -181,18 +255,18 @@ Agent 应将附件导入后的真实 `/workspace/...` 路径传入 `reference_im
 生成请求不自动重试，避免请求已执行时重复生图。
 
 工具一次接受 1–8 张参考图，每张最多 10 MiB、2000 万像素，支持 PNG/JPEG/WebP。
-图片顺序与提示词中的图1、图2对应。会话文件只从已认证的当前沙箱读取，并拒绝符号链接；
+图片顺序与提示词中的图1、图2对应。会话文件只从当前运行绑定的沙箱读取，并拒绝符号链接；
 子任务不直接读取主会话图片，参考图编辑由主 Agent 完成。生成结果返回的 `/workspace` 路径和
-当前会话的登录文件链接均可作为参考图；旧的公开 COS 生成图片链接继续兼容。
-不会向生图服务传递 COS 凭据或前端登录链接。
+当前会话的文件链接均可作为参考图。
+不会向生图服务传递 COS 凭据或前端接口链接。
 
 沙箱启用时，新图片直接保存到会话挂载的私有 COS，路径为
 `/workspace/generated/images/<img_id>/generated-<n>.png`（扩展名按实际结果），
 子任务图片保存于自身 `/workspace/subtasks/<task_id>/generated/images/`。
-工具返回 `path`、登录下载 `url` 和内联 `preview_url`，聊天卡片和工作区文件列表均可查看。
+工具返回 `path`、文件下载 `url` 和内联 `preview_url`，聊天卡片和工作区文件列表均可查看。
 上传后验证沙箱实际可读；遇到挂载负缓存时通过同一挂载修复。后续视频、剪辑和 PPT 优先使用 `path`。
-预览和下载链接保存在历史消息中，访问时检查登录用户和会话，再生成短期 COS 签名，刷新页面不会丢失文件。
-沙箱关闭时，生图仍兼容原有 COS 交付方式。已有公开文件和历史消息不自动迁移。
+预览和下载链接保存在历史消息中，访问时检查文件描述和会话记录，再生成短期 COS 签名，刷新页面不会丢失文件。
+
 本地生图服务返回相对下载路径时，后端按配置的服务地址补全。
 更新后需重启后端，以重新加载工具参数和 Agent 缓存。
 
@@ -222,7 +296,7 @@ python scripts/check_reference_image_flow.py \
 配置默认使用 `WAN_I2V_BASE_URL=http://10.1.80.12:9016` 和
 `WAN_S2V_BASE_URL=http://10.1.80.12:9116`，地址不带 `/v1`，服务无需 API Key。
 HTTP 请求绕过环境代理。素材来自当前主会话，需启用 `SANDBOX_ENABLED`；图片支持
-附件或 `generate_image` 返回的 `/workspace/...` 路径，也兼容当前会话的文件链接和旧 COS URL，沿用当前图片输入的
+附件或 `generate_image` 返回的 `/workspace/...` 路径及当前会话的文件链接，沿用当前图片输入的
 10 MiB、2000 万像素限制。音频只接受当前会话的 WAV、MP3、M4A、FLAC、OGG 文件，
 大小受附件上传限制和 Wan 的 64 MiB 上限共同约束。S2V 不提供文字转语音。
 
@@ -236,7 +310,7 @@ S2V 为 4n（16–160）；想覆盖整段音频时省略 `num_clip`，单段预
 只有文字素材时，Agent 可先调用生图工具取得首帧，再提交图生视频。
 
 任务的 `wan_...` 标识、服务根地址、远端 `video_...` ID、状态和交付结果持久保存于
-`agent_video_jobs`，查询和下载只接受当前登录用户、当前会话的任务。
+`agent_video_jobs`，查询和下载使用当前业务用户、当前会话的任务。
 每个会话对每套服务同时保留一个在途任务，重复提交工具调用会返回已有任务。
 生成期间每 10 秒查询一次，每次工具最多等待 60 秒；达到工具预算后可在同一会话继续询问。
 关闭页面不会取消模型端任务；任务不会自动取消，也不会自动推送完成结果，需由 Agent 查询并交付。
@@ -247,7 +321,7 @@ POST 超时、5xx 或成功响应无法解析时，记录为 `unknown`，禁止�
 MP4 下载上限由 `VIDEO_MAX_DOWNLOAD_BYTES` 控制（默认 512 MiB），新结果直接保存到
 当前会话沙箱挂载的私有 COS，路径为 `/workspace/generated/videos/<wan_id>.mp4`。
 不再使用公共视频前缀或生图的公开 ACL；`VIDEO_UPLOAD_PREFIX` 为旧配置，现已不用于新视频。
-聊天卡片和工作区文件预览均支持播放视频。访问时校验登录身份，短期签名自动按访问重新签发。
+聊天卡片和工作区文件预览均支持播放视频。访问时核对文件描述，短期签名自动按访问重新签发。
 生成完成后调用下载工具才会交付，内网 URL 不作为用户下载地址。
 
 验证：`python -m pytest -q tests/test_video_generation.py`；
@@ -266,42 +340,14 @@ python scripts/check_video_flow.py --kind s2v --audio /path/to/speech.wav --outp
 
 ## PPT 生成
 
-`AGENT_BACKEND=deepagents` 时，新建会话勾选 `ppt-generation` 技能，使用专属
-`generate_ppt(title, slides, theme)` 工具生成可编辑的 PowerPoint 文件，无需 MCP。
-安装更新后的 `requirements.txt` 并重启后端后，可发送
-“制作一份 5 页的产品介绍 PPT，包含封面、产品特点和总结”。
+启用 `AGENT_BACKEND=deepagents` 和沙箱后，新建会话选择 `ppt-generation` 技能。
+主 Agent 在沙箱执行 `skills/ppt-generation/scripts/render.py`，再通过
+`publish_sandbox_files` 发布 PPTX 和可用的 PDF 预览。
 
-技能说明位于 `skills/ppt-generation/SKILL.md`；工具入口、页面模型和排版实现均位于
-`skills/ppt-generation/scripts/tools.py`，通过 `get_tools()` 按会话选择加载。
-未选技能的会话不会加载 PPT 工具。API 新建会话需传入 `active_skill_ids: ["ppt-generation"]`；
-已有会话沿用创建时的技能选择。部署或迁移配置见技能的 `references/environment.md`。
-
-- 技能默认不勾选；`PPT_GENERATION_ENABLED=true` 允许所选技能注册工具，设为 `false` 可全局关闭。
-  使用 16:9 版式，支持商务蓝（`business`）、自然绿（`forest`）、暖橙（`sunset`）、黑金（`ink`）四种主题。
-- 支持 `cover`（封面）、`bullets`（文字要点）、`image`（左文右图）、`closing`（结束页）。
-- Agent 提交完整的逐页结构化内容，工具不会额外添加封面或结束页；每份 1–50 页，
-  每页最多 6 条要点。文字保留为原生可编辑文本，`notes` 保存为演讲者备注。
-- 文字密度超过版式容量时返回错误，Agent 应缩短要点或拆页，避免静默截断。
-- 除用户要求纯文字外，技能会按内容为适合视觉表达的关键页考虑配图，通常生成 1–3 张主题一致的图片。
-  先调用现有 `generate_image`，再将返回的 URL 填入 `image_url`，继续生成完整 PPT。
-  优先使用生图工具返回的 `images[].path`，在沙箱直接读取私有图片，也兼容原配置 COS 桶的 HTTPS 图片。
-  单图最多 20MB、2000 万像素；
-  PNG、JPEG、WebP 等可解码图片会统一转换为 PNG 并按原比例放置。
-- 文件上传沿用 `COS_SECRET_ID`、`COS_SECRET_KEY`、`COS_REGION`、`COS_BUCKET`、
-  `COS_SCHEME` 以及现有 `IMAGE_UPLOAD_ACL`、分片和并发设置。
-  对象前缀单独使用 `PPT_UPLOAD_PREFIX`（默认 `presentations`），无需生图 API 密钥。
-- `PPT_FONT_NAME` 默认 `Microsoft YaHei`。字体不嵌入文件，打开 PPT 的设备需安装该字体，
-  否则 PowerPoint 会使用替代字体。
-
-生成成功后，流式接口发送 `artifact.created`，其中 `artifact.type="file"`，
-`metadata` 包含 `url`、`file_name`、`mime_type`、`size_bytes` 和 `slide_count`。
-JSON 接口和流式完成事件的 `artifacts` 字段也返回该产物。文件元数据保存在现有
-assistant 消息中，无需数据库迁移；前端在实时回复、JSON 回复和历史消息中均展示下载卡片。
-新生成的文件卡片支持直接展开 PDF 预览，在网页内翻页和缩放，原始 PPTX 仍可下载编辑。
-前端通过 `/v1/artifacts/ppt-preview` 同源接口加载预览，兼容存储服务强制附件下载。
-预览需要系统安装 LibreOffice Impress 和中文字体（Docker 镜像已包含），默认启用
-`PPT_PREVIEW_ENABLED=true`，转换超时默认 90 秒。转换或预览上传失败时保留 PPT 下载，
-并提示预览暂不可用。已有文件不会自动补生成预览。暂不支持任意模板导入或原生数据图表。
+支持 16:9 版式、四种主题、文字要点、图片和演讲者备注，每份 1–50 页。
+前端按 `artifact.created` / `artifacts` 展示文件，直接使用 `metadata.url` 下载、
+`metadata.preview_url` 预览。`preview_status` 为 `ready` 时可预览；转换失败仍保留 PPTX。
+配置见 [技能环境说明](skills/ppt-generation/references/environment.md)。
 
 ## Skills
 
@@ -324,6 +370,9 @@ assistant 消息中，无需数据库迁移；前端在实时回复、JSON 回�
 沙箱启用时，子任务只读明确分派的材料，在 `/workspace/subtasks/<task_id>/` 保存文档与中间文件，
 返回摘要和经核验的 `files` 清单；研究与评审也可写自己的报告，但不能修改原稿。
 子 agent 不提供 Shell，PPT 渲染和最终发布由主 agent 执行；沙箱关闭时保持原有文本返回方式。
+子任务工具预算默认继承 `MAX_TOOL_CALLS`，可用 `SUBAGENT_MAX_TOOL_CALLS` 单独设置，0 表示不限额。
+预算在工具执行前检查，每轮提示剩余额度；用尽后关闭工具并保留纯文本交接机会。
+每次工具请求和结果记录到 `agent_event_logs` 的 `subagent.tool.call` 事件，可按 `task_id` 排查重复操作或失败重试。
 详细设计、官方依据和运行边界见 [子 agent 设计](docs/architecture/subagents.md)。
 
 ```dotenv
@@ -333,7 +382,7 @@ SUBAGENT_MAX_PENDING=32
 SUBAGENT_TIMEOUT_SECONDS=600
 ```
 
-并行数按 API 工作进程计算；待处理配额按账号计算，包含排队、执行和取消中的任务。
+并行数按 API 工作进程计算；待处理配额按业务 user_id 计算，包含排队、执行和取消中的任务。
 每个子任务也受 `MAX_TOOL_CALLS` 约束。启动时自动创建任务表，无需安装新依赖。
 排队任务在重启后继续调度；执行中任务若进程退出或失去租约会标记失败，不自动重放，
 以免重复产生外部操作。主 agent 自动等待本次分派的任务结束并读取结果，再继续生成回答。
@@ -341,10 +390,10 @@ SUBAGENT_TIMEOUT_SECONDS=600
 网络断开或父运行失败后，已提交的子任务仍可继续；重新进入会话查看任务，
 后续对话可让主 agent 查询已有结果，不会自动重放失败的父运行。
 
-账号停用后，执行器会自动停止相关任务。执行超时自动标记失败。
+子任务不依赖本项目账号表；执行超时或会话失效会终止任务。
 自动停止不回滚已生成文件或已发生的外部操作。
 
-所有任务 API 都要求登录，并验证当前账号、会话和上下文；管理员不能读取其他账号任务。
+对外子任务 API 无需登录，传 query `user_id`；后端按业务用户、会话和上下文读取记录。
 
 - `GET /v1/subagents`：启用状态及可用类型。
 - `GET /v1/threads/{thread_id}/subtasks`：最近 100 项任务。
@@ -384,6 +433,10 @@ skills/
     references/
     assets/
 ```
+
+Only `*/SKILL.md` directly below a configured directory is exposed in the skill
+picker. Nested skill files belong to their enclosing package. Optional
+`metadata.display_name` supplies a picker label without changing the skill ID.
 
 `SKILL.md` must begin with YAML frontmatter. DeepAgents uses the `name` and
 `description` to discover relevant skills and reads the complete instructions only
@@ -431,14 +484,14 @@ description: What this skill does and when the agent should use it.
 单条消息最多八个附件，普通文件最多 50 MiB，PNG/JPEG/WebP 图片最多 10 MiB。
 切换对话、退出登录会清理待发送附件；发送后文件卡片会更新为本会话自己的访问地址。
 
-内置网页通过需要登录的 `POST /v1/attachments` 接收 `multipart/form-data` 的 `file` 字段，
+内置网页通过`POST /v1/attachments?user_id=...` 接收 `multipart/form-data` 的 `file` 字段，
 后端使用配置的 `COS_BUCKET` 作为上传暂存桶，返回 `type`、`url`、`file_name`、`mime_type`、
 `size_bytes`、`source_file_id` 和 `expires_at`；网页将附件信息随消息提交到 `/v1/runs`。
 源下载链接有效期一小时，过期时可点击重试重新上传。上传不依赖 `thread_id`，浏览器不接触 COS 密钥。
 暂存对象位于私有的 `frontend-uploads/` 前缀，可按部署需要配置该前缀的生命周期清理规则。
 
 前端先将文件上传到自己的私有 COS 桶，再在 `/v1/runs` 的 `content` 中提交
-`file` 或 `image` 内容块。后端先创建或获取当前登录用户的会话，然后把附件导入
+`file` 或 `image` 内容块。后端先创建或获取所传业务 user_id 的会话，然后把附件导入
 `SANDBOX_COS_BUCKET` 对应的会话挂载目录；首次带附件发送不需要预先申请 `thread_id`。
 本流程要求 `AGENT_BACKEND=deepagents` 且 `SANDBOX_ENABLED=true`。
 
@@ -466,7 +519,7 @@ description: What this skill does and when the agent should use it.
 }
 ```
 
-`file.url` 也接受字段别名 `download_url`。源桶必须提供有效的 HTTPS GET 签名链接，
+`file.url` 使用有效的 HTTPS GET 签名链接，
 其有效期应覆盖排队和导入时间；前端无需传 COS 长期密钥。
 `ATTACHMENT_SOURCE_HOSTS` 配置允许读取的 COS 标准域名，多个用逗号分隔；
 为空时默认允许 `COS_BUCKET` 在 `COS_REGION` 的标准域名。拒绝非允许域名、重定向和
@@ -480,57 +533,56 @@ description: What this skill does and when the agent should use it.
 同名文件内容改变时生成新路径。Agent 启动前确认沙箱实际读取的内容哈希一致，
 已有挂载缓存未及时发现对象时会通过沙箱文件接口同步。
 
-会话历史仅保存我们自己的文件路径和需要登录的稳定访问链接，不保存源签名或图片 Base64。
+会话历史仅保存我们自己的文件路径和携带业务 user_id 的稳定访问链接，不保存源签名或图片 Base64。
 图片原件留在沙箱，同时以内联图片内容交给模型，视觉能力取决于配置模型。
 
-### PDF 自动解析
+### Word / PDF 程序预解析
 
-默认启用 `PDF_PARSING_ENABLED=true`。用户发送 PDF 后，现有后台 Run 在附件导入完成后、
-模型执行前调用腾讯云 OCR 异步多模态文档解析：
-[`SubmitMultimodalDocParseJob`](https://cloud.tencent.com/document/product/866/139312) 提交任务，
-[`DescribeMultimodalDocParseJob`](https://cloud.tencent.com.cn/document/product/866/139313) 查询结果。
-上传接口仍立即返回；解析在发送消息后开始。内置网页显示解析中、已解析、部分页面失败或解析失败。
-外部前端可监听 `attachments.parsing`、`attachments.parsed`、`attachments.parse_failed` 事件；
-附件的 `parsed_document` 字段同样保存在消息历史中。
+默认启用 `DOCUMENT_PARSING_ENABLED=true`。发送 Word 或 PDF 附件后，后台 Run 会先导入附件，
+再由后端强制运行沙箱解析程序，完成并保存结果后才调用模型。
+这一步不是由模型选择的工具调用，不会让模型自行判断文件格式、编写解析代码或重试解析。
+模型仍可使用读取、搜索工具按需查看已提取的正文，这与程序解析是不同阶段。
 
-部署前需开通腾讯云多模态文档解析，并给服务凭证授予上述两个 API 的权限。
-`PDF_PARSING_SECRET_ID` / `PDF_PARSING_SECRET_KEY` 留空时复用 COS 凭证；也可使用单独的解析凭证。
-`PDF_PARSING_REGION` 默认为 `ap-guangzhou`，等待超时为 `PDF_PARSING_TIMEOUT_SECONDS=600`，
-查询间隔为 `PDF_PARSING_POLL_SECONDS=3`。原文件采用当前会话 COS 副本的临时签名地址提交，
-桶继续保持私有。应用的 50 MiB 上传限制仍生效；供应商页数限制详见接口文档。
+- **文字型 PDF**：沙箱中的 `app/sandbox/pdf_text.py` 用 `pypdf` 提取文字层，保留从 1 开始的物理页码。
+  扫描图片、插图及图表视觉内容不识别，表格和复杂排版不保证还原。
+  全篇没有可提取文字、加密或损坏时明确报错；部分页缺少文字时标记缺失，空白页也会标记。
+- **Word `.docx`**：沙箱中的 `app/sandbox/word_text.py` 直接读取 OOXML，使用 Python 标准库，
+  按文档顺序提取正文段落和表格，并附加页眉页脚、脚注和尾注文字，不运行 Office 或加载外部关系。
+  不识别图片、不还原完整排版。Word 页码依赖排版引擎，输出按内容块编号，不提供可靠页码。
+- **旧版 Word `.doc`**：先在沙箱的独立 LibreOffice 配置目录中转换为 DOCX，然后使用同一提取流程。
+  镜像需要安装 `libreoffice-writer`，只有 Impress 的镜像不保证支持 DOC；缺少组件或转换失败时明确报错，
+  不回退到模型自行解析。DOCX 不需要 LibreOffice，也不会先转成 PDF。
 
-如返回 `AuthFailure.UnauthorizedOperation`，说明当前凭证未获调用授权。
-由腾讯云管理员为对应子账号/角色关联
-[`tencent-pdf-parse-policy.json`](docs/architecture/tencent-pdf-parse-policy.json) 中的策略，
-只允许提交和查询解析任务。这两个接口为操作级授权，`resource` 使用 `*`，不能限定为 COS 桶；
-参见[腾讯云 OCR CAM 接口授权说明](https://cloud.tencent.com/document/product/598/107102)。
-也可为解析服务单独配置 `PDF_PARSING_SECRET_ID` / `PDF_PARSING_SECRET_KEY`，保留原 COS 凭证。
-`FailedOperation.UnOpenError` 则需要先在腾讯云控制台开通多模态文档解析服务。
+沙箱依赖清单见 `sandbox/requirements.txt`。PDF 需要预装 `pypdf`，运行时不自动联网安装。
+`DOCUMENT_PARSING_TIMEOUT_SECONDS` 默认 120 秒，`DOCUMENT_PARSING_OFFICE_COMMAND` 默认 `libreoffice`。
+旧配置 `PDF_PARSING_ENABLED` / `PDF_PARSING_TIMEOUT_SECONDS` 保留为未配置新变量时的默认值；
+新变量同时控制 Word 和 PDF。宿主服务器不加载文档解析库，不执行文字识别，也不调用外部文档解析服务。
+当前文字提取上限为 32 MiB，PDF 最多 5000 页；DOCX 解压大小、XML 大小和条目数也有限制。
+Python 解析进程地址空间限制为 1 GiB；LibreOffice 子进程使用沙箱自身资源限制。
 
-实际联调可执行：
+上传接口仍立即返回；发送消息后开始程序预解析。前端继续监听 `attachments.parsing`、
+`attachments.parsed`、`attachments.parse_failed` 事件，处理状态也保存在附件 `parsed_document` 字段中。
+解析失败会阻止本次模型执行，用户可根据错误提示重新上传；同一会话、相同内容和解析器版本可以复用校验过的结果。
+结果丢失或被修改时重新提取。关闭预解析开关会恢复由 Agent 按需自行读取原文件的行为。
+
+正文位于 `/workspace/parsed/<sha256>/<parser-version>/result/document.md`。
+PDF 的 `pages.json` 保存逐页文字和页码，Word 的 `structure.json` 保存段落、表格与内容块编号。
+模型只收到结果路径和元信息，不会将全文自动塞入上下文，也不自动建立向量索引。
+结果经沙箱同步和私有 COS 校验后才标记完成；PDF 缓存元数据位于 `pdf-text-cache/`，
+Word 缓存元数据位于 `document-text-cache/`，均按用户、会话、文件哈希和解析器版本隔离。
+原始文件保留用于核对和下载。
+
+实际联调：
 
 ```bash
 python scripts/check_pdf_flow.py --report /tmp/pdf-flow-report.json
+python scripts/check_pdf_flow.py --format docx --report /tmp/word-flow-report.json
 ```
 
-脚本生成单页测试 PDF，验证上传、真实解析、模型读取解析正文，以及同一文件第二次发送时的
-SSE 状态和 TaskId 复用；会产生相应云服务费用。使用独立临时 PostgreSQL schema 和短期沙箱，
-退出时清理测试数据库、上传暂存文件和沙箱实例；会话 COS 测试副本和解析结果保留供核对。
-报告不包含凭证、登录令牌或签名链接。
+脚本生成小型文档，验证上传、强制沙箱解析、模型读取正文和 JSON/SSE 缓存复用。
+使用独立临时 PostgreSQL schema 和短期沙箱，退出时清理测试数据库、上传暂存文件和实例；
+COS 会话测试副本和结果保留供核对，会产生模型、沙箱与存储费用。报告不包含凭证、令牌或签名链接。
 
-成功后立即下载临时结果包，将 Markdown、JSON、XML 和图片写入
-`/workspace/parsed/<sha256>/tencent-multimodal-v1/result/`。模型收到解析结果路径，
-按需搜索、分段读取 Markdown，图表问题再读取相应图片；原始 PDF 保留用于核对和下载。
-JSON 保留供应商的结构和页码信息，模型只在存在可靠页码时引用来源；部分页面失败会明确提示资料缺失。
-不会把整个 PDF、全部 Markdown 或所有图片直接塞进模型上下文，也不自动建立向量索引。
-
-任务状态以私有 JSON 保存在沙箱 COS 桶的 `pdf-parser-jobs/` 前缀，按用户、会话、文件哈希和解析器版本隔离，
-不包含源签名、结果临时 URL 或凭证。同一会话再次发送相同内容的 PDF 可复用结果；
-等待超时、结果下载失败后，重发文件会继续查询已保存的 TaskId。
-服务重启会中断当前 Run，重发相同文件可恢复解析任务；没有独立于 Run 的自动恢复调度器。
-提交请求结果未知且没有拿到 TaskId 时停止自动提交，需先在腾讯云核对，避免重复计费。
-解析失败会阻止本次模型执行，用户可按错误提示重新发送文件。
-设置 `PDF_PARSING_ENABLED=false` 可恢复由 Agent 自行读取、解析原文件的旧行为。
 普通文件以描述和真实路径交给 Agent 按需解析；保存成功不等于已经提取 PDF、Office 等正文，
 相应读取依赖沙箱里的工具或 Python 库。模型 checkpoint 会保留实际使用的图片内容，
 避免多轮对话依赖临时图片链接。
@@ -556,16 +608,16 @@ python scripts/check_attachment_flow.py \
 
 ## Latency Benchmark
 
-脚本使用已登录账号，先将 `/v1/auth/login` 返回的 `access_token` 设置到
-`AGENT_AUTH_TOKEN` 环境变量，或使用 `--token`。`scripts/record_stream.py` 使用相同方式；
-默认不传 `user_id`，兼容的 `--user-id` 必须与登录账号一致。
+`scripts/benchmark_latency.py` 和 `scripts/record_stream.py` 直接调用对外接口，
+必填 `--user-id`，无需登录或令牌。云服务真实链路验收脚本继续通过独立 `/_ui/v1`
+路径验证内置网页的登录流程。
 
 To measure the latency impact of the model guard, run the same benchmark twice
 against a running `deepagents` service: once with `MODEL_GUARD_ENABLED=true`,
 then restart with `MODEL_GUARD_ENABLED=false` and run it again.
 
 ```bash
-/opt/miniconda3/envs/deepagent_0734/bin/python scripts/benchmark_latency.py --concurrency 5
+/opt/miniconda3/envs/deepagent_0734/bin/python scripts/benchmark_latency.py --user-id benchmark-demo --concurrency 5
 ```
 
 The script reports streaming time to first `message.delta` and total completion

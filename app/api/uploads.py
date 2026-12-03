@@ -27,6 +27,10 @@ def upload_error(status, message, retryable=False):
 @router.post("", status_code=201)
 def upload_attachment(response: Response, file: UploadFile = File(...),
                       user: CurrentUser = Depends(get_current_user)):
+    return store_attachment(response, file, user.user_id)
+
+
+def store_attachment(response: Response, file: UploadFile, user_id: str):
     settings = get_settings()
     try:
         if not settings.sandbox_enabled or settings.agent_backend != "deepagents":
@@ -60,7 +64,7 @@ def upload_attachment(response: Response, file: UploadFile = File(...),
             if mime != actual_mime:
                 raise upload_error(422, "图片内容与扩展名不符，请使用正确的图片扩展名")
         upload_id = uuid4().hex
-        owner = hashlib.sha256(user.user_id.encode()).hexdigest()[:24]
+        owner = hashlib.sha256(user_id.encode()).hexdigest()[:24]
         key = f"frontend-uploads/{owner}/{upload_id}/{name}"
         client = cos_client(settings)
         client.put_object(Bucket=settings.cos_bucket, Key=key, Body=file.file, ACL="private",

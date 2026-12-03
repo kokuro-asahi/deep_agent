@@ -13,12 +13,12 @@ from app import memory_summaries
 from app.schemas import CurrentUser
 
 
-@pytest.fixture
-def summaries_api(monkeypatch):
-    state = SimpleNamespace(user=CurrentUser(user_id="admin", username="admin", access_level=3, is_admin=True),
+@pytest.fixture(params=[False, True], ids=["user", "admin"])
+def summaries_api(monkeypatch, request):
+    state = SimpleNamespace(user=CurrentUser(user_id="owner", username="owner", access_level=3, is_admin=request.param),
                             calls=[], rows=[])
     monkeypatch.setattr(memory_summaries.business_store, "get_thread", lambda user, thread:
-                        {"context_version": 3} if (user, thread) == ("admin", "thread_a") else None)
+                        {"context_version": 3} if (user, thread) == ("owner", "thread_a") else None)
 
     def execute(query, params):
         state.calls.append((query, params))
@@ -59,7 +59,7 @@ def test_reads_summary_blob_with_pagination_and_version_filter(summaries_api):
     assert len(body["summaries"]) == 1
     assert body["summaries"][0]["summary"] == "测试摘要"
     assert body["summaries"][0]["cutoff_index"] == 8
-    assert state.calls[0][1] == (3, "admin:thread_a:v", 2, 2, None, None, 2)
+    assert state.calls[0][1] == (3, "owner:thread_a:v", 2, 2, None, None, 2)
     assert "messages" not in state.calls[0][0]
     state.rows = state.rows[1:]
     response = state.client.get("/v1/threads/thread_a/summaries", params={
@@ -68,10 +68,15 @@ def test_reads_summary_blob_with_pagination_and_version_filter(summaries_api):
     assert state.calls[-1][1][-3:-1] == (body["next_cursor"], body["next_cursor"])
 
 
-def test_forbidden_for_non_admin_even_with_high_access_level(summaries_api):
-    summaries_api.user = summaries_api.user.model_copy(update={"is_admin": False, "access_level": 3})
-    assert summaries_api.client.get("/v1/threads/thread_a/summaries").status_code == 403
-    assert not summaries_api.calls
+@pytest.mark.parametrize("access_level", [1, 2, 3])
+def test_non_admin_can_read_own_summaries_at_any_access_level(summaries_api, access_level):
+    state = summaries_api
+    state.user = state.user.model_copy(update={"is_admin": False, "access_level": access_level})
+    state.rows = [event_row("00000000-0000-0000-0000-000000000001")]
+    response = state.client.get("/v1/threads/thread_a/summaries")
+    assert response.status_code == 200
+    assert response.json()["summaries"][0]["summary"] == "测试摘要"
+    assert state.calls[0][1][1] == "owner:thread_a:v"
 
 
 def test_requires_login_and_owns_thread(summaries_api):

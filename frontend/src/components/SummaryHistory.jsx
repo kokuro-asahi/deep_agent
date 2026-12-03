@@ -8,16 +8,16 @@ function createdAt(value) {
 export default function SummaryHistory({ state, workspace }) {
   const history = state.summaryHistory;
   useEffect(() => {
-    if (state.user?.is_admin && state.workspaceFiles.open && history.open && state.threadId && !state.loggingOut)
+    if (state.user && state.workspaceFiles.open && history.open && state.threadId && !state.loggingOut)
       void workspace.loadSummaryHistory();
-  }, [workspace, state.user?.user_id, state.user?.is_admin, state.threadId, state.loggingOut,
+  }, [workspace, state.user?.user_id, state.threadId, state.loggingOut,
     state.workspaceFiles.open, history.open, history.refreshVersion]);
-  if (!state.user?.is_admin) return null;
+  if (!state.user) return null;
   return <section className={`summary-history${history.open ? ' expanded' : ''}`} aria-label="对话摘要">
     <button className="summary-history-toggle" type="button" aria-expanded={history.open}
       aria-controls="summaryHistoryContent" disabled={state.loggingOut}
       onClick={() => workspace.setSummaryHistoryOpen(!history.open)}>
-      <span>对话摘要 <small>仅管理员</small></span><span aria-hidden="true">{history.open ? '▾' : '▸'}</span>
+      <span>对话摘要</span><span aria-hidden="true">{history.open ? '▾' : '▸'}</span>
     </button>
     {history.open && <div id="summaryHistoryContent" className="summary-history-content" aria-busy={history.loading}>
       {!state.threadId ? <p className="summary-history-hint">选择一个对话后，查看它的历史压缩摘要。</p> : <>

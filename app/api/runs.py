@@ -9,6 +9,8 @@ from app.services import RunService
 from app.skills import skill_registry
 from app.background_runs import background_runs, subscribe_run
 from app.run_events import run_event_store
+from app.models import request_model_spec
+from app.credential_redaction import model_credentials
 
 router = APIRouter(prefix="/v1", tags=["runs"])
 
@@ -18,6 +20,17 @@ router = APIRouter(prefix="/v1", tags=["runs"])
 async def create_run(body: RunCreateRequest, user: CurrentUser = Depends(get_current_user), response: Response = None):
     user_id = require_own_user(user, body.user_id)
     request = RunRequest.model_validate({**body.model_dump(), "user_id": user_id})
+    return await submit_run(request, response)
+
+
+async def submit_run(request: RunRequest, response: Response):
+    # Background tasks inherit this context; resetting it does not affect them.
+    with model_credentials(request.api_key):
+        return await _submit_run(request, response)
+
+
+async def _submit_run(request: RunRequest, response: Response):
+    request_model_spec(request)
     if not request.thread_id:
         try:
             skill_registry.paths_for(request.active_skill_ids)
@@ -51,7 +64,11 @@ async def get_run(run_id: str, response: Response, user: CurrentUser = Depends(g
 async def run_events(run_id: str, after: int = Query(0, ge=0, le=9223372036854775807),
                      last_event_id: str | None = Header(None),
                      user: CurrentUser = Depends(get_current_user)):
-    await owned_run(user.user_id, run_id)
+    return await event_response(user.user_id, run_id, after, last_event_id)
+
+
+async def event_response(user_id: str, run_id: str, after: int, last_event_id: str | None):
+    await owned_run(user_id, run_id)
     if last_event_id is not None:
         try:
             after = max(after, int(last_event_id))
@@ -59,5 +76,5 @@ async def run_events(run_id: str, after: int = Query(0, ge=0, le=922337203685477
             raise HTTPException(422, detail="Last-Event-ID 必须为非负整数")
         if not 0 <= int(last_event_id) <= 9223372036854775807:
             raise HTTPException(422, detail="Last-Event-ID 必须为非负整数")
-    return StreamingResponse(subscribe_run(user.user_id, run_id, after), media_type="text/event-stream",
+    return StreamingResponse(subscribe_run(user_id, run_id, after), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

@@ -9,6 +9,8 @@ if str(ROOT) not in sys.path:
 
 
 def pytest_addoption(parser):
+    parser.addoption("--thread-postgres", action="store_true", default=False,
+                     help="Test thread deletion in an isolated PostgreSQL schema.")
     parser.addoption("--video-postgres", action="store_true", default=False,
                      help="Verify durable video jobs in an isolated PostgreSQL schema.")
     parser.addoption("--run-postgres", action="store_true", default=False,
@@ -32,6 +34,7 @@ def pytest_addoption(parser):
 @pytest.fixture(autouse=True)
 def prevent_unit_tests_using_application_database(request, monkeypatch):
     integration_flags = {
+        "test_thread_deletion_postgres.py": "--thread-postgres",
         "test_video_jobs_postgres.py": "--video-postgres",
         "test_background_runs_postgres.py": "--run-postgres",
         "test_sandbox_postgres.py": "--sandbox-postgres",

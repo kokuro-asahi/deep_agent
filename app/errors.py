@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from langchain_core.exceptions import ModelRefusalError
+from app.credential_redaction import redact_credentials
 
 try:
     from psycopg import Error as PsycopgError
@@ -37,7 +38,7 @@ DEFAULT_ERROR_MESSAGES = {
     ErrorCode.IMAGE_DOWNLOAD_FAILED: "图片下载失败",
     ErrorCode.ATTACHMENT_IMPORT_FAILED: "附件导入失败",
     ErrorCode.ATTACHMENT_UPLOAD_FAILED: "附件上传失败",
-    ErrorCode.DOCUMENT_PARSE_FAILED: "PDF 解析失败",
+    ErrorCode.DOCUMENT_PARSE_FAILED: "文档解析失败",
     ErrorCode.MODEL_PROVIDER_FAILED: "模型服务调用失败",
     ErrorCode.TOOL_CALL_FAILED: "工具调用失败",
     ErrorCode.DB_OPERATION_FAILED: "数据存储失败",
@@ -61,7 +62,7 @@ class AppError(Exception):
 def error_info(code: ErrorCode, message: str | None = None, retryable: bool = False) -> dict[str, Any]:
     return {
         "code": code.value,
-        "message": message or DEFAULT_ERROR_MESSAGES[code],
+        "message": redact_credentials(message or DEFAULT_ERROR_MESSAGES[code]),
         "retryable": retryable,
     }
 

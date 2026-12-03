@@ -9,7 +9,7 @@ export default defineConfig({
   base: '/static/',
   build: { outDir: '../app/static', emptyOutDir: true },
   server: {
-    proxy: Object.fromEntries(['/v1', '/health'].map((path) => [path, { target: backend }])),
+    proxy: Object.fromEntries(['/_ui', '/v1', '/health'].map((path) => [path, { target: backend }])),
   },
   test: {
     environment: 'jsdom',

@@ -114,6 +114,52 @@ def test_failed_producer_persists_error_and_releases_service(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('persist_failure', [False, True])
+def test_request_key_is_redacted_in_background_errors_and_logs(monkeypatch, caplog, persist_failure):
+    from pydantic import SecretStr
+    from app.business_store import business_store
+    from app.credential_redaction import model_credentials, redact_credentials
+    from app.observability import _error_payload
+
+    key = 'sk-private-background-request-key'
+    failures, audits = [], []
+    def fail_run(*args):
+        failures.append(args)
+        if persist_failure:
+            raise RuntimeError('failure while persisting error')
+
+    monkeypatch.setattr(business_store, 'fail_run', fail_run)
+
+    async def run():
+        class Service:
+            _run_guard = SimpleNamespace(run_id='run', thread_id='chat')
+
+            async def prepare_run(self, request): pass
+            async def initialize_stream(self, request): pass
+            async def finish_run(self): pass
+
+            async def run_stream(self, request):
+                yield 'run.started', {'run_id': 'run'}
+                error = ValueError(f'Model provider rejected {key}')
+                audits.append(_error_payload(error))
+                raise error
+
+        store = MemoryEvents()
+        manager = BackgroundRuns(store)
+        with model_credentials(SecretStr(key)):
+            await manager.submit(Service(), SimpleNamespace(user_id='alice'))
+            owner = manager.tasks['run']
+        assert redact_credentials(key) == key  # The submitting request is cleared.
+        await owner
+        assert key not in str(store.events)
+        if not persist_failure:
+            assert '[REDACTED]' in str(store.events)
+
+    asyncio.run(run())
+    assert key not in str(failures) + str(audits) + caplog.text
+    assert '[REDACTED]' in str(audits)
+
+
 def test_shutdown_drains_execution_before_closing_dependencies(monkeypatch):
     from app.business_store import business_store
     failures, cleanup = [], []

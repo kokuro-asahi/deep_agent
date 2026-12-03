@@ -113,12 +113,12 @@ class SubagentStore:
     def claim(self, worker_id: str) -> dict | None:
         with self.connection() as conn:
             conn.execute("""
-                UPDATE agent_subtasks s SET status='cancelled', progress='会话已重置或账号已停用',
+                UPDATE agent_subtasks s SET status='cancelled', progress='会话已失效',
                     completed_at=now(), updated_at=now()
                 WHERE status='pending' AND NOT EXISTS (
-                    SELECT 1 FROM agent_threads t JOIN app_users u ON u.user_id=t.user_id
+                    SELECT 1 FROM agent_threads t
                     WHERE t.user_id=s.user_id AND t.thread_id=s.thread_id
-                    AND t.context_version=s.context_version AND u.is_active)
+                    AND t.context_version=s.context_version)
             """)
             # Never replay interrupted work: tools may already have external effects.
             conn.execute("""
@@ -150,11 +150,11 @@ class SubagentStore:
                 WHERE status='pending' AND sandbox_worker_id=%s AND lease_until>now()
             """, (worker_id,))
             conn.execute("""
-                UPDATE agent_subtasks s SET status='cancelling', progress='会话已重置或账号已停用，正在停止', updated_at=now()
+                UPDATE agent_subtasks s SET status='cancelling', progress='会话已失效，正在停止', updated_at=now()
                 WHERE worker_id=%s AND status='running' AND NOT EXISTS (
-                    SELECT 1 FROM agent_threads t JOIN app_users u ON u.user_id=t.user_id
+                    SELECT 1 FROM agent_threads t
                     WHERE t.user_id=s.user_id AND t.thread_id=s.thread_id
-                    AND t.context_version=s.context_version AND u.is_active)
+                    AND t.context_version=s.context_version)
             """, (worker_id,))
             rows = conn.execute("""
                 UPDATE agent_subtasks SET lease_until=now()+interval '30 seconds'
@@ -191,15 +191,14 @@ class SubagentStore:
             row = conn.execute("""
                 SELECT s.task_id FROM agent_subtasks s
                 JOIN agent_threads t ON t.user_id=s.user_id AND t.thread_id=s.thread_id
-                JOIN app_users u ON u.user_id=s.user_id
                 WHERE s.task_id=%s AND s.user_id=%s AND s.thread_id=%s AND s.context_version=%s
                 AND s.parent_run_id=%s AND s.worker_id=%s AND s.sandbox_worker_id=%s
                 AND s.status='running' AND s.lease_until>now()
-                AND t.context_version=s.context_version AND u.is_active
+                AND t.context_version=s.context_version
             """, (scope["task_id"], scope["user_id"], scope["thread_id"], scope["context_version"],
                   scope["run_id"], scope["worker_id"], scope["worker_id"])).fetchone()
             if not row:
-                raise PermissionError("子任务已停止、上下文已失效或无权访问该沙箱")
+                raise PermissionError("子任务已停止、上下文已失效或沙箱范围不匹配")
 
     def stop_sandbox_parent(self, run_id: str, worker_id: str) -> None:
         with self.connection() as conn:

@@ -8,10 +8,11 @@ from app.agent import AgentClient
 from app.attachments import import_attachments, needs_import, stored_content
 from app.business_store import business_store
 from app.config import get_settings
-from app.document_parsing import is_pdf, parse_pdf_attachments, parsing_enabled
+from app.document_parsing import is_document, parse_document_attachments, parsing_enabled
 from app.errors import classify_run_error, preflight_image_downloads, raise_thread_not_found
 from app.model_messages import model_messages
 from app.model_guard import ModelDisclosureGuard
+from app.models import request_model_spec, request_thinking_options
 from app.observability import current_request_id, duration_ms, log_agent_event, run_context
 from app.runtime import runtime
 from app.schemas import (
@@ -36,6 +37,12 @@ class RunService:
 
     async def prepare_run(self, request: RunRequest):
         """Reserve the Session before an SSE response sends its headers."""
+        self.agent.model_spec = request_model_spec(request)
+        self.agent.model_id = request.model if self.agent.model_spec is None else None
+        self.model_guard.model_spec = self.agent.model_spec
+        self.model_guard.model_id = self.agent.model_id
+        self.agent.thinking_options = request_thinking_options(request)
+        self.model_guard.thinking_options = self.agent.thinking_options
         if self._run_guard is not None:
             return self._run_guard
         from app.run_guard import RunGuard
@@ -102,7 +109,7 @@ class RunService:
 
     async def prepare_documents(self, content, request, thread_id, sequence, active_skill_ids):
         settings = get_settings()
-        if not parsing_enabled(settings) or not any(is_pdf(block) for block in content):
+        if not parsing_enabled(settings) or not any(is_document(block) for block in content):
             return content
         from app.agent import join_thread
         from app.sandbox.backend import selected_skills_backend
@@ -112,15 +119,15 @@ class RunService:
                             self._run_guard.run_id, request.user_id, thread_id, sequence,
                             "user", stored_content(value), 0, input_summary=_content_summary(value))
 
-        await save(_pdf_status(content, "processing"))
+        await save(_document_status(content, "processing"))
         _, skill_files = selected_skills_backend(settings, tuple(active_skill_ids))
         try:
-            content = await join_thread(parse_pdf_attachments, settings, runtime.get_sandbox_manager(),
+            content = await join_thread(parse_document_attachments, settings, runtime.get_sandbox_manager(),
                                         self._run_guard.scope, content, skill_files)
         except Exception as exc:
             from app.errors import AppError
-            message = exc.message if isinstance(exc, AppError) else "PDF 解析失败，请重试"
-            await save(_pdf_status(content, "failed", message))
+            message = exc.message if isinstance(exc, AppError) else "文档解析失败，请重试"
+            await save(_document_status(content, "failed", message))
             raise
         await save(content)
         return content
@@ -424,19 +431,19 @@ class RunService:
                 if attachments:
                     yield "attachments.imported", {"run_id": run_id, "thread_id": thread_id,
                                                     "attachments": attachments}
-                if parsing_enabled(get_settings()) and any(is_pdf(block) for block in content):
+                if parsing_enabled(get_settings()) and any(is_document(block) for block in content):
                     yield "attachments.parsing", {"run_id": run_id, "thread_id": thread_id,
-                        "attachments": [b for b in _pdf_status(content, "processing") if is_pdf(b)]}
+                        "attachments": [b for b in _document_status(content, "processing") if is_document(b)]}
                     try:
                         content = await self.prepare_documents(content, request, thread_id, sequence, active_skill_ids)
                     except Exception as exc:
                         from app.errors import AppError
-                        message = exc.message if isinstance(exc, AppError) else "PDF 解析失败，请重试"
+                        message = exc.message if isinstance(exc, AppError) else "文档解析失败，请重试"
                         yield "attachments.parse_failed", {"run_id": run_id, "thread_id": thread_id,
-                            "attachments": [b for b in _pdf_status(content, "failed", message) if is_pdf(b)]}
+                            "attachments": [b for b in _document_status(content, "failed", message) if is_document(b)]}
                         raise
                     yield "attachments.parsed", {"run_id": run_id, "thread_id": thread_id,
-                        "attachments": [b for b in stored_content(content) if is_pdf(b)]}
+                        "attachments": [b for b in stored_content(content) if is_document(b)]}
                 await to_thread(preflight_image_downloads, content)
                 guard_result = await _model_guard_event(
                     self.model_guard.check,
@@ -668,9 +675,9 @@ class RunService:
         )
 
 
-def _pdf_status(content, status, error=None):
+def _document_status(content, status, error=None):
     return [{**block, "parsed_document": {"status": status, **({"error": error} if error else {})}}
-            if is_pdf(block) else block for block in stored_content(content)]
+            if is_document(block) else block for block in stored_content(content)]
 
 
 def _content(request: RunRequest) -> list[dict[str, Any]]:

@@ -17,6 +17,7 @@ from app.schemas import (
 )
 from app.services import RunService
 from app.memory_summaries import list_memory_summaries
+from app.thread_deletion import delete_thread
 
 router = APIRouter(prefix="/v1/threads", tags=["threads"])
 
@@ -54,6 +55,16 @@ async def messages(
     return await RunService().messages(require_own_user(user, user_id), thread_id, page, page_size)
 
 
+@router.delete("/{thread_id}", status_code=204, responses={
+    404: {"description": "会话不存在或不属于当前用户"},
+    409: {"description": "会话或后台子任务仍在执行"},
+})
+async def remove_thread(thread_id: str, user_id: str | None = Query(default=None, min_length=1),
+                        user: CurrentUser = Depends(get_current_user)):
+    await delete_thread(require_own_user(user, user_id), thread_id)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/{thread_id}/files")
 def workspace_files(
     thread_id: str,
@@ -73,11 +84,11 @@ async def memory_summaries(
     context_version: int | None = Query(default=None, ge=1),
     cursor: UUID | None = None,
     limit: int = Query(default=20, ge=1, le=100),
-    admin: CurrentUser = Depends(get_admin_user),
+    user: CurrentUser = Depends(get_current_user),
 ):
     response.headers["Cache-Control"] = "no-store"
     return await run_in_threadpool(
-        list_memory_summaries, admin.user_id, thread_id,
+        list_memory_summaries, user.user_id, thread_id,
         context_version=context_version, cursor=str(cursor) if cursor else None, limit=limit,
     )
 

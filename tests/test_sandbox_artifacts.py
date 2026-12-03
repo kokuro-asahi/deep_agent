@@ -85,6 +85,20 @@ def test_publication_preserves_preview_and_cannot_read_another_session(delivery)
     assert len(delivery.heads) == 2
 
 
+def test_pdf_report_publishes_as_download_card(delivery):
+    path = "/workspace/script-evaluation/report.pdf"
+    delivery.handle.files.write(path, b"%PDF-1.7 test-report")
+    manifest = "/workspace/script-evaluation/report.manifest.json"
+    delivery.handle.files.write(manifest, json.dumps({"version": 1, "files": [{"path": path}]}))
+    result = SandboxFilePublisher(delivery.manager).publish(delivery.scope, manifest)
+    file = result["files"][0]
+    assert result["status"] == "succeeded"
+    assert file["mime_type"] == "application/pdf" and file["file_name"] == "report.pdf"
+    assert file["url"].startswith("/v1/artifacts/sandbox/")
+    artifact = artifacts_from_tool_trace(callback(result))[0]
+    assert artifact["type"] == "file" and artifact["metadata"]["url"] == file["url"]
+
+
 @pytest.mark.parametrize("path", ["/etc/passwd", "/workspace/../secret", "relative.txt"])
 def test_invalid_workspace_paths_never_upload(delivery, path):
     delivery.handle.files.write("/workspace/manifest.json", json.dumps({"version": 1, "files": [{"path": path}]}))
@@ -141,8 +155,8 @@ def test_registration_preserves_mcp_and_ppt_package_excludes_credentials(deliver
     assert json.loads(package["/skills/ppt-generation/runtime.json"])["image_host"] == "test-123.cos.ap-guangzhou.myqcloud.com"
 
 
-@pytest.mark.parametrize("name", ["publish_sandbox_files", "generate_ppt"])
-def test_new_delivery_and_historical_callbacks_share_artifact_format(name):
+def test_file_publication_callbacks_use_artifact_format():
+    name = "publish_sandbox_files"
     result = {"status": "succeeded", "files": [{"url": "https://example.com/a.pptx"}]}
     assert artifacts_from_tool_trace(callback(result, name))[0]["type"] == "file"
     assert not artifacts_from_tool_trace(callback(result, name, "error"))

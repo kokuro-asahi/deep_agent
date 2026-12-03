@@ -1,4 +1,5 @@
 export const DEFAULT_AGENT_ROLE = 'general_assistant';
+export const CUSTOM_MODEL = '__custom_model__';
 export const EXAMPLE_PROMPT = '你是一个通用助手，帮助用户解答问题、整理资料、撰写内容和制定计划。回答清晰简洁，优先给出可用成果，并根据任务使用已启用的工具和技能。';
 export const ROLES = [
   ['general_assistant', '通用助手'], ['enterprise_policy_advisor', '企业规章制度顾问'],
@@ -20,6 +21,7 @@ const TOOL_PROGRESS = {
 const emptyPlan = () => ({ todos: [], status: '', label: '正在处理请求…' });
 const emptyAdmin = () => ({ open: false, loading: false, saving: false, users: [], total: 0,
   offset: 0, query: '', error: '', notice: '', revision: 0 });
+const emptyThreadDeletion = () => ({ threadId: '', title: '', deleting: false, error: '' });
 const emptyWorkspaceFiles = (open = false) => ({ open, path: '/workspace', entries: [], loading: false,
   error: '', enabled: true, initialized: false, loaded: false, nextCursor: null, refreshVersion: 0 });
 const emptyFilePreview = () => ({ path: '', name: '', loading: false, error: '', data: null });
@@ -55,7 +57,11 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     user: null, checking: true, loginBusy: false, loginError: '', loggingOut: false,
     busy: false, status: 'signed_out', threadId: '', agentRole: DEFAULT_AGENT_ROLE,
     agentPrompt: '', runId: '-', skills: [], selectedSkills: [], skillsError: '',
+    models: [], selectedModel: '', modelsLoading: false, modelsError: '',
+    customModel: '', modelBaseUrl: '', modelApiKey: '', modelError: '',
+    thinkingMode: 'default', thinkingFormat: 'enable_thinking',
     threads: [], threadsError: '', messages: [], plan: emptyPlan(),
+    threadDeletion: emptyThreadDeletion(),
     subtasks: [], subtaskError: '', subagentTypes: [], subagentsEnabled: false,
     workspaceFiles: emptyWorkspaceFiles(),
     filePreview: emptyFilePreview(),
@@ -120,7 +126,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     updateAttachment(id, { status: 'uploading', error: '', content: null });
     const body = new FormData(); body.append('file', entry.file);
     try {
-      const data = await json('/v1/attachments', { method: 'POST', body, signal: entry.controller.signal });
+      const data = await json('/_ui/v1/attachments', { method: 'POST', body, signal: entry.controller.signal });
       if (revision !== uploadRevision || !uploadFiles.has(id)) return;
       if (!['image', 'file'].includes(data.type) || !data.url || !data.source_file_id)
         throw new Error('上传响应缺少文件信息，请重试');
@@ -174,6 +180,10 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       loginError: message, status: 'signed_out', agentPrompt: '', skills: [], selectedSkills: [],
       skillsError: '', threads: [], threadsError: '', settingsOpen: false, imageOpen: false, admin: emptyAdmin(),
       subagentTypes: [], subagentsEnabled: false });
+    set({ threadDeletion: emptyThreadDeletion() });
+    set({ models: [], selectedModel: '', modelsLoading: false, modelsError: '',
+      customModel: '', modelBaseUrl: '', modelApiKey: '', modelError: '',
+      thinkingMode: 'default', thinkingFormat: 'enable_thinking' });
   }
   async function request(path, options = {}, { allow401 = false } = {}) {
     const version = authVersion;
@@ -200,10 +210,29 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   }
   async function json(path, options, settings) { return readJson(await request(path, options, settings)); }
   const post = (body, method = 'POST') => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  async function loadModels() {
+    if (!state.user || state.loggingOut || state.modelsLoading) return;
+    const version = authVersion;
+    set({ modelsLoading: true, modelsError: '' });
+    try {
+      const data = await json('/_ui/v1/models');
+      if (!Array.isArray(data.models) || !data.models.length
+        || data.models.some((model) => typeof model.id !== 'string' || !model.id)
+        || !data.models.some((model) => model.id === data.default_model))
+        throw new Error('模型列表为空或格式不正确');
+      set({ models: data.models, selectedModel: state.selectedModel === CUSTOM_MODEL || data.models.some((model) => model.id === state.selectedModel)
+        ? state.selectedModel : data.default_model });
+    } catch (error) {
+      if (version === authVersion && error.name !== 'AbortError')
+        set({ modelsError: `模型列表加载失败：${errorMessage(error)}` });
+    } finally {
+      if (version === authVersion) set({ modelsLoading: false });
+    }
+  }
   async function loadSkills() {
     const version = authVersion;
     try {
-      const data = await json('/v1/skills');
+      const data = await json('/_ui/v1/skills');
       const skills = data.skills || [];
       set({ skills, skillsError: '', selectedSkills: skills.filter((skill) => skill.enabled_by_default).map((skill) => skill.id) });
     } catch (error) {
@@ -214,16 +243,44 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     if (!state.user || state.loggingOut) return;
     const version = authVersion, listVersion = ++threadVersion;
     try {
-      const data = await json('/v1/threads/mine');
+      const data = await json('/_ui/v1/threads/mine');
       if (listVersion === threadVersion) set({ threads: data.threads || [], threadsError: '' });
     } catch (error) {
       if (version === authVersion && listVersion === threadVersion && error.name !== 'AbortError')
         set({ threads: [], threadsError: '对话历史加载失败' });
     }
   }
+  function requestThreadDeletion(thread) {
+    if (!state.user || state.loggingOut || state.threadDeletion.deleting
+      || !state.threads.some((item) => item.thread_id === thread.thread_id)
+      || (state.busy && state.threadId === thread.thread_id)) return;
+    set({ settingsOpen: false, threadDeletion: { threadId: thread.thread_id,
+      title: thread.title || '新的 Agent 对话', deleting: false, error: '' } });
+  }
+  function closeThreadDeletion() {
+    if (!state.threadDeletion.deleting) set({ threadDeletion: emptyThreadDeletion() });
+  }
+  async function deleteThread() {
+    const target = state.threadDeletion.threadId;
+    if (!state.user || state.loggingOut || !target || state.threadDeletion.deleting) return;
+    const version = authVersion;
+    set({ threadDeletion: { ...state.threadDeletion, deleting: true, error: '' } });
+    try {
+      try { await json(`/_ui/v1/threads/${encodeURIComponent(target)}`, { method: 'DELETE' }); }
+      catch (error) { if (error.status !== 404) throw error; } // Already removed in another tab.
+      validAuth(version);
+      threadVersion += 1; // Discard list refreshes that began before deletion committed.
+      if (state.threadId === target) { resetConversation(); set({ selectedSkills: [] }); }
+      set({ threads: state.threads.filter((thread) => thread.thread_id !== target),
+        threadsError: '', threadDeletion: emptyThreadDeletion() });
+    } catch (error) {
+      if (version === authVersion && error.name !== 'AbortError')
+        set({ threadDeletion: { ...state.threadDeletion, deleting: false, error: errorMessage(error) } });
+    }
+  }
   async function loadSubagents() {
     try {
-      const data = await json('/v1/subagents');
+      const data = await json('/_ui/v1/subagents');
       set({ subagentTypes: data.agents || [], subagentsEnabled: data.enabled === true });
     } catch (error) {
       if (error.name !== 'AbortError') set({ subtaskError: `子 agent 配置加载失败：${errorMessage(error)}` });
@@ -233,7 +290,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     if (!state.user || !state.threadId || state.loggingOut) return;
     const threadId = state.threadId, view = viewVersion, revision = ++subtaskRevision;
     try {
-      const data = await json(`/v1/threads/${encodeURIComponent(threadId)}/subtasks`);
+      const data = await json(`/_ui/v1/threads/${encodeURIComponent(threadId)}/subtasks`);
       if (view === viewVersion && revision === subtaskRevision && threadId === state.threadId)
         set({ subtasks: data.tasks || [], subtaskError: '' });
     } catch (error) {
@@ -259,7 +316,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     set({ filePreview: { path, name: path.split('/').pop(), loading: true, error: '', data: null } });
     try {
       const params = new URLSearchParams({ path });
-      const data = await json(`/v1/threads/${encodeURIComponent(threadId)}/files/preview?${params}`);
+      const data = await json(`/_ui/v1/threads/${encodeURIComponent(threadId)}/files/preview?${params}`);
       if (current()) set({ filePreview: { ...state.filePreview, data, loading: false } });
     } catch (error) {
       if (current() && error.name !== 'AbortError')
@@ -267,25 +324,25 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     }
   }
   function setSummaryHistoryOpen(open) {
-    if (!state.user?.is_admin || state.loggingOut) return;
+    if (!state.user || state.loggingOut) return;
     if (!open) summaryRevision += 1;
     set({ summaryHistory: { ...state.summaryHistory, open, loading: false } });
   }
   async function loadSummaryHistory(contextVersion = state.summaryHistory.contextVersion, append = false) {
-    if (!state.user?.is_admin || !state.threadId || state.loggingOut) return;
+    if (!state.user || !state.threadId || state.loggingOut) return;
     const threadId = state.threadId, version = authVersion, history = state.summaryHistory;
     const cursor = append && history.contextVersion === contextVersion ? history.nextCursor : null;
     if (append && !cursor) return;
     const revision = ++summaryRevision;
     const current = () => revision === summaryRevision && version === authVersion
-      && threadId === state.threadId && state.user?.is_admin && !state.loggingOut;
+      && threadId === state.threadId && !!state.user && !state.loggingOut;
     set({ summaryHistory: { ...history, contextVersion, loading: true, error: '',
       ...(contextVersion !== history.contextVersion ? { entries: [], loaded: false, nextCursor: null } : {}) } });
     try {
       const params = new URLSearchParams();
       if (contextVersion) params.set('context_version', contextVersion);
       if (cursor) params.set('cursor', cursor);
-      const data = await json(`/v1/threads/${encodeURIComponent(threadId)}/summaries?${params}`);
+      const data = await json(`/_ui/v1/threads/${encodeURIComponent(threadId)}/summaries?${params}`);
       if (!current()) return;
       const entries = cursor ? [...new Map([...state.summaryHistory.entries, ...(data.summaries || [])]
         .map((entry) => [entry.checkpoint_id, entry])).values()] : data.summaries || [];
@@ -313,7 +370,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     try {
       const params = new URLSearchParams({ path });
       if (cursor) params.set('cursor', cursor);
-      const data = await json(`/v1/threads/${encodeURIComponent(threadId)}/files?${params}`);
+      const data = await json(`/_ui/v1/threads/${encodeURIComponent(threadId)}/files?${params}`);
       if (!current()) return;
       const incoming = data.entries || [];
       const entries = cursor ? [...new Map([...state.workspaceFiles.entries, ...incoming]
@@ -341,12 +398,12 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     authVersion += 1;
     resetConversation();
     set({ user, checking: false, loginBusy: false, loginError: '', loggingOut: false, status: 'ready' });
-    await Promise.all([loadSkills(), loadThreads(), checkHealth(), loadSubagents()]);
+    await Promise.all([loadSkills(), loadModels(), loadThreads(), checkHealth(), loadSubagents()]);
   }
   async function start() {
     const version = authVersion;
     try {
-      const user = await json('/v1/auth/me');
+      const user = await json('/_ui/v1/auth/me');
       await enterWorkspace(user);
     } catch (error) {
       if (version === authVersion && error.name !== 'AbortError') requireLogin('暂时无法检查登录状态，请重新登录或稍后重试。');
@@ -357,7 +414,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     const version = authVersion;
     set({ loginBusy: true, loginError: '' });
     try {
-      const data = await json('/v1/auth/login', post({ username: username.trim(), password }), { allow401: true });
+      const data = await json('/_ui/v1/auth/login', post({ username: username.trim(), password }), { allow401: true });
       await enterWorkspace(data.user);
     } catch (error) {
       if (version === authVersion && error.name !== 'AbortError') set({ loginBusy: false, loginError: errorMessage(error) });
@@ -368,7 +425,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     const version = authVersion;
     set({ loggingOut: true });
     resetConversation();
-    try { await json('/v1/auth/logout', { method: 'POST' }); requireLogin(); }
+    try { await json('/_ui/v1/auth/logout', { method: 'POST' }); requireLogin(); }
     catch (error) {
       if (version === authVersion && error.name !== 'AbortError') append({ role: 'error', text: `退出失败：${errorMessage(error)}` });
     } finally { if (version === authVersion) set({ loggingOut: false }); }
@@ -414,15 +471,18 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       applyRunMeta(data);
     } else if (['attachments.imported', 'attachments.parsing', 'attachments.parsed', 'attachments.parse_failed'].includes(event)) {
       const imported = data.attachments || [];
+      const documentLabel = imported.length && imported.every((item) =>
+        item.mime_type === 'application/pdf' || /\.pdf$/i.test(item.file_name || '')) ? 'PDF' : '文档';
+      const documentStatusLabel = documentLabel === 'PDF' ? 'PDF ' : documentLabel;
       set({ messages: state.messages.map((message) => message.id === activeUserMessageId
         ? { ...message, artifacts: (message.artifacts || []).map((block) => imported.find((item) =>
           (block.source_file_id && item.source_file_id === block.source_file_id)
           || (block.attachment_id && item.attachment_id === block.attachment_id)
           || (!block.source_file_id && !block.attachment_id && item.file_name === block.file_name
             && item.size_bytes === block.size_bytes)) || block) } : message),
-        plan: { ...state.plan, label: event === 'attachments.parsing' ? '正在解析 PDF…'
-          : event === 'attachments.parse_failed' ? 'PDF 解析失败'
-          : event === 'attachments.parsed' ? 'PDF 已解析，正在处理…' : '附件已就绪，正在处理…' } });
+        plan: { ...state.plan, label: event === 'attachments.parsing' ? `正在解析${documentLabel === 'PDF' ? ' PDF' : '文档'}…`
+          : event === 'attachments.parse_failed' ? `${documentStatusLabel}解析失败`
+          : event === 'attachments.parsed' ? `${documentStatusLabel}已解析，正在处理…` : '附件已就绪，正在处理…' } });
     } else if (event === 'plan.updated') {
       if (data.thread_id && data.thread_id !== state.threadId) return;
       setPlan(data.todos, 'running');
@@ -435,7 +495,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       const status = { started: 'running', completed: 'completed', failed: 'failed' }[event.split('.').pop()];
       if (!status) return;
       toolProgress(data, status);
-      if (event === 'tool.call.started' && ['generate_ppt', 'publish_sandbox_files'].includes(data.tool_type)) suppressText = false;
+      if (event === 'tool.call.started' && data.tool_type === 'publish_sandbox_files') suppressText = false;
       if (data.tool_type === 'write_todos') return;
       const key = data.tool_call_id || data.tool_type || 'unknown_tool';
       const previous = state.messages.find((message) => message.toolKey === key);
@@ -480,7 +540,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   }
   async function runStream(subscription, view) {
     let result;
-    try { result = await request(`/v1/runs/${encodeURIComponent(subscription.runId)}/events?after=${subscription.cursor}`,
+    try { result = await request(`/_ui/v1/runs/${encodeURIComponent(subscription.runId)}/events?after=${subscription.cursor}`,
       { signal: subscription.signal }); }
     catch (error) {
       if (error.name === 'TypeError') throw new Error('无法连接服务，请检查网络后重试。', { cause: error });
@@ -533,7 +593,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
         if (subscription.snapshot) {
           // Restores saved artifacts and full text after a restart or terminal
           // snapshot, without appending a second copy of partially seen output.
-          const data = await json(`/v1/threads/${encodeURIComponent(state.threadId)}/messages?page=1&page_size=100`);
+          const data = await json(`/_ui/v1/threads/${encodeURIComponent(state.threadId)}/messages?page=1&page_size=100`);
           if (view !== viewVersion) return;
           const messages = historyMessages(data);
           set({ messages });
@@ -580,6 +640,22 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       append({ role: 'error', text: '新会话使用 custom prompt 时，需要填写 Agent Prompt' }); return;
     }
     const body = { thread_id: state.threadId.trim() || null, stream: true, content: [] };
+    if (state.selectedModel === CUSTOM_MODEL) {
+      const model = state.customModel.trim(), base_url = state.modelBaseUrl.trim(), api_key = state.modelApiKey.trim();
+      if (!model || !base_url || !api_key) {
+        set({ modelError: '请填写模型 ID、API 基础地址和真实 API Key。' }); return;
+      }
+      let url;
+      try { url = new URL(base_url); } catch { /* Report an actionable error below. */ }
+      if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+        set({ modelError: '请填写有效的 HTTP(S) API 基础地址，不要包含 Key 或查询参数。' }); return;
+      }
+      Object.assign(body, { model, base_url, api_key });
+    } else if (state.selectedModel) body.model = state.selectedModel;
+    if (state.thinkingMode !== 'default') {
+      body.enable_thinking = state.thinkingMode === 'enabled';
+      if (state.thinkingFormat === 'chat_template_kwargs') body.thinking_parameter = 'chat_template_kwargs';
+    }
     if (text) body.content.push({ type: 'text', text });
     if (imageUrl) body.content.push({ type: 'image', url: imageUrl, mime_type: 'image/png', file_name: imageUrl.split('/').pop() || 'image.png' });
     const attachments = state.attachments.map((item) => item.content);
@@ -590,7 +666,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       body.active_skill_ids = [...state.selectedSkills];
     }
     const view = ++viewVersion;
-    set({ runId: '-', streamError: '' });
+    set({ runId: '-', streamError: '', modelError: '' });
     finishAssistant(); suppressText = false; progressTools.clear();
     activeUserMessageId = append({ role: 'user', text: [text, imageUrl && `[image] ${imageUrl}`].filter(Boolean).join('\n'),
       artifacts: attachments });
@@ -599,7 +675,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     controller = new AbortController();
     try {
       let result;
-      try { result = await request('/v1/runs', { ...post(body), signal: controller.signal }); }
+      try { result = await request('/_ui/v1/runs', { ...post(body), signal: controller.signal }); }
       catch (error) {
         if (error.name === 'TypeError') throw new Error('无法连接服务，请重新打开对话确认任务是否已提交。', { cause: error });
         throw error;
@@ -643,7 +719,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       subtasks: [], subtaskError: '', workspaceFiles: emptyWorkspaceFiles(state.workspaceFiles.open), filePreview: emptyFilePreview(),
       summaryHistory: emptySummaryHistory(state.summaryHistory.open) });
     try {
-      const data = await json(`/v1/threads/${encodeURIComponent(thread.thread_id)}/messages?page=1&page_size=100`);
+      const data = await json(`/_ui/v1/threads/${encodeURIComponent(thread.thread_id)}/messages?page=1&page_size=100`);
       if (view !== viewVersion) return;
       const messages = historyMessages(data, data.active_run_id);
       set({ messages, status: data.run_status || 'idle', busy: !!data.active_run_id,
@@ -672,7 +748,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     setAdmin({ loading: true, error: '', offset, query });
     try {
       const params = new URLSearchParams({ q: query, limit: '20', offset: String(offset) });
-      const data = await json(`/v1/admin/users?${params}`);
+      const data = await json(`/_ui/v1/admin/users?${params}`);
       if (requestVersion === accountVersion && state.admin.open) setAdmin({ users: data.users || [], total: data.total || 0 });
     } catch (error) {
       if (version === authVersion && requestVersion === accountVersion && state.admin.open && error.name !== 'AbortError') {
@@ -685,12 +761,11 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     const version = authVersion, dialogVersion = accountVersion;
     setAdmin({ saving: true, error: '', notice: '' });
     try {
-      const account = await json(userId ? `/v1/admin/users/${encodeURIComponent(userId)}` : '/v1/admin/users', post(values, userId ? 'PATCH' : 'POST'));
+      const account = await json(userId ? `/_ui/v1/admin/users/${encodeURIComponent(userId)}` : '/_ui/v1/admin/users', post(values, userId ? 'PATCH' : 'POST'));
       if (version !== authVersion || !state.admin.open || dialogVersion !== accountVersion) return;
       if (account.user_id === state.user.user_id) {
         if (values.password) { requireLogin('密码已更新，请使用新密码重新登录。'); return; }
         set({ user: { user_id: account.user_id, username: account.username, access_level: account.access_level, is_admin: account.is_admin } });
-        if (!account.is_admin) { summaryRevision += 1; set({ summaryHistory: emptySummaryHistory() }); }
       }
       setAdmin({ saving: false, notice: userId ? '账号已更新。' : '账号已创建。', revision: state.admin.revision + 1 });
       await loadAccounts(0, '');
@@ -701,14 +776,25 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   return {
     getSnapshot: () => state,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    start, login, logout, send, openThread, loadThreads, loadAccounts, saveAccount,
+    start, login, logout, send, openThread, loadThreads, loadModels, loadAccounts, saveAccount,
+    requestThreadDeletion, closeThreadDeletion, deleteThread,
     addFiles, removeAttachment, retryAttachment: uploadAttachment,
     refreshSubtasks, loadWorkspaceFiles, setWorkspaceFilesOpen, openWorkspaceFile, closeWorkspaceFile, loadSummaryHistory, setSummaryHistoryOpen,
     newThread() { if (state.user && !state.loggingOut) { resetConversation(); set({ selectedSkills: [] }); } },
     configure(patch) {
       const allowed = ['prompt', 'imageUrl', 'imageOpen', 'settingsOpen'];
-      if (state.user && !state.loggingOut && !state.busy) allowed.push('threadId', 'agentRole', 'agentPrompt', 'selectedSkills');
+      if (state.user && !state.loggingOut && !state.busy) allowed.push('threadId', 'agentRole', 'agentPrompt', 'selectedSkills', 'selectedModel', 'customModel', 'modelBaseUrl', 'modelApiKey', 'thinkingMode', 'thinkingFormat');
       const values = Object.fromEntries(Object.entries(patch).filter(([key]) => allowed.includes(key)));
+      if ('selectedModel' in values && values.selectedModel !== CUSTOM_MODEL && !state.models.some((model) => model.id === values.selectedModel))
+        delete values.selectedModel;
+      for (const key of ['customModel', 'modelBaseUrl', 'modelApiKey'])
+        if (key in values && typeof values[key] !== 'string') delete values[key];
+      const thinkingValues = { thinkingMode: ['default', 'enabled', 'disabled'],
+        thinkingFormat: ['enable_thinking', 'chat_template_kwargs'] };
+      for (const [key, valid] of Object.entries(thinkingValues))
+        if (key in values && !valid.includes(values[key])) delete values[key];
+      if (['selectedModel', 'customModel', 'modelBaseUrl', 'modelApiKey'].some((key) => key in values))
+        values.modelError = '';
       if ('threadId' in values && values.threadId !== state.threadId) {
         clearAttachments();
         fileRevision += 1;

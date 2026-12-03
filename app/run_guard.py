@@ -15,7 +15,7 @@ import psycopg
 from fastapi import HTTPException
 from psycopg.rows import dict_row
 
-from app.errors import AppError, ErrorCode, error_info
+from app.errors import AppError, ErrorCode, error_info, raise_thread_not_found
 
 
 logger = logging.getLogger(__name__)
@@ -62,6 +62,10 @@ class RunGuard:
             row = self.conn.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 731420)) AS acquired", (key,)).fetchone()
             if not row["acquired"]:
                 raise HTTPException(409, detail={"error": error_info(ErrorCode.SESSION_BUSY)})
+            # A delete can win admission after the service's initial thread read.
+            if not self.conn.execute("SELECT 1 FROM agent_threads WHERE user_id=%s AND thread_id=%s",
+                                     (self.user_id, self.thread_id)).fetchone():
+                raise_thread_not_found()
             previous = self.conn.execute("SELECT run_id FROM agent_session_runs WHERE user_id=%s AND thread_id=%s",
                                          (self.user_id, self.thread_id)).fetchone()
             self.interrupted_run_id = previous["run_id"] if previous else None

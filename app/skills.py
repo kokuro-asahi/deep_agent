@@ -39,7 +39,11 @@ class SkillRegistry:
                 raise ValueError("Skill directory must be inside AGENT_FILESYSTEM_ROOT") from exc
             if not source.is_dir():
                 continue
-            for skill_file in source.rglob("SKILL.md"):
+            # Only package entrypoints are selectable. Nested SKILL.md files
+            # are internal modules shipped with their parent skill package.
+            for skill_file in source.glob("*/SKILL.md"):
+                if skill_file.parent.name.startswith("."):
+                    continue
                 definition = self._parse(skill_file, root)
                 if definition.id in skills:
                     raise RuntimeError(f"Duplicate skill id: {definition.id}")
@@ -64,11 +68,17 @@ class SkillRegistry:
         description = metadata.get("description")
         if not isinstance(name, str) or not name.strip() or not isinstance(description, str) or not description.strip():
             raise ValueError(f"Skill name and description are required: {skill_file}")
+        ui_metadata = metadata.get("metadata") or {}
+        if not isinstance(ui_metadata, dict):
+            raise ValueError(f"Skill metadata must be a mapping: {skill_file}")
+        display_name = ui_metadata.get("display_name", name)
+        if not isinstance(display_name, str) or not display_name.strip():
+            raise ValueError(f"Skill display name must be a nonempty string: {skill_file}")
         directory = skill_file.parent.resolve()
         virtual_path = "/" + directory.relative_to(root).as_posix().strip("/") + "/"
         return SkillDefinition(
             id=name.strip(),
-            name=name.strip(),
+            name=display_name.strip(),
             description=description.strip(),
             path=virtual_path,
         )

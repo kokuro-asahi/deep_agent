@@ -226,7 +226,7 @@ def import_attachments(settings, manager, scope, content, skill_files=()):
                 item = dict(type="image" if is_image else "file", file_name=name, mime_type=mime,
                             size_bytes=size, sha256=sha, path=path, object_key=key,
                             attachment_id="att_" + sha,
-                            url=f"/v1/threads/{quote(scope['thread_id'], safe='')}/files/content?path={quote(path, safe='')}")
+                            url=f"/v1/threads/{quote(scope['thread_id'], safe='')}/files/content?user_id={quote(scope['user_id'], safe='')}&path={quote(path, safe='')}")
                 if not is_image:
                     item["url"] += "&download=true"
                 if block.get("source_file_id"):

@@ -1,4 +1,4 @@
-"""Locate mounted COS objects and issue durable, authenticated artifact links."""
+"""Locate mounted COS objects and issue durable, integrity-checked artifact links."""
 
 import base64
 import hashlib
@@ -51,8 +51,8 @@ def _signature(settings, payload):
 
 
 def artifact_url(settings, scope, *, bucket, region, key, name, mime_type, size, etag, preview=False, inline=False):
-    # These descriptors are signed AND require a matching authenticated user.
-    # Unlike presigned COS URLs they survive normal signature expiry in history.
+    # Sign object descriptors so clients cannot replace their storage targets.
+    # The bundled workspace adds its own login check on its separate URL prefix.
     descriptor = dict(user_id=scope["user_id"], thread_id=scope["thread_id"], bucket=bucket,
                       region=region, key=key, file_name=name, mime_type=mime_type,
                       size_bytes=size, etag=etag, preview=preview)

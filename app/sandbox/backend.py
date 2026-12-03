@@ -71,6 +71,7 @@ def selected_skills_backend(settings, active_skill_ids):
     definitions = {skill.id: skill for skill in SkillRegistry(settings).list()}
     routes, files = {}, []
     total = 0
+    max_bytes = getattr(settings, "sandbox_skills_max_bytes", 64 * 1024 * 1024)
     for skill_id in active_skill_ids:
         if PurePosixPath(skill_id).name != skill_id or skill_id in {".", "..", ""}:
             raise ValueError("Skill name must be a safe directory name")
@@ -84,8 +85,10 @@ def selected_skills_backend(settings, active_skill_ids):
             if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
                 continue
             total += path.stat().st_size
-            if total > 10 * 1024 * 1024:
-                raise ValueError("Selected skill packages exceed the 10 MiB sandbox upload limit")
+            if total > max_bytes:
+                raise ValueError(
+                    f"Selected skill packages exceed SANDBOX_SKILLS_MAX_BYTES ({max_bytes} bytes)"
+                )
             content = path.read_bytes()
             files.append((f"/skills/{skill_id}/{path.relative_to(source).as_posix()}", content))
         if skill_id == "ppt-generation":
@@ -211,6 +214,8 @@ def _workspace_path(path):
 SANDBOX_PROMPT = """
 主 Agent 的 execute、工作文件操作在独立 AGS 沙箱运行，默认工作目录 /workspace。
 需要跨 Run 或实例重建保留的脚本、输入和输出必须写到 /workspace；该目录挂载 Session 专属 COS。
+在 /workspace 复制文件时只复制内容（如 shutil.copyfile），不复制权限或时间戳；
+本挂载已出现 chmod 不支持的错误，shutil.copy/copy2 可能在内容写入后仍报失败。
 用 execute 执行 Python（如 python /workspace/task.py）和 /skills 下的独立脚本；
 每条 execute 使用新的 Shell 进程，内存变量和 shell 环境不会自动跨调用保留。
 /skills 为当前会话选中的只读技能；/state 是框架虚拟文件路径，只能通过文件工具读取，Shell 无法访问。

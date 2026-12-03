@@ -5,9 +5,9 @@ import { deferred, jsonResponse, makeWorkspace, sse, streamResponse, user } from
 describe('cookie sessions and privacy', () => {
   it('checks authentication before requesting any protected data', async () => {
     const me = deferred();
-    const app = makeWorkspace({ routes: { '/v1/auth/me': () => me.promise } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/auth/me': () => me.promise } });
     const started = app.workspace.start();
-    expect(app.fetchImpl.mock.calls.map(([path]) => path)).toEqual(['/v1/auth/me']);
+    expect(app.fetchImpl.mock.calls.map(([path]) => path)).toEqual(['/_ui/v1/auth/me']);
     me.resolve(jsonResponse({}, 401)); await started;
     expect(app.state().user).toBeNull(); expect(app.state().checking).toBe(false);
     expect(app.fetchImpl).toHaveBeenCalledTimes(1);
@@ -16,29 +16,29 @@ describe('cookie sessions and privacy', () => {
     const app = makeWorkspace(); await app.workspace.start();
     expect(app.state().user).toEqual(user);
     expect(app.state().agentRole).toBe('general_assistant'); expect(app.state().selectedSkills).toEqual([]);
-    const [, options] = app.fetchImpl.mock.calls.find(([path]) => path === '/v1/threads/mine');
+    const [, options] = app.fetchImpl.mock.calls.find(([path]) => path === '/_ui/v1/threads/mine');
     expect(options.credentials).toBe('same-origin'); expect(options.cache).toBe('no-store');
     expect(app.fetchImpl.mock.calls.some(([path]) => path.includes('user_id'))).toBe(false);
   });
   it('logs in with a cookie and never stores the returned access token', async () => {
     const app = makeWorkspace({ currentUser: null }); await app.workspace.start();
     await app.workspace.login(' alice ', 'secret');
-    const [, options] = app.fetchImpl.mock.calls.find(([path]) => path === '/v1/auth/login');
+    const [, options] = app.fetchImpl.mock.calls.find(([path]) => path === '/_ui/v1/auth/login');
     expect(JSON.parse(options.body)).toEqual({ username: 'alice', password: 'secret' });
     expect(options.credentials).toBe('same-origin'); expect(app.state().user).toEqual(user);
     expect(JSON.stringify(app.state())).not.toContain('secret');
   });
   it('keeps an invalid login on the login form', async () => {
     const app = makeWorkspace({ currentUser: null, routes: {
-      '/v1/auth/login': () => jsonResponse({ error: { message: '账号或密码错误' } }, 401),
+      '/_ui/v1/auth/login': () => jsonResponse({ error: { message: '账号或密码错误' } }, 401),
     } });
     await app.workspace.start(); await app.workspace.login('alice', 'wrong');
     expect(app.state().loginError).toBe('账号或密码错误'); expect(app.state().loginBusy).toBe(false);
-    expect(app.fetchImpl.mock.calls.some(([path]) => path === '/v1/threads/mine')).toBe(false);
+    expect(app.fetchImpl.mock.calls.some(([path]) => path === '/_ui/v1/threads/mine')).toBe(false);
   });
   it('logs out, aborts an active run and clears private state', async () => {
     const output = streamResponse(); let signal;
-    const app = makeWorkspace({ routes: { '/v1/runs': (_, options) => { signal = options.signal; return output.response; } } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/runs': (_, options) => { signal = options.signal; return output.response; } } });
     await app.workspace.start(); app.workspace.configure({ prompt: 'private', agentPrompt: 'private instructions' });
     const running = app.workspace.send(); await vi.waitFor(() => expect(signal).toBeDefined());
     await app.workspace.logout();
@@ -48,14 +48,14 @@ describe('cookie sessions and privacy', () => {
     expect(app.state().messages).toEqual([]);
   });
   it('keeps the session usable when logout fails', async () => {
-    const app = makeWorkspace({ routes: { '/v1/auth/logout': () => jsonResponse({ error: { message: 'try again' } }, 503) } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/auth/logout': () => jsonResponse({ error: { message: 'try again' } }, 503) } });
     await app.workspace.start(); await app.workspace.logout();
     expect(app.state().user).toEqual(user); expect(app.state().loggingOut).toBe(false);
     expect(app.state().messages.at(-1).text).toContain('退出失败');
   });
   it.each([200, 401])('discards a late response from the previous session (HTTP %s)', async (status) => {
     const pending = deferred(); let calls = 0;
-    const app = makeWorkspace({ routes: { '/v1/threads/mine': () => ++calls === 1 ? pending.promise : jsonResponse({ threads: [] }) } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/threads/mine': () => ++calls === 1 ? pending.promise : jsonResponse({ threads: [] }) } });
     const started = app.workspace.start();
     await vi.waitFor(() => expect(calls).toBe(1));
     await app.workspace.logout(); await app.workspace.login('alice', 'new-secret');
@@ -64,14 +64,14 @@ describe('cookie sessions and privacy', () => {
   });
   it('rejects a response body that finishes after logout', async () => {
     const pending = deferred();
-    const app = makeWorkspace({ routes: { '/v1/threads/mine': () => ({ ok: true, status: 200, text: () => pending.promise }) } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/threads/mine': () => ({ ok: true, status: 200, text: () => pending.promise }) } });
     const started = app.workspace.start(); await vi.waitFor(() => expect(app.state().user).toEqual(user));
     await app.workspace.logout(); pending.resolve(JSON.stringify({ threads: [{ title: 'private' }] })); await started;
     expect(app.state().threads).toEqual([]);
   });
   it('clears private data on an expired session', async () => {
     let expired = false;
-    const app = makeWorkspace({ routes: { '/v1/threads/mine': () => jsonResponse({}, expired ? 401 : 200) } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/threads/mine': () => jsonResponse({}, expired ? 401 : 200) } });
     await app.workspace.start(); app.workspace.configure({ prompt: 'private', selectedSkills: ['ppt-generation'] });
     app.workspace.openAdmin(); expired = true; await app.workspace.loadThreads();
     expect(app.state()).toMatchObject({ user: null, prompt: '', selectedSkills: [], messages: [], threads: [] });
@@ -82,7 +82,7 @@ describe('cookie sessions and privacy', () => {
 describe('streaming conversations', () => {
   async function begin() {
     const output = streamResponse();
-    const app = makeWorkspace({ routes: { '/v1/runs': () => output.response } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/runs': () => output.response } });
     await app.workspace.start(); app.workspace.configure({ prompt: 'question' });
     const running = app.workspace.send();
     await vi.waitFor(() => expect(app.state().busy).toBe(true));
@@ -111,7 +111,7 @@ describe('streaming conversations', () => {
     const data = sse('message.delta', { text: '你好' }).replaceAll('\n', '\r\n')
       + 'event: run.completed\r\ndata: {\r\ndata: "status": "completed"\r\ndata: }';
     const bytes = new TextEncoder().encode(data);
-    const app = makeWorkspace({ routes: { '/v1/runs': () => new Response(new ReadableStream({ start(controller) {
+    const app = makeWorkspace({ routes: { '/_ui/v1/runs': () => new Response(new ReadableStream({ start(controller) {
       for (const byte of bytes) controller.enqueue(new Uint8Array([byte])); controller.close();
     } })) } });
     await app.workspace.start(); app.workspace.configure({ prompt: 'hello' }); await app.workspace.send();
@@ -136,7 +136,7 @@ describe('streaming conversations', () => {
   });
   it('suppresses duplicate image delivery text and restores narration for PPT generation', async () => {
     const app = await begin(); app.output.push(sse('artifact.created', { artifact: { type: 'image', metadata: { url: 'https://example.com/image.png' } } })
-      + sse('message.delta', { text: 'duplicate' }) + sse('tool.call.started', { tool_type: 'generate_ppt', tool_call_id: 'ppt' })
+      + sse('message.delta', { text: 'duplicate' }) + sse('tool.call.started', { tool_type: 'publish_sandbox_files', tool_call_id: 'ppt' })
       + sse('message.delta', { text: 'PPT 完成' }) + sse('run.completed'));
     app.output.close(); await app.running;
     expect(app.state().messages.some((message) => message.text?.includes('duplicate'))).toBe(false);
@@ -164,7 +164,7 @@ describe('streaming conversations', () => {
     expect(app.state().messages.some((item) => item.text === '已经返回的内容')).toBe(true);
     expect(app.state().streamError).toContain('关闭页面不会停止后台任务');
     expect(app.state().messages.at(-1).text).not.toContain(message);
-    expect(app.fetchImpl.mock.calls.filter(([path]) => path === '/v1/runs')).toHaveLength(1);
+    expect(app.fetchImpl.mock.calls.filter(([path]) => path === '/_ui/v1/runs')).toHaveLength(1);
   });
   it('does not mark background tools as stopped when only the subscription ends', async () => {
     const app = await begin();
@@ -184,28 +184,28 @@ describe('streaming conversations', () => {
     expect(app.state().busy).toBe(false);
   });
   it('explains a connection failure before response headers without resubmitting the run', async () => {
-    const app = makeWorkspace({ routes: { '/v1/runs': () => { throw new TypeError('Failed to fetch'); } } });
+    const app = makeWorkspace({ routes: { '/_ui/v1/runs': () => { throw new TypeError('Failed to fetch'); } } });
     await app.workspace.start(); app.workspace.configure({ prompt: 'question' }); await app.workspace.send();
     expect(app.state()).toMatchObject({ status: 'failed', busy: false });
     expect(app.state().messages.at(-1).text).toBe('无法连接服务，请重新打开对话确认任务是否已提交。');
-    expect(app.fetchImpl.mock.calls.filter(([path]) => path === '/v1/runs')).toHaveLength(1);
+    expect(app.fetchImpl.mock.calls.filter(([path]) => path === '/_ui/v1/runs')).toHaveLength(1);
   });
   it('starts new chats with role and skill selection, then reuses the saved thread', async () => {
     const bodies = [];
-    const app = makeWorkspace({ routes: { '/v1/runs': (_, options) => {
+    const app = makeWorkspace({ routes: { '/_ui/v1/runs': (_, options) => {
       bodies.push(JSON.parse(options.body)); return new Response(sse('run.started', { thread_id: 'saved' }) + sse('run.completed'));
     } } });
     await app.workspace.start(); app.workspace.configure({ agentRole: '', agentPrompt: 'system', selectedSkills: ['ppt-generation'], prompt: 'first', imageUrl: 'https://example.com/a.png' });
     await app.workspace.send(); app.workspace.configure({ prompt: 'next' }); await app.workspace.send();
     expect(bodies[0]).toMatchObject({ agent_role: null, agent_prompt: 'system', active_skill_ids: ['ppt-generation'] });
     expect(bodies[0].content).toHaveLength(2);
-    expect(bodies[1]).toEqual({ thread_id: 'saved', stream: true, content: [{ type: 'text', text: 'next' }] });
+    expect(bodies[1]).toEqual({ thread_id: 'saved', model: 'qwen-plus', stream: true, content: [{ type: 'text', text: 'next' }] });
     app.workspace.newThread(); expect(app.state().agentRole).toBe('general_assistant'); expect(app.state().selectedSkills).toEqual([]);
   });
   it('validates a custom prompt before sending', async () => {
     const app = makeWorkspace(); await app.workspace.start(); app.workspace.configure({ agentRole: '', prompt: 'hi' });
     await app.workspace.send(); expect(app.state().messages.at(-1).role).toBe('error');
-    expect(app.fetchImpl.mock.calls.some(([path]) => path === '/v1/runs')).toBe(false);
+    expect(app.fetchImpl.mock.calls.some(([path]) => path === '/_ui/v1/runs')).toBe(false);
   });
   it('prevents a late stream from entering a new conversation', async () => {
     const app = await begin(); app.workspace.newThread();
@@ -217,7 +217,7 @@ describe('streaming conversations', () => {
 describe('history and account management', () => {
   it('rejects stale history and restores structured messages and saved plans', async () => {
     const old = deferred();
-    const app = makeWorkspace({ routes: { '/v1/threads/': (path) => path.includes('/old/') ? old.promise : jsonResponse({
+    const app = makeWorkspace({ routes: { '/_ui/v1/threads/': (path) => path.includes('/old/') ? old.promise : jsonResponse({
       messages: [{ user: { content: [{ type: 'text', text: 'question' }] }, assistant: { content: [
         { type: 'text', text: 'PPT 完成' }, { type: 'file', metadata: { url: 'https://example.com/a.pptx' } },
       ] } }], todos: [{ content: '核对', status: 'completed' }], run_status: 'completed',
@@ -230,7 +230,7 @@ describe('history and account management', () => {
   it('allows only administrators to load accounts', async () => {
     const app = makeWorkspace(); await app.workspace.start(); app.workspace.openAdmin();
     expect(app.state().admin.open).toBe(false);
-    expect(app.fetchImpl.mock.calls.some(([path]) => path.startsWith('/v1/admin'))).toBe(false);
+    expect(app.fetchImpl.mock.calls.some(([path]) => path.startsWith('/_ui/v1/admin'))).toBe(false);
   });
   it('creates and updates accounts using stable user IDs', async () => {
     const app = makeWorkspace({ currentUser: { ...user, is_admin: true } }); await app.workspace.start(); app.workspace.openAdmin();
@@ -238,12 +238,12 @@ describe('history and account management', () => {
     await app.workspace.saveAccount({ username: 'bob', password: 'secret', access_level: 2, is_admin: false, is_active: true });
     await app.workspace.saveAccount({ username: 'robert', access_level: 3, is_admin: false, is_active: true }, 'bob-id');
     const writes = app.fetchImpl.mock.calls.filter(([, options]) => ['POST', 'PATCH'].includes(options?.method));
-    expect(writes[0][0]).toBe('/v1/admin/users'); expect(writes[1][0]).toBe('/v1/admin/users/bob-id');
+    expect(writes[0][0]).toBe('/_ui/v1/admin/users'); expect(writes[1][0]).toBe('/_ui/v1/admin/users/bob-id');
     expect(JSON.parse(writes[1][1].body).password).toBeUndefined(); expect(app.state().admin.notice).toBe('账号已更新。');
   });
   it('returns to login after changing the current administrator’s password', async () => {
     const app = makeWorkspace({ currentUser: { ...user, is_admin: true }, routes: {
-      '/v1/admin/users': (_, options) => options.method === 'PATCH' ? jsonResponse(user) : jsonResponse({ users: [], total: 0 }),
+      '/_ui/v1/admin/users': (_, options) => options.method === 'PATCH' ? jsonResponse(user) : jsonResponse({ users: [], total: 0 }),
     } });
     await app.workspace.start(); app.workspace.openAdmin(); await vi.waitFor(() => expect(app.state().admin.loading).toBe(false));
     await app.workspace.saveAccount({ username: 'alice', password: 'new-secret' }, user.user_id);
@@ -252,7 +252,7 @@ describe('history and account management', () => {
   });
   it('discards pending account lists when the dialog closes', async () => {
     const pending = deferred();
-    const app = makeWorkspace({ currentUser: { ...user, is_admin: true }, routes: { '/v1/admin/users': () => pending.promise } });
+    const app = makeWorkspace({ currentUser: { ...user, is_admin: true }, routes: { '/_ui/v1/admin/users': () => pending.promise } });
     await app.workspace.start(); app.workspace.openAdmin(); app.workspace.closeAdmin();
     pending.resolve(jsonResponse({ users: [{ username: 'private' }], total: 1 }));
     await Promise.resolve(); await Promise.resolve();
@@ -260,7 +260,7 @@ describe('history and account management', () => {
   });
   it('closes account management when administrator privileges are revoked', async () => {
     const app = makeWorkspace({ currentUser: { ...user, is_admin: true }, routes: {
-      '/v1/admin/users': () => jsonResponse({ error: { code: 'ACCESS_DENIED', message: 'revoked' } }, 403),
+      '/_ui/v1/admin/users': () => jsonResponse({ error: { code: 'ACCESS_DENIED', message: 'revoked' } }, 403),
     } });
     await app.workspace.start(); app.workspace.openAdmin(); await vi.waitFor(() => expect(app.state().admin.open).toBe(false));
     expect(app.state().user.is_admin).toBe(false); expect(app.state().messages.at(-1).text).toContain('管理员权限已取消');
