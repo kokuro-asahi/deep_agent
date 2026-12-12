@@ -1,7 +1,7 @@
-"""Exercise the real agent: attachment import -> Wan inference -> MP4 delivery.
+"""Exercise the real agent: attachment import -> MiniMax-H3 inference -> MP4 delivery.
 
 Creates a diagnostic account and retires only its own sandbox/account afterwards.
-Uses two inference steps and a short clip; generated output is retained for review.
+Uses two inference steps and a four-second clip; generated output is retained for review.
 This script performs real generation. It never automatically retries submissions.
 """
 
@@ -35,7 +35,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kind', choices=['i2v', 's2v'], default='i2v')
     parser.add_argument('--image', type=Path)
-    parser.add_argument('--audio', type=Path, help='Required for s2v; real audio up to 60 seconds')
+    parser.add_argument('--audio', type=Path, help='Required for s2v; reference audio')
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args()
     if args.kind == 's2v' and not args.audio:
@@ -92,10 +92,11 @@ def main():
                 source_keys.append(unquote(urlsplit(block['url']).path).lstrip('/'))
                 blocks.append(block)
             record('attachments', count=len(blocks))
-            prompt = ('请实际生成一个测试视频，用我上传的图片作为首帧，镜头保持稳定，人物微微转头。'
-                      '这是接口验收，请只生成一次，务必设置 steps=2、size=832x480、seed=42，')
-            prompt += ('frame_num=17。' if args.kind == 'i2v' else
-                       'frame_num=16、num_clip=1，使用上传音频让人物说话。')
+            prompt = ('请实际生成一个测试视频，用我上传的图片作为视觉参考，镜头保持稳定，人物微微转头。'
+                      '这是接口验收，请只生成一次，务必设置 steps=2、seconds=4、aspect_ratio=16:9、'
+                      'seed=42、request_key=video-check-v1。')
+            if args.kind == 's2v':
+                prompt += '调用 submit_audio_video，使用上传的音频作为声音参考。'
             prompt += '提交后继续等待该任务完成并交付 MP4 文件，不要只提供提示词。'
             response = client.post('/_ui/v1/runs', json=dict(agent_role='general_assistant', stream=False,
                 content=[dict(type='text', text=prompt), *blocks]))

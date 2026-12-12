@@ -523,3 +523,5 @@ button.workspace-file-row:disabled { opacity: .55; cursor: default; }
   .topbar .agent-orb { display: none; }
   .topbar-agent-selector select { max-width: 110px; }
 }
+
+.composer .stop-run{display:grid;place-items:center;flex-shrink:0;width:34px;height:34px;border:0;border-radius:10px;background:#253033;color:#fff;font-size:15px;line-height:1}.composer .stop-run:hover{background:#3b4a4e}.composer .stop-run:disabled{opacity:.45;cursor:wait}.composer .stop-run:focus-visible{outline:2px solid var(--brand);outline-offset:3px}

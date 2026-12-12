@@ -4,6 +4,17 @@ import { jsonResponse, makeWorkspace, sse, streamResponse } from './helpers.js';
 const event = (id, name, data) => `id: ${id}\n${sse(name, data)}`;
 const accepted = () => jsonResponse({ run_id: 'r1', thread_id: 'chat', status: 'running' }, 202);
 
+it.each(['run.failed', 'run.snapshot'])('preserves model failure guidance and run reference from %s', async (name) => {
+  const error = { code: 'MODEL_PROVIDER_FAILED', message: '模型调用失败（HTTP 400）：请求参数无效。', retryable: false };
+  const app = makeWorkspace({ routes: {
+    '/_ui/v1/runs/r1/events': () => new Response(event(1, name, { run_id: 'r1', status: 'failed', error })),
+    '/_ui/v1/runs': accepted,
+  } });
+  await app.workspace.start(); app.workspace.configure({ prompt: '问题' }); await app.workspace.send();
+  expect(app.state()).toMatchObject({ status: 'failed', busy: false });
+  expect(app.state().messages.at(-1)).toMatchObject({ role: 'error', text: error.message, error, runId: 'r1' });
+});
+
 it('submits once and reconnects with the last event ID without duplicating text', async () => {
   const first = streamResponse(); let subscriptions = 0;
   const app = makeWorkspace({ routes: {
@@ -35,6 +46,7 @@ it('reopening an active conversation replays progress and restores its user atta
   const app = makeWorkspace({ routes: {
     '/_ui/v1/threads/chat/messages': () => jsonResponse({ active_run_id: 'r1', run_status: 'running',
       messages: [{ run_id: 'r1', user: { content: [{ type: 'text', text: '原始问题' }] },
+        tool_messages: [{ role: 'tool_call', content: [{ tool_call_id: 'read', tool_name: 'read_file', arguments: {} }] }],
         assistant: { content: [{ type: 'text', text: '已保存但尚未结束的内容' }] } }] }),
     '/_ui/v1/runs/r1/events': () => { subscribed = true; return output.response; },
   } });
@@ -42,11 +54,16 @@ it('reopening an active conversation replays progress and restores its user atta
   const opening = app.workspace.openThread({ thread_id: 'chat' });
   await vi.waitFor(() => expect(subscribed).toBe(true));
   expect(app.state()).toMatchObject({ busy: true, runId: 'r1' });
+  expect(app.state().messages.filter((message) => message.role === 'tool')).toHaveLength(0);
   output.push(event(1, 'run.started', { run_id: 'r1', thread_id: 'chat' })
+    + sse('tool.call.started', { tool_call_id: 'read', tool_type: 'read_file' })
+    + sse('tool.call.completed', { tool_call_id: 'read', tool_type: 'read_file', result: '内容' })
     + event(2, 'message.delta', { text: '重新回放的内容' })
     + event(3, 'run.completed', { run_id: 'r1' }));
   output.close(); await opening;
-  expect(app.state().messages.map((message) => message.text)).toEqual(['原始问题', '重新回放的内容']);
+  expect(app.state().messages.filter((message) => message.role !== 'tool').map((message) => message.text))
+    .toEqual(['原始问题', '重新回放的内容']);
+  expect(app.state().messages.filter((message) => message.role === 'tool')).toHaveLength(1);
   expect(app.state().busy).toBe(false);
   expect(app.fetchImpl.mock.calls.some(([path]) => path === '/_ui/v1/runs')).toBe(false);
 });
@@ -75,6 +92,11 @@ it('a terminal snapshot restores the saved result and artifacts once', async () 
       + sse('run.snapshot', { run_id: 'r1', status: 'completed', message: '完整内容' })),
     '/_ui/v1/runs': accepted,
     '/_ui/v1/threads/chat/messages': () => jsonResponse({ run_status: 'completed', messages: [{ run_id: 'r1',
+      tool_messages: [
+        { role: 'tool_call', content: [{ tool_call_id: 'read', tool_name: 'read_file', arguments: { file_path: '/draft.md' } }] },
+        { role: 'tool_callback', content: [{ tool_call_id: 'read', tool_name: 'read_file', status: 'success',
+          result: { type: 'text', content: '文档内容' } }] },
+      ],
       user: { content: [{ type: 'text', text: '问题' }] }, assistant: { content: [
         { type: 'text', text: '完整内容' }, { type: 'file', file_name: 'draft.md', url: '/download' },
       ] } }] }),
@@ -84,4 +106,7 @@ it('a terminal snapshot restores the saved result and artifacts once', async () 
   const replies = app.state().messages.filter((message) => message.role === 'assistant');
   expect(replies).toHaveLength(1);
   expect(replies[0]).toMatchObject({ text: '完整内容', artifacts: [{ file_name: 'draft.md' }] });
+  expect(app.state().messages.filter((message) => message.role === 'tool')).toMatchObject([
+    { status: 'completed', data: { arguments: { file_path: '/draft.md' }, result: '文档内容' } },
+  ]);
 });

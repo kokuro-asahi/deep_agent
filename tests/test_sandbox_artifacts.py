@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.sandbox.artifacts import SandboxFilePublisher
+from app.errors import AppError, ErrorCode
+from app.sandbox.artifacts import ManifestValidationError, SandboxFilePublisher
 from app.skill_tools import SkillToolRegistry
 from app.tool_sse import artifacts_from_tool_trace
 from sandbox_helpers import sandbox
@@ -85,7 +86,7 @@ def test_publication_preserves_preview_and_cannot_read_another_session(delivery)
     assert len(delivery.heads) == 2
 
 
-def test_pdf_report_publishes_as_download_card(delivery):
+def test_pdf_report_publishes_with_download_and_inline_preview(delivery):
     path = "/workspace/script-evaluation/report.pdf"
     delivery.handle.files.write(path, b"%PDF-1.7 test-report")
     manifest = "/workspace/script-evaluation/report.manifest.json"
@@ -95,8 +96,34 @@ def test_pdf_report_publishes_as_download_card(delivery):
     assert result["status"] == "succeeded"
     assert file["mime_type"] == "application/pdf" and file["file_name"] == "report.pdf"
     assert file["url"].startswith("/v1/artifacts/sandbox/")
+    assert file["preview_status"] == "ready"
+    assert file["preview_mime_type"] == "application/pdf"
+    assert file["preview_url"] != file["url"]
     artifact = artifacts_from_tool_trace(callback(result))[0]
     assert artifact["type"] == "file" and artifact["metadata"]["url"] == file["url"]
+    assert artifact["metadata"]["preview_url"] == file["preview_url"]
+
+
+@pytest.mark.parametrize("content,fields", [
+    (json.dumps({"version": 1, "files": [{"path": "/workspace/jaychou.pdf", "name": "never-upload-secret"}],
+                 "preview_status": "ready", "preview_path": "/workspace/jaychou.pdf"}),
+     ["files.0.name", "preview_status", "preview_path"]),
+    ('{"version":1,"files":[', ["JSON"]),
+    (json.dumps({"version": 1, "files": [{"path": "/etc/passwd"}]}), ["files[0].path"]),
+    (json.dumps({"version": 1, "files": [{"path": "/workspace/report.csv",
+                                          "preview_path": "/workspace/preview.pdf"}]}),
+     ["files[0].preview_path"]),
+])
+def test_invalid_manifest_returns_specific_correctable_error_before_publication(delivery, content, fields):
+    delivery.handle.files.write("/workspace/manifest.json", content)
+    with pytest.raises(ManifestValidationError) as caught:
+        SandboxFilePublisher(delivery.manager).publish(delivery.scope, "/workspace/manifest.json")
+    error = caught.value
+    assert error.code == ErrorCode.TOOL_CALL_FAILED and error.retryable
+    assert all(field in error.message for field in fields)
+    assert "无需重新生成" in error.message and "publish_sandbox_files" in error.message
+    assert "never-upload-secret" not in error.message
+    assert not delivery.heads and not delivery.objects
 
 
 @pytest.mark.parametrize("path", ["/etc/passwd", "/workspace/../secret", "relative.txt"])
@@ -145,12 +172,12 @@ def test_registration_preserves_mcp_and_ppt_package_excludes_credentials(deliver
     from app.sandbox.backend import selected_skills_backend
     config = delivery.config
     config.agent_filesystem_root = str(Path(__file__).resolve().parents[1])
-    assert SkillToolRegistry(config).tools_for(("ppt-generation",)) == []
+    assert [tool.__name__ for tool in SkillToolRegistry(config).tools_for(("ppt-generation",))] == ["submit_presentation"]
     assert [tool.__name__ for tool in SkillToolRegistry(config).tools_for(("enterprise-policy",))] == ["search_enterprise_policy"]
     _, files = selected_skills_backend(config, ("ppt-generation",))
     package = dict(files)
     assert "/skills/ppt-generation/scripts/render.py" in package
-    assert not any(path.endswith("scripts/tools.py") for path in package)
+    assert "/skills/ppt-generation/scripts/tools.py" in package
     assert all(b"never-upload-secret" not in content for _, content in files)
     assert json.loads(package["/skills/ppt-generation/runtime.json"])["image_host"] == "test-123.cos.ap-guangzhou.myqcloud.com"
 
@@ -182,7 +209,8 @@ def test_shared_uploader_preserves_ppt_mime_and_filename(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_main_agent_delivery_reaches_api_and_saved_history(delivery, monkeypatch, stream):
+@pytest.mark.parametrize("repair_manifest", [False, True])
+def test_main_agent_delivery_reaches_api_and_saved_history(delivery, monkeypatch, stream, repair_manifest):
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
     from langgraph.checkpoint.memory import InMemorySaver
@@ -194,6 +222,30 @@ def test_main_agent_delivery_reaches_api_and_saved_history(delivery, monkeypatch
     stage(delivery)
     config = delivery.config
     config.agent_filesystem_root = str(Path(__file__).resolve().parents[1])
+    received = []
+
+    publish_call = {"name": "publish_sandbox_files", "args": {"manifest_path": "/workspace/manifest.json"},
+                    "id": "delivery"}
+    responses = []
+    if repair_manifest:
+        delivery.handle.files.write("/workspace/jaychou.pdf", b"%PDF-1.7 existing-report")
+        invalid = json.dumps({"version": 1, "files": [{"path": "/workspace/jaychou.pdf", "name": "报告.pdf"}],
+                              "preview_status": "ready", "preview_path": "/workspace/jaychou.pdf"})
+        delivery.handle.files.write("/workspace/manifest.json", invalid)
+        repair_command = (
+            "python3 - <<'PY'\n"
+            "import json\nfrom pathlib import Path\n"
+            "path = Path('/workspace/manifest.json')\n"
+            "manifest = json.loads(path.read_text())\n"
+            "corrected = {'version': 1, 'files': [{'path': manifest['files'][0]['path']}]}\n"
+            "path.write_text(json.dumps(corrected))\nPY"
+        )
+        responses = [
+            AIMessage(content="", tool_calls=[{**publish_call, "id": "invalid-delivery"}]),
+            AIMessage(content="", tool_calls=[{"name": "execute", "args": {"command": repair_command},
+                "id": "repair-manifest"}]),
+        ]
+    responses += [AIMessage(content="", tool_calls=[publish_call]), AIMessage(content="文件已生成，请下载。")]
 
     class ToolModel(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
@@ -201,9 +253,11 @@ def test_main_agent_delivery_reaches_api_and_saved_history(delivery, monkeypatch
             assert "publish_sandbox_files" in names and "execute" in names and "generate_ppt" not in names
             return self
 
-    model = ToolModel(responses=[AIMessage(content="", tool_calls=[{
-        "name": "publish_sandbox_files", "args": {"manifest_path": "/workspace/manifest.json"}, "id": "delivery"}]),
-        AIMessage(content="PPT 已生成，请下载。")])
+        def _generate(self, messages, *args, **kwargs):
+            received.append(list(messages))
+            return super()._generate(messages, *args, **kwargs)
+
+    model = ToolModel(responses=responses)
     runtime = AgentRuntime(config)
     runtime.checkpointer = InMemorySaver()
     runtime.sandbox_manager = delivery.manager
@@ -221,6 +275,8 @@ def test_main_agent_delivery_reaches_api_and_saved_history(delivery, monkeypatch
             return 1
         if name == "save_assistant_message":
             saved["content"] = args[5]
+        if name == "save_trace_messages":
+            saved["traces"] = args[4]
 
     async def noop(*args):
         pass
@@ -246,6 +302,11 @@ def test_main_agent_delivery_reaches_api_and_saved_history(delivery, monkeypatch
                 events = [event async for event in service.run_stream(request)]
                 assert events[-1][0] == "run.completed", events[-1]
                 assert len([data for event, data in events if event == "artifact.created"]) == 1
+                failures = [data for event, data in events if event == "tool.call.failed"]
+                assert len(failures) == int(repair_manifest)
+                if failures:
+                    assert failures[0]["tool_call_id"] == "invalid-delivery"
+                    assert failures[0]["error"]["code"] == "TOOL_CALL_FAILED"
                 return events[-1][1]
             result = await service.run_json(request)
             assert result.status == "completed", result
@@ -254,11 +315,71 @@ def test_main_agent_delivery_reaches_api_and_saved_history(delivery, monkeypatch
             run_id_var.reset(token)
 
     response = asyncio.run(run())
+    assert response["artifacts"], json.dumps(saved.get("traces"), ensure_ascii=False)
     file = response["artifacts"][0]
-    assert file["metadata"]["preview_url"].endswith("/preview.pdf")
+    assert file["metadata"]["preview_url"].endswith("/jaychou.pdf" if repair_manifest else "/preview.pdf")
     assert saved["content"][-1]["metadata"] == file["metadata"]
+    if repair_manifest:
+        error_message = received[1][-1]
+        assert error_message.type == "tool" and error_message.status == "error"
+        assert "files.0.name" in error_message.content and "无需重新生成" in error_message.content
+        assert file["metadata"]["mime_type"] == "application/pdf"
+        assert delivery.handle.files.read("/workspace/jaychou.pdf") == b"%PDF-1.7 existing-report"
+        failed_trace = next(message for message in saved["traces"] if message["role"] == "tool_callback")
+        assert failed_trace["content"][0]["status"] == "error"
     child = runtime.deep_agent_kwargs(["/skills/ppt-generation/"], ("ppt-generation",), child=True)
     assert "publish_sandbox_files" not in {getattr(tool, "__name__", "") for tool in child["tools"]}
+
+
+@pytest.mark.parametrize("mode", ["invoke", "ainvoke", "stream"])
+@pytest.mark.parametrize("failure", ["transport", "timeout"])
+def test_delivery_infrastructure_failures_still_stop_agent(delivery, monkeypatch, mode, failure):
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from app.runtime import AgentRuntime
+
+    stage(delivery)
+    config = delivery.config
+    calls = []
+
+    class ToolModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            calls.append(messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    model = ToolModel(responses=[AIMessage(content="", tool_calls=[{
+        "name": "publish_sandbox_files", "args": {"manifest_path": "/workspace/manifest.json"}, "id": "delivery"}])])
+    runtime = AgentRuntime(config)
+    runtime.checkpointer = InMemorySaver()
+    runtime.sandbox_manager = delivery.manager
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda _: [])
+
+    def fail(handle):
+        if failure == "timeout":
+            raise AppError(ErrorCode.TOOL_CALL_FAILED, "沙箱命令等待结果超时", False)
+        raise RuntimeError("private SDK details")
+
+    monkeypatch.setattr(delivery.provider, "flush", fail)
+    graph = runtime.get_agent([])
+    options = runtime.config("alice", "thread_alice")
+    options["configurable"]["sandbox_scope"] = delivery.scope
+    inputs = {"messages": [{"role": "user", "content": "交付文件"}]}
+    with pytest.raises(AppError) as caught:
+        if mode == "invoke":
+            graph.invoke(inputs, options)
+        elif mode == "ainvoke":
+            asyncio.run(graph.ainvoke(inputs, options))
+        else:
+            list(graph.stream(inputs, options, stream_mode=["messages", "updates"]))
+    assert caught.value.code == (ErrorCode.TOOL_CALL_FAILED if failure == "timeout" else ErrorCode.SANDBOX_UNAVAILABLE)
+    assert not caught.value.retryable
+    assert "private SDK details" not in caught.value.message
+    assert len(calls) == 1
 
 
 def test_nested_unicode_file_maps_to_mounted_bucket_and_resolves_internal_symlink(delivery):
@@ -407,6 +528,40 @@ def test_private_mounted_pdf_preview_is_proxied_inline_and_stream_closed(artifac
     assert response.headers["content-type"] == "application/pdf"
     assert response.headers["content-disposition"].startswith("inline;")
     assert closed == [True]
+
+
+def test_original_pdf_preview_supports_historical_download_links(artifact_client, delivery):
+    path = "/workspace/report.pdf"
+    content = b"%PDF-1.7 report"
+    delivery.handle.files.write(path, content)
+    delivery.handle.files.write("/workspace/manifest.json", json.dumps({"version": 1, "files": [{"path": path}]}))
+    file = SandboxFilePublisher(delivery.manager).publish(delivery.scope, "/workspace/manifest.json")["files"][0]
+    closed = []
+
+    def get_object(*, Bucket, Key, IfMatch):
+        assert IfMatch == hashlib.md5(content).hexdigest()
+        assert delivery.objects[(Bucket, Key)] == content
+        return {"Body": SimpleNamespace(get_stream=lambda **kwargs: iter([content]),
+            get_raw_stream=lambda: SimpleNamespace(close=lambda: closed.append(True)))}
+
+    delivery.client.get_object = get_object
+    for url in (file["url"] + "?preview=true", file["preview_url"]):
+        response = artifact_client.get(url)
+        assert response.status_code == 200 and response.content == content
+        assert response.headers["content-type"] == "application/pdf"
+        assert response.headers["content-disposition"].startswith("inline;")
+        assert response.headers["cache-control"] == "private, no-store"
+    assert closed == [True, True]
+    delivery.client.get_presigned_download_url = lambda **kwargs: "https://storage.example/report.pdf"
+    assert artifact_client.get(file["url"], follow_redirects=False).status_code == 307
+    delivery.user = delivery.user.model_copy(update={"user_id": "bob"})
+    assert artifact_client.get(file["url"] + "?preview=true").status_code == 404
+
+
+def test_preview_query_cannot_embed_non_pdf_downloads(artifact_client, delivery):
+    stage(delivery, preview=False)
+    file = SandboxFilePublisher(delivery.manager).publish(delivery.scope, "/workspace/manifest.json")["files"][0]
+    assert artifact_client.get(file["url"] + "?preview=true").status_code == 400
 
 
 def test_invalid_or_oversized_mounted_pdf_is_rejected_and_stream_closed(artifact_client, delivery, monkeypatch):

@@ -36,6 +36,36 @@ class RunEventStore:
                 ORDER BY created_at DESC LIMIT 1
             """, (user_id, thread_id)).fetchone()
 
+    def request_cancel(self, user_id, run_id):
+        """The run row serializes completion, new delegation and cancellation."""
+        with self.connection() as conn:
+            row = conn.execute("""
+                SELECT run_id, user_id, thread_id, status FROM agent_runs
+                WHERE user_id=%s AND run_id=%s FOR UPDATE
+            """, (user_id, run_id)).fetchone()
+            if row and row["status"] in {"running", "cancelling"}:
+                conn.execute("UPDATE agent_runs SET status='cancelling' WHERE run_id=%s", (run_id,))
+                conn.execute("""
+                    UPDATE agent_subtasks SET
+                        status=CASE WHEN status='pending' THEN 'cancelled' ELSE 'cancelling' END,
+                        progress=CASE WHEN status='pending' THEN '已取消' ELSE '正在停止' END,
+                        completed_at=CASE WHEN status='pending' THEN now() ELSE completed_at END,
+                        updated_at=now()
+                    WHERE user_id=%s AND parent_run_id=%s AND status IN ('pending','running')
+                """, (user_id, run_id))
+                row["status"] = "cancelling"
+            conn.commit()
+            return row
+
+    def finish_cancel(self, user_id, run_id):
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_runs SET status='cancelled', error=NULL, completed_at=now()
+                WHERE user_id=%s AND run_id=%s AND status='cancelling'
+            """, (user_id, run_id))
+            conn.commit()
+        return self.get_run(user_id, run_id)
+
     def append(self, run_id, events):
         if not events:
             return
@@ -63,7 +93,7 @@ class RunEventStore:
 
         with self.connection() as conn:
             rows = conn.execute("""
-                SELECT run_id,user_id,thread_id FROM agent_runs WHERE status='running'
+                SELECT run_id,user_id,thread_id FROM agent_runs WHERE status IN ('running','cancelling')
             """).fetchall()
         for row in rows:
             with self.connection() as conn:
@@ -74,7 +104,7 @@ class RunEventStore:
                     conn.execute("""
                         UPDATE agent_runs SET status='failed', completed_at=now(),
                             error='{"code":"AGENT_RUN_FAILED","message":"服务进程中断，任务未完成","retryable":false}'::jsonb
-                        WHERE run_id=%s AND status='running'
+                        WHERE run_id=%s AND status IN ('running','cancelling')
                     """, (row["run_id"],))
                 conn.commit()
 

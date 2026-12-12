@@ -620,13 +620,14 @@ class BusinessStore:
             )
             conn.commit()
 
-    def complete_run(self, run_id: str, message: str, usage: dict[str, Any] | None = None) -> None:
+    def complete_run(self, run_id: str, message: str, usage: dict[str, Any] | None = None) -> bool:
         with self.connection() as conn:
-            conn.execute(
+            row = conn.execute(
                 """
                 UPDATE agent_runs
                 SET status = 'completed', message = %s, usage = %s, completed_at = %s
-                WHERE run_id = %s
+                WHERE run_id = %s AND status='running'
+                RETURNING run_id
                 """,
                 (
                     message,
@@ -634,22 +635,32 @@ class BusinessStore:
                     datetime.now(timezone.utc),
                     run_id,
                 ),
-            )
+            ).fetchone()
+            conn.commit()
+            return row is not None
+
+    def save_run_progress(self, run_id, message, usage):
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_runs SET message=%s, usage=%s
+                WHERE run_id=%s AND status IN ('running','cancelling')
+            """, (message, Jsonb(usage), run_id))
             conn.commit()
 
-    def fail_run(self, run_id: str, code: str, message: str, retryable: bool) -> dict[str, Any]:
+    def fail_run(self, run_id: str, code: str, message: str, retryable: bool) -> dict[str, Any] | None:
         error = {"code": code, "message": message, "retryable": retryable}
         with self.connection() as conn:
-            conn.execute(
+            row = conn.execute(
                 """
                 UPDATE agent_runs
                 SET status = 'failed', error = %s, completed_at = %s
-                WHERE run_id = %s
+                WHERE run_id = %s AND status='running'
+                RETURNING run_id
                 """,
                 (Jsonb(error), datetime.now(timezone.utc), run_id),
-            )
+            ).fetchone()
             conn.commit()
-        return error
+        return error if row else None
 
     def next_sequence(self, user_id: str, thread_id: str) -> int:
         with self.connection() as conn:
@@ -770,7 +781,7 @@ class BusinessStore:
                 WHERE user_id = %s
                     AND thread_id = %s
                     AND sequence = ANY(%s)
-                    AND role IN ('user', 'assistant')
+                    AND role IN ('user', 'assistant', 'tool_call', 'tool_callback')
                 ORDER BY sequence DESC, message_order ASC, id ASC
                 """,
                 (user_id, thread_id, sequence_values),
@@ -793,6 +804,11 @@ class BusinessStore:
                     "sequence": sequence,
                     "user": self._message_side(user_msg),
                     "assistant": self._message_side(assistant_msg),
+                    "tool_messages": [
+                        {"role": item["role"], **self._message_side(item)}
+                        for item in items
+                        if item["role"] in {"tool_call", "tool_callback"}
+                    ],
                 }
             )
         return conversations, int(total)

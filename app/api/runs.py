@@ -54,6 +54,19 @@ async def owned_run(user_id, run_id):
     return row
 
 
+async def cancel_owned_run(user_id, run_id):
+    row = await to_thread(run_event_store.request_cancel, user_id, run_id)
+    if row is None:
+        raise HTTPException(404, detail="任务不存在")
+    return row
+
+
+@router.post("/runs/{run_id}/cancel")
+async def cancel_run(run_id: str, response: Response, user: CurrentUser = Depends(get_current_user)):
+    response.headers["Cache-Control"] = "no-store"
+    return await cancel_owned_run(user.user_id, run_id)
+
+
 @router.get("/runs/{run_id}")
 async def get_run(run_id: str, response: Response, user: CurrentUser = Depends(get_current_user)):
     response.headers["Cache-Control"] = "no-store"
@@ -67,7 +80,7 @@ async def run_events(run_id: str, after: int = Query(0, ge=0, le=922337203685477
     return await event_response(user.user_id, run_id, after, last_event_id)
 
 
-async def event_response(user_id: str, run_id: str, after: int, last_event_id: str | None):
+async def event_response(user_id: str, run_id: str, after: int, last_event_id: str | None, *, transform=None):
     await owned_run(user_id, run_id)
     if last_event_id is not None:
         try:
@@ -76,5 +89,6 @@ async def event_response(user_id: str, run_id: str, after: int, last_event_id: s
             raise HTTPException(422, detail="Last-Event-ID 必须为非负整数")
         if not 0 <= int(last_event_id) <= 9223372036854775807:
             raise HTTPException(422, detail="Last-Event-ID 必须为非负整数")
-    return StreamingResponse(subscribe_run(user_id, run_id, after), media_type="text/event-stream",
+    events = subscribe_run(user_id, run_id, after, transform=transform) if transform else subscribe_run(user_id, run_id, after)
+    return StreamingResponse(events, media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

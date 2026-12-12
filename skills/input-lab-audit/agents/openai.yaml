@@ -1,0 +1,4 @@
+interface:
+  display_name: "电影剧本内容合规审核"
+  short_description: "按中国大陆院线电影公开审查依据审读剧本，生成标准化风险评分与PDF报告"
+  default_prompt: "使用 $input-lab-audit 审核我上传的电影剧本，生成中国大陆院线电影内容合规审核 PDF。"

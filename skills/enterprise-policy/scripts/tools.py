@@ -67,3 +67,8 @@ def search_enterprise_policy(
 def get_tools() -> list[object]:
     """Return the tool functions to register when this skill is enabled."""
     return [search_enterprise_policy]
+
+
+def get_subagent_tools(context, agent_name, workspace):
+    """Explicitly allow selected child agents to use this read-only search."""
+    return [search_enterprise_policy]

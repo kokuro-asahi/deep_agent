@@ -66,6 +66,7 @@ class ReadOnlySkillBackend(FilesystemBackend):
 
 def selected_skills_backend(settings, active_skill_ids):
     from app.skills import SkillRegistry
+    from app.skill_tools import SkillToolRegistry
 
     root = Path(settings.agent_filesystem_root).expanduser().resolve()
     definitions = {skill.id: skill for skill in SkillRegistry(settings).list()}
@@ -75,6 +76,8 @@ def selected_skills_backend(settings, active_skill_ids):
     for skill_id in active_skill_ids:
         if PurePosixPath(skill_id).name != skill_id or skill_id in {".", "..", ""}:
             raise ValueError("Skill name must be a safe directory name")
+        if skill_id not in definitions:
+            raise ValueError(f"Unknown active skill id: {skill_id}")
         definition = definitions[skill_id]
         source = (root / definition.path.strip("/")).resolve()
         source.relative_to(root)
@@ -91,18 +94,18 @@ def selected_skills_backend(settings, active_skill_ids):
                 )
             content = path.read_bytes()
             files.append((f"/skills/{skill_id}/{path.relative_to(source).as_posix()}", content))
-        if skill_id == "ppt-generation":
-            # Public rendering options only. Storage/model/MCP credentials stay
-            # on the server and must never enter the uploaded skill package.
-            options = {
-                "ppt_generation_enabled": getattr(settings, "ppt_generation_enabled", True),
-                "ppt_font_name": getattr(settings, "ppt_font_name", "Microsoft YaHei"),
-                "ppt_preview_enabled": getattr(settings, "ppt_preview_enabled", True),
-                "ppt_preview_command": getattr(settings, "ppt_preview_command", "libreoffice"),
-                "ppt_preview_timeout_seconds": getattr(settings, "ppt_preview_timeout_seconds", 90),
-                "image_host": f"{getattr(settings, 'cos_bucket', '')}.cos.{getattr(settings, 'cos_region', '')}.myqcloud.com",
-            }
-            files.append(("/skills/ppt-generation/runtime.json", json.dumps(options).encode()))
+        for relative, content in SkillToolRegistry(settings).runtime_files_for(definition).items():
+            path = PurePosixPath(relative)
+            if (path.is_absolute() or '..' in path.parts or str(path) != relative
+                    or not path.parts or '\\' in relative or not isinstance(content, bytes)):
+                raise ValueError("Runtime skill files must use safe relative paths and bytes")
+            target = f"/skills/{skill_id}/{relative}"
+            if any(name == target for name, _ in files):
+                raise ValueError(f"Runtime skill file conflicts with a packaged file: {relative}")
+            total += len(content)
+            if total > max_bytes:
+                raise ValueError(f"Selected skill packages exceed SANDBOX_SKILLS_MAX_BYTES ({max_bytes} bytes)")
+            files.append((target, content))
     return CompositeBackend(default=EmptySkillsBackend(), routes=routes), tuple(files)
 
 
@@ -137,6 +140,10 @@ class TencentSandboxBackend(BaseSandbox):
         output = result.stdout
         if result.stderr:
             output += ("\n" if output and not output.endswith("\n") else "") + result.stderr
+        if result.exit_code in {124, 137}:
+            output += ("\n" if output and not output.endswith("\n") else "")
+            output += (f"命令可能超过执行上限（{limit:g} 秒）而被终止；请检查已有文件和进程状态，"
+                       "不要盲目重试有外部副作用的命令。")
         return ExecuteResponse(output=output, exit_code=result.exit_code, truncated=False)
 
     @session_operation
@@ -218,6 +225,17 @@ SANDBOX_PROMPT = """
 本挂载已出现 chmod 不支持的错误，shutil.copy/copy2 可能在内容写入后仍报失败。
 用 execute 执行 Python（如 python /workspace/task.py）和 /skills 下的独立脚本；
 每条 execute 使用新的 Shell 进程，内存变量和 shell 环境不会自动跨调用保留。
+execute 的 timeout 不能突破服务器设置的执行上限；网络下载应设置更短的连接及总超时
+（如 curl --fail --location --connect-timeout 5 --max-time 30），避免长时间阻塞。
+用 ReportLab 生成中文 PDF 时，优先使用当前技能自带的中文 TrueType 字体。
+系统 /usr/share/fonts/opentype/noto/*CJK*.ttc 含 PostScript 轮廓，ReportLab TTFont 不支持，
+不要直接注册，也不要为修复此错误临时从 GitHub 下载大字体。
+无可用中文 TrueType 字体时，可离线使用内置 CID 字体：
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+将 ParagraphStyle、表格、页眉页脚等中文文本的 fontName 设为 STSong-Light，段落设置 wordWrap="CJK"。
+该 CID 方案依赖阅读器提供中文字体；需要嵌入字体时使用技能内已验证的中文 TTF。
 /skills 为当前会话选中的只读技能；/state 是框架虚拟文件路径，只能通过文件工具读取，Shell 无法访问。
 PPT 等独立 Skill 脚本通过 execute 在沙箱运行；已注册的 MCP、搜索和生图接口仍由服务器调用。
 脚本生成的文件先写入 /workspace，再用 publish_sandbox_files 交付，获得下载卡片和真实链接。

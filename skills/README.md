@@ -34,6 +34,12 @@ are not separate options in the skill picker. A package can set
 `name` as its stable skill ID. Restart the backend after changing `.env` or skill files, and enable
 the required skill ID when a new conversation is created.
 
+Malformed or unreadable package metadata is logged and excluded from discovery;
+other packages stay available. If several packages declare the same ID, all
+conflicting packages are excluded. Selecting an excluded ID returns an unknown
+skill error. Skill resources are read-only through agent file tools in both
+sandbox and local modes.
+
 ## Configuration and executable integrations
 
 Keep reusable instructions, reference material, and static assets inside the
@@ -49,22 +55,50 @@ To provide callable tools, a skill may add this explicit entrypoint:
 skills/your-skill-name/scripts/tools.py
 ```
 
-That file must export `get_tools()`, returning a list of named Python callable
-tools. The backend loads it only after its skill ID has been selected for a
+That file exports `create_tools(context)` (or `get_tools()` for adapters that
+need no package context), returning a list of named Python callable tools.
+`context.definition` is the discovered package identity, and
+`context.render(directory, payload)` saves validated input and invokes that
+package's renderer in the current authenticated sandbox. Do not copy a skill ID
+into application code. The backend loads tools only after the skill is selected for a
 conversation. Other files in `scripts/` may support the entrypoint, but are not
 registered automatically. This makes the executable interface deliberate and
 avoids running unrelated helper files as tools.
 
-For local computation, provide a standalone CLI script instead of `scripts/tools.py`.
-The main agent runs it through sandbox `execute`, saves outputs under `/workspace`,
-and calls `publish_sandbox_files` with an output manifest to deliver download cards.
-The `ppt-generation` and `script_eval` (ID `yingpu-script-evaluation-agent`) skills
-follow this pattern. A skill package is uploaded once per
-new sandbox instance; live instances reuse the uploaded files. Scripts must not
-import server `app` modules or require server credentials. Keep remote service
-adapters such as `enterprise-policy` in the existing opt-in `get_tools()` registry.
+Keep typed input schemas and submission functions in the package's `scripts/`
+directory, using relative imports such as `from .schema import Report`.
+Each package's server modules load in their own namespace, so sibling packages
+can use the same helper filenames without sharing modules. These adapters run
+in the backend process; this is code and loading isolation, not an OS sandbox
+for untrusted Python. Do not install untrusted server adapters.
+Concurrent imports wait for module initialization through Python's import locks;
+an import that fails is removed from the module cache and may be retried.
+
+An optional `get_runtime_files(context)` hook returns a mapping from relative
+paths to bytes for public sandbox configuration. The package owns the explicit
+allowlist of settings; never serialize the full settings object or credentials.
+Runtime files must stay inside the selected package, cannot overwrite static
+resources, and count toward the same upload budget.
+
+Keep local computation in standalone CLI scripts inside the sandbox. For model-authored
+JSON inputs, register a typed submission tool that validates fields, serializes the data,
+and invokes the CLI. PPT, compliance auditing and story scoring use
+this pattern; the model does not hand-write their report JSON. Publish generated files
+through `publish_sandbox_files` using the renderer's manifest. The current
+`input-script-evaluation` package uses its Markdown-to-PDF CLI; the retired
+six-seat implementation and its dedicated backend hooks have been removed.
+A skill package is uploaded once per new sandbox instance; live instances reuse its
+files. Standalone sandbox scripts must not import server `app` modules or require
+server credentials. The server-side `scripts/tools.py` adapter may call application
+services. Keep remote adapters such as `enterprise-policy` in the same opt-in registry.
 
 Selected skill packages, including fonts and assets, share a configurable
 `SANDBOX_SKILLS_MAX_BYTES` upload budget (64 MiB by default). Child agents can read
 the parent's selected skills; researcher/reviewer tool permissions and task
 workspace boundaries remain restricted independently of skill discovery.
+Children receive the selected instructions and their own workspace file tools,
+without automatically inheriting the parent's skill tools. A package may explicitly
+export `get_subagent_tools(context, agent_name, workspace)` for child capabilities;
+for example, enterprise policy opts in to read-only search. Report submission
+packages provide no child tools. Application runtime code must not special-case
+skill IDs or tool names to enforce this rule.

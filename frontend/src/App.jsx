@@ -82,7 +82,10 @@ function Composer({ state, workspace, promptRef }) {
           </select>
           <svg className="model-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
         </label>
-        <button id="send" type="submit" aria-label="发送消息" disabled={locked || state.busy || waiting}>↑</button></div></div>
+        {state.busy ? <button id="stop" type="button" aria-label={state.status === 'cancelling' ? '正在停止' : '停止本轮任务'}
+          className="stop-run" disabled={locked || state.cancelBusy || state.status === 'cancelling' || state.runId === '-'}
+          onClick={() => { void workspace.cancelRun(); }} title="停止本轮任务及其子 Agent">■</button>
+          : <button id="send" type="submit" aria-label="发送消息" disabled={locked || waiting}>↑</button>}</div></div>
       {state.selectedModel === CUSTOM_MODEL && <fieldset className="composer-model-fields" disabled={locked || state.busy}>
         <legend>本轮模型配置</legend>
         <label>模型 ID<input aria-label="模型 ID" placeholder="qwen3.7-plus" maxLength={256}
@@ -105,6 +108,7 @@ function Composer({ state, workspace, promptRef }) {
       </fieldset>}
     </div>
     {state.modelError && <p className="composer-model-error" role="alert">{state.modelError}</p>}
+    {state.cancelError && <p className="composer-model-error" role="alert">{state.cancelError}</p>}
     {(dropError || state.attachmentError) && <p className="composer-attachment-error" role="alert">{dropError || state.attachmentError}</p>}
     {state.modelsError && <p className="composer-model-error" role="status">{state.modelsError}，仍可继续发送消息。
       <button type="button" disabled={locked || state.modelsLoading || state.busy} onClick={() => void workspace.loadModels()}>重新加载</button></p>}
@@ -175,7 +179,7 @@ export default function App({ workspace: providedWorkspace }) {
         <label className="topbar-agent-selector"><select aria-label="选择 Agent 角色" value={state.agentRole}
           disabled={!state.user || state.busy || state.loggingOut || !!state.threadId.trim()}
           onChange={(event) => workspace.configure({ agentRole: event.target.value })}><RoleOptions /></select></label>
-        <span><i style={{ background: ['failed', 'offline'].includes(state.status) ? '#e16d68' : state.status === 'running' ? '#dfaa44' : '#55bd88' }} />
+        <span><i style={{ background: ['failed', 'offline'].includes(state.status) ? '#e16d68' : ['running', 'cancelling'].includes(state.status) ? '#dfaa44' : '#55bd88' }} />
           <em role="status">{STATUS_LABELS[state.status] || state.status}</em></span></div></div>
         <div className="topbar-actions">{state.user?.is_admin && <button ref={adminButton} className="auth-logout admin-entry" type="button"
           disabled={state.loggingOut} onClick={workspace.openAdmin}>账户管理</button>}

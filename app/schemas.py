@@ -214,7 +214,7 @@ class RunResponse(BaseModel):
     run_id: str
     user_id: str
     thread_id: str
-    status: Literal["pending", "running", "completed", "failed"]
+    status: Literal["pending", "running", "cancelling", "cancelled", "completed", "failed"]
     message: str = ""
     usage: Usage = Field(default_factory=Usage)
     error: ErrorInfo | None = None
@@ -234,12 +234,17 @@ class MessageSide(BaseModel):
     created_at: datetime | None = None
 
 
+class ToolMessageRecord(MessageSide):
+    role: Literal["tool_call", "tool_callback"]
+
+
 class ConversationMessage(BaseModel):
     message_id: str
     run_id: str
     sequence: int
     user: MessageSide | None = None
     assistant: MessageSide | None = None
+    tool_messages: list[ToolMessageRecord] = Field(default_factory=list)
 
 
 class ThreadMessagesResponse(BaseModel):
@@ -252,7 +257,7 @@ class ThreadMessagesResponse(BaseModel):
     has_more: bool
     messages: list[ConversationMessage]
     todos: list[TodoItem] = Field(default_factory=list)
-    run_status: Literal["pending", "running", "completed", "failed"] | None = None
+    run_status: Literal["pending", "running", "cancelling", "cancelled", "completed", "failed"] | None = None
     active_run_id: str | None = None
 
 

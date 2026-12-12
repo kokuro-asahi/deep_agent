@@ -201,10 +201,15 @@ class Settings:
     image_upload_acl: str = getenv("IMAGE_UPLOAD_ACL", "public-read")
 
     video_generation_enabled: bool = _bool_env("VIDEO_GENERATION_ENABLED", False)
-    wan_i2v_base_url: str = getenv("WAN_I2V_BASE_URL", "http://10.1.80.12:9016")
-    wan_s2v_base_url: str = getenv("WAN_S2V_BASE_URL", "http://10.1.80.12:9116")
+    # Keep existing deployment variable names for MiniMax-H3 migration.
+    wan_i2v_base_url: str = getenv("WAN_I2V_BASE_URL", "http://10.1.80.12:9216")
+    wan_i2v_base_urls: tuple[str, ...] = tuple(_csv_env(getenv("WAN_I2V_BASE_URLS")))
+    # A single address may front multiple workers; separate URLs each supply one slot.
+    wan_i2v_concurrency: int = max(1, min(4, _int_env("WAN_I2V_CONCURRENCY", 2)))
+    wan_s2v_base_url: str = getenv("WAN_S2V_BASE_URL", "http://10.1.80.12:9216")
     video_upload_prefix: str = getenv("VIDEO_UPLOAD_PREFIX", "videos")
     video_max_download_bytes: int = max(1, _int_env("VIDEO_MAX_DOWNLOAD_BYTES", 512 * 1024 * 1024))
+
 
 
 @lru_cache

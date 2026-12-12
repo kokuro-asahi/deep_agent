@@ -54,6 +54,7 @@ def setup_subagents(conn) -> None:
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_subtasks_call ON agent_subtasks (user_id, thread_id, context_version, parent_run_id, tool_call_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_subtasks_thread ON agent_subtasks (user_id, thread_id, context_version, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_subtasks_queue ON agent_subtasks (status, created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_subtasks_parent ON agent_subtasks (parent_run_id, status)")
 
 
 class SubagentStore:
@@ -72,6 +73,11 @@ class SubagentStore:
             """, (scope["user_id"], scope["thread_id"])).fetchone()
             if not thread or thread["context_version"] != scope["context_version"]:
                 raise ValueError("会话不存在或上下文已重置，请在当前会话重新分派")
+            if scope.get("run_id"):
+                parent = conn.execute("SELECT status FROM agent_runs WHERE run_id=%s FOR UPDATE",
+                                      (scope["run_id"],)).fetchone()
+                if parent and parent["status"] != "running":
+                    raise ValueError("父运行已结束或正在停止，不能再分派子任务")
             if scope.get("tool_call_id"):
                 existing = conn.execute("""
                     SELECT * FROM agent_subtasks WHERE user_id=%s AND thread_id=%s AND context_version=%s
@@ -210,6 +216,21 @@ class SubagentStore:
                 WHERE parent_run_id=%s AND sandbox_worker_id=%s AND status IN ('pending','running')
             """, (run_id, worker_id))
             conn.commit()
+
+    def cancelling_parent_tasks(self, run_id):
+        """Reap abandoned leases while waiting for every worker to acknowledge."""
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_subtasks SET status='cancelled', progress='已取消',
+                    completed_at=now(), updated_at=now()
+                WHERE parent_run_id=%s AND status='cancelling' AND lease_until < now()
+            """, (run_id,))
+            active = conn.execute("""
+                SELECT 1 FROM agent_subtasks WHERE parent_run_id=%s
+                AND status IN ('pending','running','cancelling') LIMIT 1
+            """, (run_id,)).fetchone()
+            conn.commit()
+            return bool(active)
 
     def finish_sandbox_parent(self, run_id: str, worker_id: str) -> None:
         # A task cancelled before its coroutine starts cannot run execute's

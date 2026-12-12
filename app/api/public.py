@@ -1,13 +1,15 @@
 """Frontend integration API: user_id selects business data, with no login dependency."""
 
 from asyncio import to_thread
+from functools import partial
 from uuid import UUID
 
 from fastapi import APIRouter, File, Header, Query, Response, UploadFile
 
 from app.api.artifacts import artifact_response
-from app.api.runs import event_response, owned_run, submit_run
+from app.api.runs import cancel_owned_run, event_response, owned_run, submit_run
 from app.api.uploads import store_attachment
+from app.artifact_links import public_artifact_links
 from app.business_store import business_store
 from app.config import get_settings
 from app.errors import raise_thread_not_found
@@ -33,7 +35,9 @@ async def models(response: Response):
 
 @router.post("/runs", response_model=RunAccepted | RunResponse, responses={202: {"model": RunAccepted}})
 async def create_run(body: RunRequest, response: Response):
-    return await submit_run(body, response)
+    result = await submit_run(body, response)
+    response.headers["Cache-Control"] = "no-store"
+    return await to_thread(public_artifact_links, result, user_id=body.user_id)
 
 
 @router.get("/runs/{run_id}")
@@ -42,11 +46,18 @@ async def get_run(run_id: str, response: Response, user_id: str = Query(min_leng
     return await owned_run(user_id, run_id)
 
 
+@router.post("/runs/{run_id}/cancel")
+async def cancel_run(run_id: str, response: Response, user_id: str = Query(min_length=1)):
+    response.headers["Cache-Control"] = "no-store"
+    return await cancel_owned_run(user_id, run_id)
+
+
 @router.get("/runs/{run_id}/events")
 async def events(run_id: str, user_id: str = Query(min_length=1),
                  after: int = Query(0, ge=0, le=9223372036854775807),
                  last_event_id: str | None = Header(None)):
-    return await event_response(user_id, run_id, after, last_event_id)
+    return await event_response(user_id, run_id, after, last_event_id,
+                                transform=partial(public_artifact_links, user_id=user_id))
 
 
 @router.get("/skills")
@@ -78,9 +89,11 @@ async def threads_by_user(user_id: str, limit: int = Query(100, ge=1, le=500)):
 
 
 @router.get("/threads/{thread_id}/messages", response_model=ThreadMessagesResponse)
-async def messages(thread_id: str, user_id: str = Query(min_length=1),
+async def messages(thread_id: str, response: Response, user_id: str = Query(min_length=1),
                    page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100)):
-    return await RunService().messages(user_id, thread_id, page, page_size)
+    response.headers["Cache-Control"] = "no-store"
+    result = await RunService().messages(user_id, thread_id, page, page_size)
+    return await to_thread(public_artifact_links, result, user_id=user_id)
 
 
 @router.delete("/threads/{thread_id}", status_code=204, responses={
@@ -132,10 +145,11 @@ async def summaries(thread_id: str, response: Response, user_id: str = Query(min
 
 
 @router.get("/threads/{thread_id}/subtasks")
-async def subtasks(thread_id: str, user_id: str = Query(min_length=1)):
+async def subtasks(thread_id: str, response: Response, user_id: str = Query(min_length=1)):
+    response.headers["Cache-Control"] = "no-store"
     thread = await to_thread(thread_for, user_id, thread_id)
     rows = await to_thread(subagent_store.list, user_id, thread_id, thread["context_version"])
-    return {"tasks": [public_task(row) for row in rows]}
+    return await to_thread(public_artifact_links, {"tasks": [public_task(row) for row in rows]}, user_id=user_id)
 
 
 @router.post("/attachments", status_code=201)
@@ -144,6 +158,6 @@ def upload(response: Response, user_id: str = Query(min_length=1), file: UploadF
 
 
 @router.get("/artifacts/sandbox/{token}/{file_name}")
-def artifact(token: str, file_name: str):
+def artifact(token: str, file_name: str, preview: bool = False):
     # The server-issued descriptor locates and verifies the delivered object.
-    return artifact_response(token, file_name)
+    return artifact_response(token, file_name, preview=preview)

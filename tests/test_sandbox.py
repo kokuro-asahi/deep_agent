@@ -11,7 +11,7 @@ from langchain_core.runnables import RunnableLambda
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import Field
 
-from app.errors import AppError
+from app.errors import AppError, ErrorCode
 from app.runtime import AgentRuntime
 from app.sandbox.backend import TencentSandboxBackend, selected_skills_backend
 from app.sandbox.provider import SandboxMissing, TencentProvider
@@ -239,6 +239,57 @@ def test_provider_reconnect_does_not_resume_or_change_timeout(tmp_path, monkeypa
     handle = provider.connect("existing")
     assert handle.sandbox_id == "existing"
     assert handle.connection_config.sandbox_headers["X-Access-Token"] == "test-token"
+
+
+def test_command_result_timeout_is_specific_and_never_retried(tmp_path):
+    e2b = pytest.importorskip("e2b")
+    provider = TencentProvider(settings(tmp_path))
+    calls = []
+    failure = e2b.TimeoutException("untrusted SDK error https://example.test/?token=secret")
+
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+        raise failure
+
+    handle = SimpleNamespace(commands=SimpleNamespace(run=run))
+    with pytest.raises(AppError) as exc:
+        provider.run(handle, "curl https://example.test", timeout=20)
+    assert len(calls) == 1
+    assert exc.value.code == ErrorCode.TOOL_CALL_FAILED
+    assert not exc.value.retryable
+    assert "20 秒" in exc.value.message
+    assert "未自动重试" in exc.value.message
+    assert "secret" not in exc.value.message
+    assert exc.value.__cause__ is failure
+
+
+@pytest.mark.parametrize("exit_code", [1, 124, 137])
+def test_command_exit_is_returned_to_agent(tmp_path, exit_code):
+    e2b = pytest.importorskip("e2b")
+    provider = TencentProvider(settings(tmp_path))
+    failure = e2b.CommandExitException(stdout="partial output", stderr="failure", exit_code=exit_code, error=None)
+
+    def run(*args, **kwargs):
+        raise failure
+
+    handle = SimpleNamespace(commands=SimpleNamespace(run=run))
+    assert provider.run(handle, "false", timeout=20) is failure
+
+
+def test_execute_reports_effective_timeout_and_preserves_output(sandbox, monkeypatch):
+    backend = TencentSandboxBackend(sandbox.manager)
+    seen = []
+
+    def run(handle, command, *, timeout):
+        seen.append(timeout)
+        return SimpleNamespace(stdout="partial output", stderr="", exit_code=124)
+
+    monkeypatch.setattr(sandbox.provider, "run", run)
+    config = {"configurable": {"sandbox_scope": dict(user_id="a", thread_id="chat", run_id="run")}}
+    response = RunnableLambda(lambda _: backend.execute("sleep 100", timeout=400)).invoke(None, config)
+    assert seen == [20]
+    assert response.exit_code == 124
+    assert "partial output" in response.output and "20 秒" in response.output
 
 
 def test_cancelling_sync_invoke_waits_before_releasing_lock():

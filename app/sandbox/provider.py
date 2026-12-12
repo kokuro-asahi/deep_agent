@@ -1,9 +1,13 @@
 """The E2B-compatible AGS transport. No credentials enter agent tool arguments."""
 
+import logging
 import re
 import shlex
 
 from app.errors import AppError, ErrorCode
+
+
+logger = logging.getLogger(__name__)
 
 
 class SandboxMissing(Exception):
@@ -127,7 +131,7 @@ class TencentProvider:
             raise AppError(ErrorCode.SANDBOX_UNAVAILABLE, "沙箱技能初始化失败")
 
     def run(self, sandbox, command, *, timeout, cwd="/workspace", user=None):
-        from e2b import CommandExitException
+        from e2b import CommandExitException, TimeoutException
 
         # envd's connection timeout alone need not kill the process. GNU timeout
         # bounds the process group, including descendants, inside the sandbox.
@@ -137,6 +141,18 @@ class TencentProvider:
                                         timeout=timeout + 15, request_timeout=30)
         except CommandExitException as exc:
             return exc
+        except TimeoutException as exc:
+            logger.exception("Sandbox command result timed out (command limit: %s seconds)", timeout)
+            # A lost result does not prove that remote writes have stopped.
+            # End the Run and let its normal cleanup reconcile live processes;
+            # never turn an ambiguous timeout into a successful tool response.
+            raise AppError(
+                ErrorCode.TOOL_CALL_FAILED,
+                f"沙箱命令等待结果超时（本次执行上限 {timeout:g} 秒）；"
+                "命令未自动重试，远端执行状态需核对。请检查下载或外部请求，"
+                "为其设置短于执行上限的连接及总超时。",
+                False,
+            ) from exc
 
     def flush(self, sandbox):
         result = self.run(sandbox, "sync", timeout=30)

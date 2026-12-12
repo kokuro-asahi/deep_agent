@@ -18,11 +18,12 @@ MAX_PREVIEW_BYTES = 50 * 1024 * 1024
 
 
 @router.get("/sandbox/{token}/{file_name}")
-def sandbox_artifact(token: str, file_name: str, user: CurrentUser = Depends(get_current_user)) -> Response:
-    return artifact_response(token, file_name, user.user_id)
+def sandbox_artifact(token: str, file_name: str, user: CurrentUser = Depends(get_current_user),
+                     preview: bool = False) -> Response:
+    return artifact_response(token, file_name, user.user_id, preview=preview)
 
 
-def artifact_response(token: str, file_name: str, user_id: str | None = None) -> Response:
+def artifact_response(token: str, file_name: str, user_id: str | None = None, *, preview: bool = False) -> Response:
     settings = get_settings()
     try:
         file = decode_artifact(settings, token)
@@ -35,7 +36,7 @@ def artifact_response(token: str, file_name: str, user_id: str | None = None) ->
 
     try:
         client = cos_client(settings, region=file["region"])
-        if not file["preview"]:
+        if not file["preview"] and not preview:
             inline = file.get("inline", False)
             if inline and file["mime_type"] not in {"image/png", "image/jpeg", "image/webp", "video/mp4"}:
                 raise HTTPException(status_code=400, detail="不支持的媒体预览类型")

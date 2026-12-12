@@ -51,20 +51,32 @@ def test_multiple_configured_sources_still_discover_public_skills(tmp_path):
     assert [skill.id for skill in registry.list()] == ["first", "second"]
 
 
-def test_director_package_ships_internal_rules_without_exposing_them():
-    root = Path(__file__).resolve().parents[1]
-    config = _settings(root)
+def test_selected_package_ships_internal_rules_without_exposing_them(tmp_path):
+    package = tmp_path / "skills/workbench"
+    _entry(package / "SKILL.md", extra="metadata:\n  display_name: 测试工作台\n")
+    _entry(package / ".agents/skills/camera/SKILL.md", "camera")
+    _entry(package / ".agents/skills/blocking/SKILL.md", "blocking")
+    resources = {
+        "AGENTS.md": "Internal package rules\n",
+        ".codex/workbench.md": "Internal workflow\n",
+        ".codex/runtime.md": "Runtime notes\n",
+        ".codex/agents/reviewer.toml": 'name = "reviewer"\n',
+        ".agents/skills/camera/scripts/preview.py": 'print("preview")\n',
+    }
+    for relative, content in resources.items():
+        path = package / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    config = _settings(tmp_path)
     skills = {skill.id: skill for skill in SkillRegistry(config).list()}
-    assert skills["director-workbench"].name == "导演工作台"
-    assert not {"camera", "blocking", "character-design", "continuity"} & skills.keys()
-    catalog, files = selected_skills_backend(config, ("director-workbench",))
+    assert list(skills) == ["workbench"]
+    assert skills["workbench"].name == "测试工作台"
+    catalog, files = selected_skills_backend(config, ("workbench",))
     contents = dict(files)
-    prefix = "/skills/director-workbench/"
-    for relative in ("SKILL.md", "AGENTS.md", ".codex/director.md", ".codex/runtime.md",
-                     ".codex/agents/film-reviewer.toml",
-                     ".agents/skills/camera/SKILL.md",
-                     ".agents/skills/previz/scripts/previz.py"):
+    prefix = "/skills/workbench/"
+    for relative in ("SKILL.md", ".agents/skills/camera/SKILL.md",
+                     ".agents/skills/blocking/SKILL.md", *resources):
         assert prefix + relative in contents
-    assert len([path for path in contents if path.endswith("/SKILL.md")]) == 21
-    assert not catalog.read("/director-workbench/.agents/skills/camera/SKILL.md").error
-    assert catalog.write("/director-workbench/SKILL.md", "changed").error
+    assert len([path for path in contents if path.endswith("/SKILL.md")]) == 3
+    assert not catalog.read("/workbench/.agents/skills/camera/SKILL.md").error
+    assert catalog.write("/workbench/SKILL.md", "changed").error

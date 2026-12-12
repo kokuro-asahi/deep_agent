@@ -68,8 +68,21 @@ def test_reference_requires_main_agent_context_and_rejects_symlinks(sandbox, mon
 def test_invalid_reference_data_and_empty_lists_are_not_sent_to_model():
     with pytest.raises(ImageGenerationError, match="内容无效"):
         image_references._checked_image("fake.png", b"not an image")
-    with pytest.raises(ImageGenerationError, match="数量"):
+    with pytest.raises(ImageGenerationError, match="至少需要"):
         image_references.load_reference_images(settings(), [])
+
+
+def test_reference_count_limit_can_be_disabled_without_changing_the_default(monkeypatch):
+    paths = [f'/workspace/image-{i}.png' for i in range(9)]
+    data = image_bytes()
+    monkeypatch.setattr(image_references, '_read_workspace', lambda settings, path: data)
+    with pytest.raises(ImageGenerationError, match="数量"):
+        image_references.load_reference_images(settings(), paths)
+    result = image_references.load_reference_images(settings(), paths, max_references=None)
+    assert len(result) == 9
+    assert all(image.content == data for image in result)
+    with pytest.raises(ImageGenerationError, match="至少需要"):
+        image_references.load_reference_images(settings(), [], max_references=None)
 
 
 def test_previous_generated_cos_image_can_be_reused(monkeypatch):

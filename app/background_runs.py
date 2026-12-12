@@ -9,10 +9,11 @@ from app.errors import classify_run_error
 from app.run_events import run_event_store
 from app.sse import encode_sse
 from app.credential_redaction import redact_credentials
+from app.run_cancellation import cancellation_scope
 
 
 logger = logging.getLogger(__name__)
-TERMINAL_EVENTS = {"run.completed", "run.failed"}
+TERMINAL_EVENTS = {"run.completed", "run.failed", "run.cancelled"}
 POLL_SECONDS = 0.5
 
 
@@ -42,12 +43,17 @@ class BackgroundRuns:
                 "thread_id": guard.thread_id, "status": "running"}
 
     async def _execute(self, service, request):
+        with cancellation_scope() as signal:
+            await self._execute_owned(service, request, signal)
+
+    async def _execute_owned(self, service, request, signal):
         run_id = service._run_guard.run_id
         queue = asyncio.Queue(maxsize=256)
         done = object()
         sequence = 0
         pending = []
         terminal = False
+        consumer_aborted = False
         last_flush = monotonic()
 
         async def produce():
@@ -57,7 +63,10 @@ class BackgroundRuns:
                     async for event in events:
                         await queue.put(event)
             except asyncio.CancelledError:
-                raise
+                if consumer_aborted:
+                    raise
+                await queue.put(done if getattr(service, "_cancel_requested", False)
+                                else RuntimeError("任务执行已中断"))
             except Exception as exc:
                 await queue.put(exc)
             else:
@@ -74,6 +83,25 @@ class BackgroundRuns:
                 last_flush = monotonic()
 
         producer = asyncio.create_task(produce())
+
+        async def watch_cancel():
+            while not producer.done():
+                try:
+                    row = await asyncio.to_thread(self.store.get_run, request.user_id, run_id)
+                except Exception as exc:
+                    logger.warning("Could not check run cancellation: %s: %s", run_id, redact_credentials(str(exc)))
+                    await asyncio.sleep(POLL_SECONDS)
+                    continue
+                if row and row["status"] == "cancelling":
+                    service._cancel_requested = True
+                    signal.set()
+                    await queue.put(("run.cancelling", {"run_id": run_id, "status": "cancelling"}))
+                    if not producer.done() and not producer.cancelling():
+                        producer.cancel()
+                    return
+                await asyncio.sleep(POLL_SECONDS)
+
+        watcher = asyncio.create_task(watch_cancel())
         try:
             while True:
                 try:
@@ -88,6 +116,12 @@ class BackgroundRuns:
                 if isinstance(item, Exception):
                     raise item
                 event, data = item
+                if event in TERMINAL_EVENTS:
+                    row = await asyncio.to_thread(self.store.get_run, request.user_id, run_id)
+                    if row and row["status"] == "cancelling":
+                        service._cancel_requested = True
+                        signal.set()
+                        continue
                 # Coalesce token chunks before persisting, without delaying
                 # tool/plan/terminal events or letting subscribers block work.
                 if event == "message.delta" and pending and pending[-1][0] == event:
@@ -98,7 +132,10 @@ class BackgroundRuns:
                         or monotonic() - last_flush >= 0.1):
                     await flush()
         except BaseException as exc:
-            producer.cancel()
+            consumer_aborted = True
+            signal.set()
+            if not producer.done() and not producer.cancelling():
+                producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)
             if isinstance(exc, asyncio.CancelledError):
                 error = {"code": "AGENT_RUN_FAILED", "message": "服务停止，任务执行已中断", "retryable": False}
@@ -106,19 +143,34 @@ class BackgroundRuns:
                 logger.error("Background run failed: %s: %s", run_id, redact_credentials(str(exc)))
                 error = classify_run_error(exc)
             try:
-                if not terminal:
+                if not terminal and not getattr(service, "_cancel_requested", False):
                     from app.business_store import business_store
-                    await asyncio.to_thread(business_store.fail_run, run_id, error["code"], error["message"], error["retryable"])
-                    pending.append(("run.failed", {"run_id": run_id, "thread_id": service._run_guard.thread_id,
-                                                   "status": "failed", "error": error}))
-                    await flush()
+                    failure = await asyncio.to_thread(business_store.fail_run, run_id, error["code"], error["message"], error["retryable"])
+                    row = await asyncio.to_thread(self.store.get_run, request.user_id, run_id) if failure is None else None
+                    if row and row["status"] == "cancelling":
+                        service._cancel_requested = True
+                    else:
+                        pending.append(("run.failed", {"run_id": run_id, "thread_id": service._run_guard.thread_id,
+                                                       "status": "failed", "error": error}))
+                        await flush()
             except Exception as persist_error:
                 logger.error("Could not persist background run failure: %s: %s", run_id,
                              redact_credentials(str(persist_error)))
         finally:
-            producer.cancel()
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            if not producer.done() and not producer.cancelling():
+                producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)
             await service.finish_run()
+            if getattr(service, "_cancel_requested", False):
+                row = await asyncio.to_thread(self.store.finish_cancel, request.user_id, run_id)
+                if row and row["status"] == "cancelled":
+                    result = {key: row.get(key) for key in
+                              ("run_id", "user_id", "thread_id", "message", "usage")}
+                    pending.append(("run.cancelled", {**result, **getattr(service, "_cancel_result", {}),
+                                                      "status": "cancelled", "error": None}))
+                    await flush()
 
     async def stop(self):
         tasks = list(self.tasks.values())
@@ -128,7 +180,7 @@ class BackgroundRuns:
         self.tasks.clear()
 
 
-async def subscribe_run(user_id, run_id, after=0, store=None):
+async def subscribe_run(user_id, run_id, after=0, store=None, *, transform=None):
     """Replay committed events; closing this generator only ends observation."""
     store = store or run_event_store
     last_output = monotonic()
@@ -136,7 +188,8 @@ async def subscribe_run(user_id, run_id, after=0, store=None):
         rows = await asyncio.to_thread(store.read, user_id, run_id, after)
         for row in rows:
             after = row["sequence"]
-            yield f"id: {after}\n" + encode_sse(row["event"], row["data"])
+            data = await asyncio.to_thread(transform, row["data"]) if transform else row["data"]
+            yield f"id: {after}\n" + encode_sse(row["event"], data)
             last_output = monotonic()
             if row["event"] in TERMINAL_EVENTS:
                 return
@@ -145,7 +198,7 @@ async def subscribe_run(user_id, run_id, after=0, store=None):
         run = await asyncio.to_thread(store.get_run, user_id, run_id)
         if run is None:
             return
-        if run["status"] in {"completed", "failed"}:
+        if run["status"] in {"completed", "failed", "cancelled"}:
             # A completion can commit between the read above and status read.
             # Drain its final events before using the durable result fallback.
             if await asyncio.to_thread(store.read, user_id, run_id, after, 1):

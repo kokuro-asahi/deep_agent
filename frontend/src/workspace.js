@@ -9,6 +9,7 @@ export const ROLES = [
 ];
 export const STATUS_LABELS = {
   idle: '等待提问', ready: '准备就绪', running: '正在执行', completed: '已完成',
+  cancelling: '正在停止', cancelled: '已停止',
   failed: '执行失败', unhealthy: '服务异常', offline: '服务未连接', signed_out: '请先登录',
 };
 const TOOL_PROGRESS = {
@@ -38,6 +39,9 @@ export function normalizeTodos(todos) {
 
 export function planSummary(plan) {
   const { todos, status, label } = plan;
+  if (status === 'cancelling') return '正在停止本轮任务…';
+  if (status === 'cancelled') return todos.length
+    ? `已停止 · 已完成 ${todos.filter((todo) => todo.status === 'completed').length}/${todos.length}` : '本轮已停止';
   if (!todos.length) return status === 'running' ? label : '';
   const completed = todos.filter((todo) => todo.status === 'completed').length;
   const progress = `已完成 ${completed}/${todos.length}`;
@@ -67,7 +71,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     filePreview: emptyFilePreview(),
     summaryHistory: emptySummaryHistory(),
     settingsOpen: false, imageOpen: false, prompt: '', imageUrl: '', admin: emptyAdmin(),
-    attachments: [], attachmentError: '', streamError: '',
+    attachments: [], attachmentError: '', streamError: '', cancelError: '', cancelBusy: false,
   };
   const listeners = new Set();
   let authVersion = 0, viewVersion = 0, threadVersion = 0, accountVersion = 0, nextId = 0;
@@ -170,7 +174,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     previewRevision += 1;
     summaryRevision += 1;
     set({ threadId: '', agentRole: DEFAULT_AGENT_ROLE, runId: '-', messages: [],
-      prompt: '', imageUrl: '', busy: false, plan: emptyPlan(), status: 'idle', streamError: '',
+      prompt: '', imageUrl: '', busy: false, plan: emptyPlan(), status: 'idle', streamError: '', cancelError: '', cancelBusy: false,
       subtasks: [], subtaskError: '', workspaceFiles: emptyWorkspaceFiles(), filePreview: emptyFilePreview(), summaryHistory: emptySummaryHistory() });
   }
   function requireLogin(message = '') {
@@ -467,8 +471,11 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   function handleEvent(event, data) {
     if (event === 'run.started') {
       progressTools.clear();
-      set({ plan: { ...emptyPlan(), status: 'running' }, status: 'running' });
+      const status = state.status === 'cancelling' ? 'cancelling' : 'running';
+      set({ plan: { ...emptyPlan(), status }, status });
       applyRunMeta(data);
+    } else if (event === 'run.cancelling') {
+      set({ status: 'cancelling', plan: { ...state.plan, status: 'cancelling' }, cancelError: '' });
     } else if (['attachments.imported', 'attachments.parsing', 'attachments.parsed', 'attachments.parse_failed'].includes(event)) {
       const imported = data.attachments || [];
       const documentLabel = imported.length && imported.every((item) =>
@@ -485,7 +492,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
           : event === 'attachments.parsed' ? `${documentStatusLabel}已解析，正在处理…` : '附件已就绪，正在处理…' } });
     } else if (event === 'plan.updated') {
       if (data.thread_id && data.thread_id !== state.threadId) return;
-      setPlan(data.todos, 'running');
+      setPlan(data.todos, state.status === 'cancelling' ? 'cancelling' : 'running');
     } else if (event === 'message.delta') {
       if (!progressTools.size && data.text && state.plan.label !== '正在生成回复…')
         set({ plan: { ...state.plan, label: '正在生成回复…' } });
@@ -511,14 +518,15 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       const delegated = state.messages.some((message) => message.toolKey === data.tool_call_id && message.data?.tool_type === 'task');
       if (data.artifact?.type === 'image' && !delegated) suppressText = true;
       if (data.artifact?.type === 'file') suppressText = false;
-    } else if (event === 'run.completed' || event === 'run.failed') {
+    } else if (['run.completed', 'run.failed', 'run.cancelled'].includes(event)) {
       finishAssistant();
-      const status = event === 'run.completed' ? 'completed' : 'failed';
+      const status = event.slice(4);
       interruptUnfinishedTools();
       setPlan(data.todos || state.plan.todos, status);
       applyRunMeta(data);
-      set({ status });
-      if (status === 'failed') append({ role: 'error', text: data.error?.message || 'run failed' });
+      set({ status, cancelError: '', cancelBusy: false });
+      if (status === 'failed') append({ role: 'error', text: data.error?.message || '任务执行失败，请稍后重试。',
+        error: data.error, runId: data.run_id || state.runId });
     }
   }
   function parseEvent(raw, subscription) {
@@ -531,7 +539,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       const payload = JSON.parse(data);
       if (event === 'run.snapshot') {
         subscription.snapshot = true;
-        handleEvent(payload.status === 'completed' ? 'run.completed' : 'run.failed', payload);
+        handleEvent(`run.${payload.status}`, payload);
       } else handleEvent(event, payload);
       if (id) subscription.cursor = id;
       subscription.failures = 0;
@@ -563,7 +571,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
           validAuth(version);
           if (view !== viewVersion || error.name === 'AbortError') throw cancelled();
           // A terminal event is authoritative even if the connection then fails.
-          if (['completed', 'failed'].includes(state.status)) break;
+          if (['completed', 'failed', 'cancelled'].includes(state.status)) break;
           throw new Error(STREAM_INTERRUPTED, { cause: error });
         }
         const { done, value } = chunk;
@@ -579,7 +587,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
         if (done) break;
       }
       if (buffer.trim()) parseEvent(buffer, subscription);
-      if (state.status === 'running') throw new Error(STREAM_INTERRUPTED);
+      if (['running', 'cancelling'].includes(state.status)) throw new Error(STREAM_INTERRUPTED);
     } finally {
       try { await reader.cancel(); } catch { /* The request may already be aborted. */ }
       reader.releaseLock();
@@ -595,7 +603,8 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
           // snapshot, without appending a second copy of partially seen output.
           const data = await json(`/_ui/v1/threads/${encodeURIComponent(state.threadId)}/messages?page=1&page_size=100`);
           if (view !== viewVersion) return;
-          const messages = historyMessages(data);
+          const messages = [...historyMessages(data), ...state.messages.filter((message) =>
+            message.role === 'error' && message.runId === runId)];
           set({ messages });
         }
         return;
@@ -617,9 +626,34 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   function finishObservation(view) {
     if (view !== viewVersion) return;
     finishAssistant(); controller = null;
-    set({ busy: state.status === 'running', workspaceFiles: { ...state.workspaceFiles,
+    set({ busy: ['running', 'cancelling'].includes(state.status), workspaceFiles: { ...state.workspaceFiles,
       refreshVersion: state.workspaceFiles.refreshVersion + 1 },
       summaryHistory: { ...state.summaryHistory, refreshVersion: state.summaryHistory.refreshVersion + 1 } });
+  }
+  async function cancelRun() {
+    if (!state.user || state.loggingOut || !state.busy || state.cancelBusy || state.status === 'cancelling'
+      || !state.runId || state.runId === '-') return;
+    const view = viewVersion, runId = state.runId;
+    set({ cancelBusy: true, cancelError: '', status: 'cancelling', plan: { ...state.plan, status: 'cancelling' } });
+    try {
+      const result = await json(`/_ui/v1/runs/${encodeURIComponent(runId)}/cancel`, post({}));
+      if (view !== viewVersion || runId !== state.runId) return;
+      if (result.status === 'cancelling' && ['running', 'cancelling'].includes(state.status))
+        set({ status: 'cancelling', plan: { ...state.plan, status: 'cancelling' } });
+      // Keep observing until the owner confirms cleanup. If the progress
+      // connection already exhausted its retries, reconnect to get that proof.
+      if (!controller && ['running', 'cancelling'].includes(state.status)) {
+        controller = new AbortController();
+        try { await observeRun(runId, view, controller.signal); }
+        finally { finishObservation(view); }
+      }
+    } catch (error) {
+      if (view === viewVersion && error.name !== 'AbortError' && ['running', 'cancelling'].includes(state.status))
+        set({ status: 'running', plan: { ...state.plan, status: 'running' },
+          cancelError: `停止请求未确认：${errorMessage(error)}。可以重试停止。` });
+    } finally {
+      if (view === viewVersion) set({ cancelBusy: false });
+    }
   }
   async function send() {
     if (!state.user || state.busy || state.loggingOut) return;
@@ -666,7 +700,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       body.active_skill_ids = [...state.selectedSkills];
     }
     const view = ++viewVersion;
-    set({ runId: '-', streamError: '', modelError: '' });
+    set({ runId: '-', streamError: '', modelError: '', cancelError: '', cancelBusy: false });
     finishAssistant(); suppressText = false; progressTools.clear();
     activeUserMessageId = append({ role: 'user', text: [text, imageUrl && `[image] ${imageUrl}`].filter(Boolean).join('\n'),
       artifacts: attachments });
@@ -703,9 +737,36 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       artifacts: blocks.filter((block) => ['image', 'file'].includes(block.type)) };
   }
   function historyMessages(data, activeRunId = null) {
-    return [...(data.messages || [])].reverse().flatMap((conversation) => ['user', 'assistant']
-      .filter((role) => conversation[role]?.content?.length && !(role === 'assistant' && conversation.run_id === activeRunId))
-      .map((role) => ({ ...structuredMessage(role, conversation[role].content), runId: conversation.run_id })));
+    return [...(data.messages || [])].reverse().flatMap((conversation) => {
+      const messages = [], tools = new Map(), runId = conversation.run_id;
+      if (conversation.user?.content?.length)
+        messages.push({ ...structuredMessage('user', conversation.user.content), runId });
+      // Active runs replay all their tool events through SSE from the beginning.
+      if (runId === activeRunId) return messages;
+      for (const trace of conversation.tool_messages || []) {
+        for (const record of trace.content || []) {
+          if (!['tool_call', 'tool_callback'].includes(trace.role) || record.tool_name === 'write_todos') continue;
+          const key = record.tool_call_id || record.tool_name || 'unknown_tool';
+          let message = tools.get(key);
+          if (!message) {
+            message = { id: ++nextId, role: 'tool', toolKey: key, runId, status: 'interrupted',
+              data: { run_id: runId, tool_call_id: record.tool_call_id, tool_type: record.tool_name } };
+            tools.set(key, message); messages.push(message);
+          }
+          if (trace.role === 'tool_call') message.data.arguments = record.arguments || {};
+          else {
+            const payload = record.status === 'error' ? record.error || record.result : record.result;
+            const result = payload && ['json', 'text'].includes(payload.type) && 'content' in payload ? payload.content : payload;
+            message.status = record.status === 'error' ? 'failed' : 'completed';
+            if (message.status === 'failed') message.data.error = { message: typeof result === 'string' ? result : '工具调用失败' };
+            else message.data.result = result;
+          }
+        }
+      }
+      if (conversation.assistant?.content?.length)
+        messages.push({ ...structuredMessage('assistant', conversation.assistant.content), runId });
+      return messages;
+    });
   }
   async function openThread(thread) {
     if (!state.user || state.loggingOut) return;
@@ -715,7 +776,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     previewRevision += 1;
     summaryRevision += 1;
     set({ threadId: thread.thread_id, agentRole: thread.agent_role || '', busy: false,
-      runId: '-', messages: [], plan: emptyPlan(), prompt: '', imageUrl: '', status: 'idle', streamError: '',
+      runId: '-', messages: [], plan: emptyPlan(), prompt: '', imageUrl: '', status: 'idle', streamError: '', cancelError: '', cancelBusy: false,
       subtasks: [], subtaskError: '', workspaceFiles: emptyWorkspaceFiles(state.workspaceFiles.open), filePreview: emptyFilePreview(),
       summaryHistory: emptySummaryHistory(state.summaryHistory.open) });
     try {
@@ -776,7 +837,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   return {
     getSnapshot: () => state,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    start, login, logout, send, openThread, loadThreads, loadModels, loadAccounts, saveAccount,
+    start, login, logout, send, cancelRun, openThread, loadThreads, loadModels, loadAccounts, saveAccount,
     requestThreadDeletion, closeThreadDeletion, deleteThread,
     addFiles, removeAttachment, retryAttachment: uploadAttachment,
     refreshSubtasks, loadWorkspaceFiles, setWorkspaceFilesOpen, openWorkspaceFile, closeWorkspaceFile, loadSummaryHistory, setSummaryHistoryOpen,

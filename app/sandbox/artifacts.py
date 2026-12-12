@@ -8,7 +8,7 @@ import time
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.errors import AppError, ErrorCode
 from app.object_storage import cos_client
@@ -37,6 +37,21 @@ class SandboxManifest(BaseModel):
 
     version: Literal[1]
     files: list[SandboxFile] = Field(min_length=1, max_length=8)
+
+
+class ManifestValidationError(AppError):
+    """An agent-authored manifest can be corrected without restarting the run."""
+
+    def __init__(self, detail: str):
+        super().__init__(
+            ErrorCode.TOOL_CALL_FAILED,
+            "交付清单格式错误：" + detail + "。"
+            "请修改清单后再次调用 publish_sandbox_files，复用已生成文件，无需重新生成。"
+            "顶层仅允许 version 和 files；预览字段必须放在 files[] 的文件项中；"
+            "不支持 name/file_name，文件名取 path 的文件名部分。普通 PDF 自动提供预览，"
+            '最小示例：{"version":1,"files":[{"path":"/workspace/result.pdf"}]}。',
+            retryable=True,
+        )
 
 
 class SandboxFilePublisher:
@@ -81,7 +96,30 @@ class SandboxFilePublisher:
                 close()
         if len(content) != info["size"]:
             raise ValueError("交付清单在读取期间发生变化")
-        return SandboxManifest.model_validate_json(bytes(content))
+        try:
+            manifest = SandboxManifest.model_validate_json(bytes(content))
+        except ValidationError as exc:
+            # Keep input values and parser context out of model-facing errors.
+            issues = exc.errors(include_url=False, include_context=False, include_input=False)
+            detail = "; ".join(
+                f"{'.'.join(map(str, issue['loc'])) or 'JSON'}: "
+                + ("不支持此字段" if issue["type"] == "extra_forbidden" else issue["msg"])
+                for issue in issues[:8]
+            )
+            # AppError passes through SandboxManager.operation unchanged.
+            raise ManifestValidationError(detail) from exc
+        for index, file in enumerate(manifest.files):
+            for field in ("path", "preview_path"):
+                path = getattr(file, field)
+                if path is not None:
+                    try:
+                        _workspace_path(path)
+                    except ValueError as exc:
+                        raise ManifestValidationError(f"files[{index}].{field}: {exc}") from exc
+            if file.preview_path and (PurePosixPath(file.path).suffix.lower() != ".pptx"
+                                      or PurePosixPath(file.preview_path).suffix.lower() != ".pdf"):
+                raise ManifestValidationError(f"files[{index}].preview_path 仅用于 PPTX 的 PDF 预览")
+        return manifest
 
     def _object(self, client, bucket, key, info):
         # A filesystem sync may precede object visibility; bounded HEAD retries
@@ -117,20 +155,16 @@ class SandboxFilePublisher:
         return dict(url=url, mime_type=mime_type, file_name=name, size_bytes=info["size"])
 
     def publish(self, scope, manifest_path: str):
-        _workspace_path(manifest_path)
+        try:
+            _workspace_path(manifest_path)
+        except ValueError as exc:
+            raise ManifestValidationError(f"manifest_path: {exc}") from exc
         try:
             _, region = mounted_storage(self.settings)
             # Fail clearly before using a sandbox if the template mapping is absent.
             mounted_object_key(self.settings, "configuration-check", manifest_path)
             with self.manager.operation(scope, self.skill_files) as sandbox:
                 manifest = self._manifest(sandbox, manifest_path)
-                for file in manifest.files:
-                    _workspace_path(file.path)
-                    if file.preview_path:
-                        _workspace_path(file.preview_path)
-                        if (PurePosixPath(file.path).suffix.lower() != ".pptx"
-                                or PurePosixPath(file.preview_path).suffix.lower() != ".pdf"):
-                            raise ValueError("PPT 预览文件必须为 PDF")
                 row = self.manager.store.get(scope["user_id"], scope["thread_id"])
                 if not row or not row.get("storage_key"):
                     raise ValueError("未找到当前会话的 COS 存储映射")
@@ -141,11 +175,13 @@ class SandboxFilePublisher:
                     is_ppt = PurePosixPath(file.path).suffix.lower() == ".pptx"
                     original = self._link(client, scope, row["storage_key"], sandbox, file.path, MAX_FILE_BYTES)
                     preview = {"preview_status": file.preview_status}
-                    if file.preview_status == "ready":
+                    is_pdf = original["mime_type"] == "application/pdf"
+                    if is_pdf or file.preview_status == "ready":
                         preview = {"preview_status": "unavailable"}
-                        if file.preview_path:
+                        preview_path = file.path if is_pdf else file.preview_path
+                        if preview_path:
                             try:
-                                pdf = self._link(client, scope, row["storage_key"], sandbox, file.preview_path,
+                                pdf = self._link(client, scope, row["storage_key"], sandbox, preview_path,
                                                  MAX_PREVIEW_BYTES, preview=True)
                                 preview = dict(preview_status="ready", preview_url=pdf["url"],
                                                preview_mime_type="application/pdf")
@@ -170,9 +206,23 @@ def make_publish_sandbox_files(manager, skill_files=()):
     def publish_sandbox_files(manifest_path: str) -> dict:
         """交付当前会话沙箱中已生成的文件，返回真实下载链接及前端文件卡片。
 
-        manifest_path 必须是 /workspace 下的 JSON 文件，格式为
-        {"version":1,"files":[{"path":"/workspace/result.pptx"}]}。
-        可选 preview_status=ready 和 preview_path（PDF），以及 slide_count、theme、theme_name。
+        manifest_path 必须是 /workspace 下已保存的 JSON 清单文件路径，清单最大 64KiB。
+        顶层仅允许 version（固定为 1）和 files（1–8 个文件项），禁止额外字段。
+        每个 files[] 文件项必须包含 path；path 使用 /workspace 下的文件绝对路径，最多 1024 字符。
+        文件名取 path 的文件名部分，不支持 name 或 file_name；需要改名时先修改实际文件名。
+
+        普通 PDF 自动提供预览，不填 preview_status 或 preview_path，最小清单为
+        {"version":1,"files":[{"path":"/workspace/result.pdf"}]}。
+
+        PPTX 的独立 PDF 预览必须写在同一个 files[] 文件项内，例如
+        {"version":1,"files":[{"path":"/workspace/result.pptx",
+        "preview_status":"ready","preview_path":"/workspace/preview.pdf"}]}。
+        preview_status 仅允许 ready、unavailable、disabled，默认 disabled；
+        preview_path 仅用于 PPTX 的 PDF 预览，使用最多 1024 字符的 /workspace 绝对路径，预览最大 50MiB。
+        文件项还可包含 slide_count（1–50）、theme（最多 40 字符）、theme_name（最多 80 字符）；
+        这些字段和预览字段都不能放在顶层，文件项也禁止额外字段。
+
+        清单格式报错后修改清单，再调用本工具；复用已生成文件，无需重新生成。
         仅负责文件交付，不执行脚本或生成文件。先等待 execute 完成再调用；最多八个文件，单文件最大100MiB。
         """
         return publisher.publish(execution_scope(), manifest_path)

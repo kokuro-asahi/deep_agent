@@ -30,12 +30,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ppt", action="store_true", help="Validate the standalone PPT skill in one fresh sandbox.")
     mode.add_argument("--script-eval", action="store_true", help="Validate script evaluation PDF rendering in one fresh sandbox.")
+    mode.add_argument("--story-scoring", action="store_true", help="Validate story scoring PDF rendering in one fresh sandbox.")
+    mode.add_argument("--input-lab", action="store_true", help="Validate audit, Nicholl, novel Word and screenwriting files in one fresh sandbox.")
     parser.add_argument("--pip-index-url", "--ppt-index-url", dest="pip_index_url",
                         help="Optional public pip index for the diagnostic sandbox only.")
     args = parser.parse_args()
     settings = copy.copy(get_settings())
     # Keep the validation cost bounded independently of the production TTL.
-    settings.sandbox_ttl_seconds = 300 if args.ppt or args.script_eval else 120
+    settings.sandbox_ttl_seconds = 600 if args.input_lab else 300 if args.ppt or args.script_eval or args.story_scoring else 120
     provider = TencentProvider(settings)
     thread_id = f"thread_{uuid4().hex}"
     other_thread_id = f"thread_{uuid4().hex}"
@@ -73,9 +75,15 @@ def main():
         return dict(error_type=type(exc).__name__, message=message[:1500])
 
     skills = (("/skills/sandbox-check/scripts/check.py", b"print('SKILL_OK')\n"),)
-    if args.ppt or args.script_eval:
+    if args.input_lab:
         from app.sandbox.backend import selected_skills_backend
-        skill_id = "ppt-generation" if args.ppt else "yingpu-script-evaluation-agent"
+        _, skills = selected_skills_backend(settings, (
+            "input-lab-audit", "input-lab-nicholl",
+            "input-lab-novel-adaptation", "input-lab-screenwriting"))
+    if args.ppt or args.script_eval or args.story_scoring:
+        from app.sandbox.backend import selected_skills_backend
+        skill_id = ("ppt-generation" if args.ppt else
+                    "input-lab-story-scoring" if args.story_scoring else "input-script-evaluation")
         _, skills = selected_skills_backend(settings, (skill_id,))
     if args.cleanup_sandbox:
         try:
@@ -97,9 +105,95 @@ def main():
         assert run(first, "printf SHELL_OK") == "SHELL_OK", "Unexpected shell output"
         record(stage, working_directory=run(first, "pwd"))
 
-        if args.script_eval:
-            stage = "script_eval_dependencies"
-            base = "/skills/yingpu-script-evaluation-agent"
+        if args.input_lab:
+            from app.sandbox.artifacts import SandboxManifest
+
+            def check_delivery(summary, count):
+                assert summary["status"] == "succeeded"
+                manifest = SandboxManifest.model_validate_json(first.files.read(
+                    summary["manifest_path"], user=settings.sandbox_user))
+                assert len(manifest.files) == count
+                assert summary["files"] == [dict(path=item.path) for item in manifest.files]
+                for item in manifest.files:
+                    assert item.path.startswith("/workspace/")
+                    content = first.files.read(item.path, format="bytes", user=settings.sandbox_user)
+                    assert content
+                    if item.path.endswith(".pdf"):
+                        assert content.startswith(b"%PDF-")
+                    elif item.path.endswith(".docx"):
+                        from io import BytesIO
+                        from zipfile import ZipFile
+                        with ZipFile(BytesIO(content)) as archive:
+                            assert "宋体" in archive.read("word/document.xml").decode()
+                return summary
+
+            for skill_id, imports in (
+                ("input-lab-audit", "reportlab, pdfrw, PIL"),
+                ("input-lab-nicholl", "reportlab, pypdf, PIL"),
+                ("input-lab-novel-adaptation", "docx, markdown_it"),
+            ):
+                stage = skill_id + "_dependencies"
+                probe = provider.run(first, "python3 -c " + shlex.quote("import " + imports), timeout=15)
+                if probe.exit_code:
+                    index = shlex.quote(args.pip_index_url or "https://mirrors.cloud.tencent.com/pypi/simple")
+                    run(first, "python3 -m pip install --user --timeout 10 --retries 1 --index-url " + index
+                        + " -r /skills/" + skill_id + "/requirements.txt", timeout=120)
+                record(stage)
+
+            stage = "audit_render"
+            audit = check_delivery(json.loads(run(first,
+                "python3 /skills/input-lab-audit/scripts/render_report.py "
+                "/skills/input-lab-audit/examples/report-data.json /workspace/input-lab/audit.pdf",
+                timeout=120)), 1)
+            assert audit["coverage"] == "full" and audit["total_score"] == "1.9"
+            record(stage, pages=audit["pages"], manifest_path=audit["manifest_path"])
+
+            stage = "nicholl_render"
+            first.files.write("/workspace/input-lab/nicholl.md",
+                (ROOT / "skills/input-lab-nicholl/examples/example-report.md").read_text(), user=settings.sandbox_user)
+            nicholl = check_delivery(json.loads(run(first,
+                "python3 /skills/input-lab-nicholl/scripts/render_report.py "
+                "/workspace/input-lab/nicholl.md -o /workspace/input-lab/nicholl.pdf", timeout=120)), 2)
+            record(stage, pages=nicholl["pages"], manifest_path=nicholl["manifest_path"])
+
+            stage = "novel_word_render"
+            first.files.write("/workspace/input-lab/novel.md",
+                (ROOT / "skills/input-lab-novel-adaptation/references/report-format.md").read_text(), user=settings.sandbox_user)
+            novel = check_delivery(json.loads(run(first,
+                "python3 /skills/input-lab-novel-adaptation/scripts/render_report.py "
+                "/workspace/input-lab/novel.md /workspace/input-lab/novel.docx", timeout=60)), 2)
+            record(stage, manifest_path=novel["manifest_path"])
+
+            stage = "screenwriting_versions"
+            first.files.write("/workspace/input-lab/setup.md",
+                (ROOT / "skills/input-lab-screenwriting/examples/01-story-setup.md").read_text(), user=settings.sandbox_user)
+            command = "python3 /skills/input-lab-screenwriting/scripts/project.py /workspace/input-lab/project "
+            saved = check_delivery(json.loads(run(first, command + "save setup /workspace/input-lab/setup.md")), 1)
+            assert saved["ref"] == "setup@v001" and saved["approved"] is False
+            republished = check_delivery(json.loads(run(first, command + "publish setup@v001")), 1)
+            assert republished["manifest_path"] != saved["manifest_path"]
+            status = json.loads(run(first, command + "status"))
+            assert status["setup"]["latest"]["ref"] == "setup@v001"
+            assert status["setup"]["confirmed"] is None
+            record(stage, ref=saved["ref"], manifest_path=saved["manifest_path"])
+
+            stage = "input_lab_pdf_contents"
+            program = (
+                "import json; from pypdf import PdfReader; "
+                "audit=PdfReader('/workspace/input-lab/audit.pdf'); "
+                "nicholl=PdfReader('/workspace/input-lab/nicholl.pdf'); "
+                "assert '雨夜归程' in ''.join(audit.pages[0].extract_text().split()), 'Audit cover title missing'; "
+                "assert '河灯熄灭以前' in ''.join(nicholl.pages[0].extract_text().split()), 'Nicholl cover title missing'; "
+                "print(json.dumps({'audit_pages':len(audit.pages),'nicholl_pages':len(nicholl.pages)}))"
+            )
+            details = json.loads(run(first, "python3 -c " + shlex.quote(program)))
+            assert details["audit_pages"] == audit["pages"] and details["nicholl_pages"] == nicholl["pages"]
+            provider.flush(first)
+            record(stage, **details)
+
+        elif args.script_eval or args.story_scoring:
+            stage = "story_scoring_dependencies" if args.story_scoring else "script_eval_dependencies"
+            base = "/skills/input-lab-story-scoring" if args.story_scoring else "/skills/input-script-evaluation"
             probe = provider.run(first, "python3 -c 'import reportlab, pypdf, PIL'", timeout=15)
             if probe.exit_code:
                 # Match the public index used when building the AGS image.
@@ -108,16 +202,24 @@ def main():
                 run(first, "python3 -m pip install --user --timeout 10 --retries 1" + index + " -r "
                     + base + "/requirements.txt", timeout=120)
             record(stage)
-            stage = "script_eval_render"
+            stage = "story_scoring_render" if args.story_scoring else "script_eval_render"
+            sample = "/assets/sample-report.json" if args.story_scoring else "/examples/example-report.md"
+            output_path = "/workspace/story-scoring-check.pdf" if args.story_scoring else "/workspace/script-evaluation-check.pdf"
+            fixture_flag = " --allow-fixture" if args.story_scoring else ""
             output = json.loads(run(first, "python3 -X utf8 " + base + "/scripts/render_report.py "
-                + base + "/examples/report-data.json /workspace/script-evaluation-check.pdf", timeout=120))
+                + base + sample + (" " if args.story_scoring else " -o ") + output_path + fixture_flag, timeout=120))
             assert output["status"] == "succeeded"
-            assert output["body_score"] == "49.0" and output["overall_score"] == 60
+            if args.story_scoring:
+                assert output["total_score"] == "66.9" and output["grade"] == "基本成立"
+            else:
+                assert output["total_score"] == 74 and output["grade"] == "B 档"
+            required_sections = (("剧本定位", "核心修改意见", "高潮与结局") if args.story_scoring
+                                 else ("电影化叙事", "修改方案"))
             program = (
                 "import json; from pypdf import PdfReader; "
-                "pdf=PdfReader('/workspace/script-evaluation-check.pdf'); "
+                f"pdf=PdfReader({output_path!r}); "
                 "text='\\n'.join(p.extract_text() or '' for p in pdf.pages); "
-                "assert '打分细则' in text and '优化与改写建议' in text; "
+                f"assert all(section in text for section in {required_sections!r}); "
                 "print(json.dumps({'pages':len(pdf.pages)}))"
             )
             details = json.loads(run(first, "python3 -c " + shlex.quote(program)))
@@ -125,7 +227,7 @@ def main():
             from app.sandbox.artifacts import SandboxManifest
             manifest = SandboxManifest.model_validate_json(first.files.read(
                 output["manifest_path"], user=settings.sandbox_user))
-            assert manifest.files[0].path == output["path"]
+            assert any(item.path == output["path"] for item in manifest.files)
             content = first.files.read(output["path"], format="bytes", user=settings.sandbox_user)
             assert content[:5] == b"%PDF-"
             provider.flush(first)

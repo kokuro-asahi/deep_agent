@@ -6,14 +6,17 @@ export function isSandboxArtifactUrl(value) {
 const workspaceUrl = (value) => value.startsWith('/v1/') ? `/_ui${value}` : value;
 
 export function isPdfPreview(metadata) {
-  if (metadata.preview_status !== "ready" || metadata.preview_mime_type !== "application/pdf") return false;
-  if (isSandboxArtifactUrl(metadata.preview_url) && isSandboxArtifactUrl(metadata.url))
-    return metadata.preview_url.toLowerCase().endsWith(".pdf");
-  return false;
+  return !!pdfPreviewUrl(metadata);
 }
 
 export function pdfPreviewUrl(metadata) {
-  if (isSandboxArtifactUrl(metadata.preview_url)) return workspaceUrl(metadata.preview_url);
+  if (metadata.preview_status === "ready" && metadata.preview_mime_type === "application/pdf"
+      && isSandboxArtifactUrl(metadata.url) && isSandboxArtifactUrl(metadata.preview_url)
+      && metadata.preview_url.toLowerCase().endsWith(".pdf")) return workspaceUrl(metadata.preview_url);
+  // Older PDF deliveries only contain a download URL. Request an inline response
+  // through the same signed descriptor instead of embedding an attachment download.
+  if (isSandboxArtifactUrl(metadata.url) && metadata.url.toLowerCase().endsWith(".pdf")
+      && !(metadata.size_bytes > 50 * 1024 * 1024)) return `${workspaceUrl(metadata.url)}?preview=true`;
   return "";
 }
 

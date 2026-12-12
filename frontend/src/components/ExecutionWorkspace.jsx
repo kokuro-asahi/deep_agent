@@ -14,17 +14,18 @@ export default function ExecutionWorkspace({ state, workspace, children }) {
   const completed = state.plan.todos.filter((todo) => todo.status === 'completed').length;
   const active = tasks.filter((task) => ['pending', 'running', 'cancelling'].includes(task.status)).length;
   const hasDetails = !!(state.plan.todos.length || tasks.length || tools.length || state.subtaskError);
-  const hasWork = hasDetails || ['running', 'failed'].includes(state.plan.status);
+  const hasWork = hasDetails || ['running', 'cancelling', 'cancelled', 'failed'].includes(state.plan.status);
   const open = preference ?? (hasDetails && wide && !state.workspaceFiles.open);
   const resize = useExecutionResize(open, () => setPreference(true));
   const tab = selectedTab || (state.plan.todos.length || state.plan.status === 'running' ? 'plan' : tasks.length ? 'agents' : 'activity');
   const tabs = [{ id: 'plan', label: '执行计划', count: state.plan.todos.length },
     { id: 'agents', label: '子 Agent', count: tasks.length }, { id: 'activity', label: '工具记录', count: tools.length }];
   const failed = state.plan.status === 'failed' || tasks.some((task) => task.status === 'failed');
-  const running = state.busy || active > 0 || state.plan.status === 'running';
-  const status = running ? '执行中' : failed ? '运行中断' : state.plan.status === 'completed' ? '本轮已结束' : '执行记录';
+  const stopping = state.plan.status === 'cancelling', stopped = state.plan.status === 'cancelled';
+  const running = !stopped && (state.busy || active > 0 || state.plan.status === 'running');
+  const status = stopping ? '正在停止' : stopped ? '已停止' : running ? '执行中' : failed ? '运行中断' : state.plan.status === 'completed' ? '本轮已结束' : '执行记录';
   const current = state.plan.todos.find((todo) => todo.status === 'in_progress');
-  const description = running ? current?.content || state.plan.label : '查看计划、分工与工具记录';
+  const description = stopping ? '正在结束本轮任务及其子 Agent…' : stopped ? '已保留生成内容和文件' : running ? current?.content || state.plan.label : '查看计划、分工与工具记录';
   function close() { setPreference(false); toggle.current?.focus(); }
   useEffect(() => {
     if (typeof window.matchMedia !== 'function') return;
@@ -52,7 +53,7 @@ export default function ExecutionWorkspace({ state, workspace, children }) {
     {hasWork && <div className="execution-summary">
       <button ref={toggle} className="execution-toggle" type="button" aria-expanded={open} aria-controls="executionPanel"
         onClick={() => setPreference(!open)}>
-        <span className={`execution-indicator${running ? ' running' : failed ? ' failed' : ''}`} aria-hidden="true">{running ? '' : failed ? '!' : '✓'}</span>
+        <span className={`execution-indicator${running ? ' running' : failed && !stopped ? ' failed' : ''}`} aria-hidden="true">{running ? '' : stopped ? '■' : failed ? '!' : '✓'}</span>
         <strong>{status}</strong><span className="execution-summary-description">{description}</span>
         <span className="execution-summary-count">{state.plan.todos.length ? `${completed}/${state.plan.todos.length} 步` : ''}{active ? ` · ${active} 个 Agent 进行中` : ''}</span>
         <span className="execution-toggle-label">{open ? '收起详情' : '执行详情'} <span aria-hidden="true">{open ? '›' : '‹'}</span></span>
@@ -80,7 +81,7 @@ export default function ExecutionWorkspace({ state, workspace, children }) {
           }}>{item.label}<span>{item.count}</span></button>)}</div>
         <div className="execution-panel-body">
           <section id="execution-plan" role="tabpanel" aria-labelledby="execution-tab-plan" hidden={tab !== 'plan'}>
-            {state.plan.todos.length || state.plan.status === 'running' ? <TaskPlan plan={state.plan} />
+            {state.plan.todos.length || ['running', 'cancelling', 'cancelled'].includes(state.plan.status) ? <TaskPlan plan={state.plan} />
               : <p className="execution-empty">暂时没有执行计划，Agent 拆解任务后会显示在这里。</p>}
           </section>
           <section id="execution-agents" role="tabpanel" aria-labelledby="execution-tab-agents" hidden={tab !== 'agents'}>

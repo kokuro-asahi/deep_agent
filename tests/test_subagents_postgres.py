@@ -30,6 +30,7 @@ def queue_database(request, monkeypatch):
                 monkeypatch.setattr(queue, "connection", pool.connection)
                 with pool.connection() as conn:
                     conn.execute("CREATE TABLE agent_threads (user_id TEXT, thread_id TEXT, context_version INTEGER, PRIMARY KEY(user_id, thread_id))")
+                    conn.execute("CREATE TABLE agent_runs (run_id TEXT PRIMARY KEY, status TEXT)")
                     conn.execute("CREATE TABLE agent_session_runs (user_id TEXT, thread_id TEXT, run_id TEXT)")
                     conn.execute("INSERT INTO agent_threads VALUES ('alice','chat',1), ('bob','chat',1)")
                     setup_subagents(conn)

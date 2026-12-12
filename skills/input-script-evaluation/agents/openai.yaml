@@ -1,0 +1,5 @@
+interface:
+  display_name: "影谱剧本评估"
+  short_description: "纯粹从剧作与视听质量评估电影剧本，交付分项评分雷达图、剧本定位、编剧深度诊断与改稿方案"
+  brand_color: "#205EAC"
+  default_prompt: "使用 $input-script-evaluation 评估这部电影剧本并生成影谱剧本评估报告。"

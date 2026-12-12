@@ -4,11 +4,11 @@ import { isPdfPreview, pdfPreviewUrl, safeHttpUrl } from '../artifacts.js';
 import { planSummary } from '../workspace.js';
 
 export function TaskPlan({ plan }) {
-  const ended = ['completed', 'failed'].includes(plan.status);
+  const ended = ['completed', 'failed', 'cancelled'].includes(plan.status);
   const labels = { pending: '待执行', in_progress: '执行中', completed: '已完成' };
   const completed = plan.todos.filter((todo) => todo.status === 'completed').length;
   return <div className="task-plan-slot"><details id="taskPlan" className="task-plan" open
-    hidden={!plan.todos.length && plan.status !== 'running'}>
+    hidden={!plan.todos.length && !['running', 'cancelling', 'cancelled'].includes(plan.status)}>
     <summary><strong>{plan.todos.length ? '执行计划' : '任务进度'}</strong><span>{planSummary(plan)}</span></summary>
     {!!plan.todos.length && <div className="plan-meter" role="progressbar" aria-label="计划完成进度" aria-valuemin={0}
       aria-valuemax={plan.todos.length} aria-valuenow={completed}><span style={{ width: `${completed / plan.todos.length * 100}%` }} /></div>}
@@ -17,7 +17,7 @@ export function TaskPlan({ plan }) {
       return <li key={index} className={`plan-step ${unconfirmed ? 'unconfirmed' : todo.status}`}>
         <span className="plan-step-marker" aria-hidden="true">{todo.status === 'completed' ? '✓' : index + 1}</span>
         <div className="plan-step-copy">
-        <span className="plan-step-status">{unconfirmed ? plan.status === 'failed' ? '未完成' : '未确认完成' : labels[todo.status]}</span>
+        <span className="plan-step-status">{unconfirmed ? ['failed', 'cancelled'].includes(plan.status) ? '未完成' : '未确认完成' : labels[todo.status]}</span>
         <span className="plan-step-content">{todo.content}</span>
         </div>
       </li>;
@@ -60,12 +60,12 @@ export function Artifact({ block }) {
       aria-label={metadata.file_name || '生成视频'} src={safeHttpUrl(metadata.preview_url) || url} />}
     {isPdfPreview(metadata) ? <details className="file-preview" onToggle={(event) => {
       if (event.currentTarget.open) setPreviewOpen(true);
-    }}><summary>预览 PPT</summary>
-      <iframe title={`${metadata.file_name || 'PPT'} 预览`} loading="lazy" referrerPolicy="no-referrer"
+    }}><summary>{isPpt ? '预览 PPT' : '预览文件'}</summary>
+      <iframe title={`${metadata.file_name || '文件'} 预览`} loading="lazy" referrerPolicy="no-referrer"
         src={previewOpen ? `${pdfPreviewUrl(metadata)}#view=FitH` : undefined} />
       <p>预览与生成文件一致，可在窗口中翻页和缩放。
         <a href={pdfPreviewUrl(metadata)} target="_blank" rel="noopener noreferrer">在新标签页打开预览</a></p>
-    </details> : metadata.preview_status === 'unavailable' && <small className="file-preview-unavailable">预览暂不可用，可下载 PPT 查看。</small>}
+    </details> : metadata.preview_status === 'unavailable' && <small className="file-preview-unavailable">预览暂不可用，可下载{isPpt ? ' PPT ' : '文件'}查看。</small>}
   </div>;
 }
 
@@ -128,6 +128,12 @@ export function ToolMessage({ message: { data, status } }) {
 
 const Message = memo(function Message({ message }) {
   if (message.role === 'tool') return <ToolMessage message={message} />;
+  if (message.role === 'error') return <article className="message error" role="alert">
+    <div className="message-role">⚠ {message.error?.code === 'MODEL_PROVIDER_FAILED' ? '模型调用失败' : '任务执行失败'}</div>
+    <div className="message-content">{message.text}</div>
+    {message.error?.retryable === false && <p className="run-error-guidance">请先处理上述问题，再重新发送请求。</p>}
+    {message.runId && message.runId !== '-' && <small className="run-error-reference">排查编号：{message.runId}</small>}
+  </article>;
   return <article className={`message ${message.role}`}>
     <div className="message-role">{{ user: '你', assistant: 'Agent', error: '提示' }[message.role] || message.role}</div>
     <div className="message-content">

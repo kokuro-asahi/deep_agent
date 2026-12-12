@@ -1,0 +1,3 @@
+interface:
+  display_name: '电影剧本故事质量评分'
+  short_description: '依据剧本场次证据，为电影故事打分、诊断核心问题并生成改稿报告'

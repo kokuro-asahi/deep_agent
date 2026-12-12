@@ -79,6 +79,19 @@ def test_last_call_can_save_progress_and_finish_normally(sandbox, monkeypatch, e
     assert "剩余 0" in prompts[2]
 
 
+def test_exact_budget_with_unchecked_output_preserves_handoff_without_claiming_success(sandbox, monkeypatch, events):
+    data = dict(version=1, objective="交付并自检报告", inputs=[],
+                outputs=[dict(id="report", path="report.md", acceptance=["完整报告且已自检"])])
+    backend, row, model = run_worker(sandbox, monkeypatch, [
+        AIMessage(content="", tool_calls=[call("write_file", "save", file_path="/workspace/subtasks/sub_1/report.md", content="待自检的报告")]),
+        AIMessage(content="正文已保存，额度用尽，尚未自检。请保留原标准续做。"),
+    ], limit=1, instructions=json.dumps(data))
+    assert row["status"] == "failed"
+    assert "尚未完成" in row["error"]
+    assert "尚未自检" in row["result"]
+    assert {item["path"].split("/")[-1] for item in row["files"]} == {"report.md", "progress.json", "final_response.md"}
+
+
 def test_provider_ignoring_text_only_closeout_cannot_loop_or_write(sandbox, monkeypatch, events):
     backend, row, model = run_worker(sandbox, monkeypatch, [
         AIMessage(content="", tool_calls=[call("write_file", "first", file_path="/workspace/subtasks/sub_1/first.md", content="已保存")]),
@@ -179,6 +192,7 @@ def test_failed_tool_consumes_budget_and_is_logged(monkeypatch, sandbox, events)
     assert "剩余 0" in str(model.received[1][0].content)
     terminal = [event for event in events if event["status"] != "started"]
     assert len(terminal) == 1
+    assert terminal[0]["status"] == "failed"
     assert terminal[0]["output_summary"]["executed_calls"] == 1
 
 

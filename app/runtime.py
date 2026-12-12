@@ -47,9 +47,9 @@ class AgentRuntime:
         # that were not selected for a thread out of that thread's discovery scope.
 
     def deep_agent_kwargs(self, skill_paths: list[str] | None = None, active_skill_ids: tuple[str, ...] = (), *, child: bool = False, model_id: str | None = None, model_spec: ModelConnectionSpec | None = None, thinking_options: ThinkingOptions | None = None) -> dict[str, Any]:
-        from langchain.agents.middleware import TodoListMiddleware
+        from langchain.agents.middleware import TodoListMiddleware, ToolErrorMiddleware
 
-        from app.agent_middleware import RolePromptMiddleware
+        from app.agent_middleware import RolePromptMiddleware, RunCancellationMiddleware
 
         model_options = {}
         if model_spec is not None:
@@ -60,9 +60,9 @@ class AgentRuntime:
             model_options["thinking_options"] = thinking_options
         kwargs: dict[str, Any] = {
             "model": self.create_model(**model_options),
-            "tools": get_agent_tools(active_skill_ids),
+            "tools": get_agent_tools(() if child else active_skill_ids),
             "checkpointer": self.checkpointer,
-            "middleware": [RolePromptMiddleware(), TodoListMiddleware()],
+            "middleware": [RunCancellationMiddleware(), RolePromptMiddleware(), TodoListMiddleware()],
         }
         if getattr(self.settings, "subagents_enabled", False):
             from app.subagents import CONTROL_TOOLS, SubagentControlMiddleware, compiled_subagents
@@ -70,41 +70,47 @@ class AgentRuntime:
             if not child:
                 from app.task_contract import subagent_tool_limit
                 kwargs["middleware"].append(SubagentControlMiddleware(
-                    getattr(self.settings, "max_tool_calls", 0), subagent_tool_limit(self.settings)))
+                    getattr(self.settings, "max_tool_calls", 0), subagent_tool_limit(self.settings),
+                    concurrency=getattr(self.settings, "subagent_concurrency", 4)))
                 kwargs["tools"] = [*kwargs["tools"], *CONTROL_TOOLS]
                 kwargs["subagents"] = compiled_subagents()
         if child:
             kwargs["checkpointer"] = None
-            # Video jobs and uploaded media belong to the authenticated main
-            # conversation; isolated child workspaces cannot submit these jobs.
-            video_tools = {"submit_image_video", "submit_audio_video", "get_video_status", "download_video"}
+            # Skill tools are loaded only for the main agent. Children receive
+            # selected instructions, while their workspace capabilities stay separate.
+            main_only_tools = {"submit_image_video", "submit_audio_video", "get_video_status", "download_video"}
             kwargs["tools"] = [item for item in kwargs["tools"]
-                               if getattr(item, "name", getattr(item, "__name__", "")) not in video_tools]
+                               if getattr(item, "name", getattr(item, "__name__", "")) not in main_only_tools]
         skills = skill_paths or []
         if getattr(self.settings, "sandbox_enabled", False) and not child:
             from deepagents.backends.composite import CompositeBackend
             from deepagents.backends.state import StateBackend
             from app.sandbox.backend import SANDBOX_PROMPT, TencentSandboxBackend, selected_skills_backend
-            from app.sandbox.artifacts import make_publish_sandbox_files
+            from app.sandbox.artifacts import ManifestValidationError, make_publish_sandbox_files
 
             catalog, skill_files = selected_skills_backend(self.settings, active_skill_ids)
             kwargs["tools"] = [*kwargs["tools"], make_publish_sandbox_files(self.get_sandbox_manager(), skill_files)]
+            kwargs["middleware"].append(ToolErrorMiddleware(
+                lambda exc, request: exc.message if isinstance(exc, ManifestValidationError) else None,
+                tools=["publish_sandbox_files"],
+            ))
             kwargs["backend"] = CompositeBackend(
                 default=TencentSandboxBackend(self.get_sandbox_manager(), skill_files),
                 routes={"/skills/": catalog, "/state/": StateBackend()},
                 artifacts_root="/state",
             )
-            kwargs["system_prompt"] = SANDBOX_PROMPT
+            kwargs["system_prompt"] = (SANDBOX_PROMPT +
+                f"\n当前每条 execute 的执行上限为 {self.settings.sandbox_command_timeout_seconds} 秒。\n")
             if skills:
                 kwargs["skills"] = ["/skills/"]
         elif skills:
             from deepagents.backends.composite import CompositeBackend
-            from deepagents.backends.filesystem import FilesystemBackend
             from deepagents.backends.state import StateBackend
+            from app.sandbox.backend import ReadOnlySkillBackend
 
             kwargs["backend"] = CompositeBackend(
                 default=StateBackend(),
-                routes={path: FilesystemBackend(root_dir=self.filesystem_root() / path.strip("/")) for path in skills},
+                routes={path: ReadOnlySkillBackend(root_dir=self.filesystem_root() / path.strip("/")) for path in skills},
             )
             # DeepAgents discovers child directories of each source, not the source itself.
             kwargs["skills"] = ["/"]
@@ -196,6 +202,13 @@ class AgentRuntime:
                 skills = ["/skills/"] if selected else []
             if read_only:
                 kwargs["tools"] = [item for item in kwargs["tools"] if getattr(item, "name", getattr(item, "__name__", "")) in READ_TOOLS]
+            from app.skill_tools import SkillToolRegistry
+
+            child_tools = SkillToolRegistry(self.settings).subagent_tools_for(selected, agent_name, workspace)
+            existing = {getattr(item, "name", getattr(item, "__name__", "")) for item in kwargs["tools"]}
+            if existing.intersection(tool.__name__ for tool in child_tools):
+                raise RuntimeError("Skill child tools conflict with built-in tools")
+            kwargs["tools"].extend(child_tools)
             fs_kwargs = {}
             if workspace is not None:
                 fs_kwargs["tools"] = ["ls", "read_file", "write_file", "edit_file", "glob", "grep"]

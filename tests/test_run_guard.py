@@ -42,6 +42,7 @@ def admission(monkeypatch):
     monkeypatch.setattr(business_store, "get_or_create_thread", lambda user, thread, *args:
                         {"thread_id": thread or "new", "context_version": 1})
     monkeypatch.setattr(business_store, "get_thread", lambda *args: {"thread_id": "chat"})
+    monkeypatch.setattr("app.run_events.run_event_store.get_run", lambda *args: {"status": "running"})
     return active
 
 

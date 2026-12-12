@@ -10,6 +10,7 @@ Phase-one backend for the Agent interface described in the attached API and tech
   - `GET /v1/runs/{run_id}/events` subscribes to persisted SSE output. Each event has an `id`;
     reconnect with `?after=<id>` or `Last-Event-ID` to replay only later events.
   - `GET /v1/runs/{run_id}` returns durable status and the final result. Both GET endpoints take a required `user_id` query parameter matching the run.
+  - `POST /v1/runs/{run_id}/cancel?user_id=...` stops this run and its queued/running subagents. Returns HTTP `200` with `{run_id, user_id, thread_id, status}`; repeat requests are safe. Unknown runs or a mismatched `user_id` return `404`.
     The integration API does not require login, cookies, or bearer tokens.
   - When `thread_id` is empty, provide either `agent_role` or `agent_prompt`.
   - `agent_role` must be one of `general_assistant`, `enterprise_policy_advisor`, `子健diy`, `director`, `cinematographer`, `art_director`, `screenwriter`, or `storyboard_artist`, or `null`.
@@ -18,6 +19,11 @@ Phase-one backend for the Agent interface described in the attached API and tech
   - When `thread_id` is provided, it must already exist; unknown threads return `404`.
   - Role system prompts are loaded from `app/prompts/roles/*.md`.
 - `GET /v1/threads/{thread_id}/messages` for reverse chronological Q&A pagination.
+  每轮问答的 `tool_messages` 按执行顺序返回工具调用与回调；每项包含 `role`
+  （`tool_call` 或 `tool_callback`）、`content` 和 `created_at`。
+  `content` 中的调用记录包含 `tool_call_id`、`tool_name`、`arguments`，回调记录包含
+  `tool_call_id`、`tool_name`、`status`、`result`（失败时可包含 `error`）。
+  无工具记录时返回空数组；分页数量仍按问答轮次计算。内置网页历史接口同样返回这些字段。
 - `DELETE /v1/threads/{thread_id}?user_id=...` permanently deletes an idle conversation and its stored context.
 - Custom DeepAgents tools are registered from `app/tools.py`, including time lookup and Bocha web search.
 - DeepAgents/LangGraph `PostgresSaver` stores model checkpoints in PostgreSQL.
@@ -32,6 +38,21 @@ Phase-one backend for the Agent interface described in the attached API and tech
 - Durable local background subagents with parallel execution, progress, cancellation, and parent-agent synthesis.
 
 关闭、刷新页面、退出登录或切换会话只断开进度订阅，主 Agent 与子 Agent 会继续执行。
+执行时，输入框右侧显示“停止本轮任务”。点击后，当前轮次进入 `cancelling`，取消本轮排队
+子任务并通知主 Agent 和执行中的子 Agent 停止；其他会话和其他轮次不受影响。取消标记保存
+在 PostgreSQL 中，请求可以由另一后端进程处理。页面显示“正在停止”，待主任务、子任务
+清理完成并释放会话执行锁后，收到 `run.cancelled` 并显示“已停止”（`cancelled`），恢复发送。
+已结束的任务再次请求取消会返回原终态，不改写完成或失败结果；完成与取消以数据库先接受
+的状态变更为准。`stream=false` 的同步调用也可由另一个请求通过该接口停止，并返回
+`status=cancelled`。内置网页对应接口为 `POST /_ui/v1/runs/{run_id}/cancel`，使用当前登录用户。
+
+停止会保留已输出的文字、工具记录、生成文件和已完成子任务，刷新后仍可查看；本轮未返回
+结果的工具显示“结果未确认”。模型和工具调用在执行边界检查停止标记，同步调用须等待
+当前调用退出后才能完成清理，因此停止可能需要一段时间。已提交的外部视频生成等任务
+不会自动取消，已发生的外部操作不回滚。停止期间刷新会恢复 `active_run_id` 和订阅；
+订阅也可能通过 `run.snapshot` 返回 `cancelled` 终态。若服务进程在清理完成前退出，重启后
+仍按执行中断处理，不自动重放外部操作。
+
 重新打开正在执行的会话时，消息接口返回 `active_run_id`；网页加载历史消息后从头回放该轮
 已保存的进度，并继续订阅后续事件。网络中断时自动按最后的事件编号重连，不重新提交任务；
 连续重连失败时保留运行状态并提供“重新连接”。后台任务继续持有原有的会话执行锁和沙箱保活，
@@ -282,36 +303,46 @@ python scripts/check_reference_image_flow.py \
 脚本验证登录上传、会话图片导入、Agent 实际传递参考图、编辑出图与 COS 下载，
 结束后删除自己的源上传、回收自己的沙箱并停用测试账号，保留结果供核对。
 
-## Wan 视频生成
+## MiniMax-H3 视频生成
 
-开启 `VIDEO_GENERATION_ENABLED=true` 并重启后端后，主 Agent 可使用两套 Wan2.2 服务：
+开启 `VIDEO_GENERATION_ENABLED=true` 并重启后端后，主 Agent 可使用 MiniMax-H3 Ref2VA 服务，无需选择 skill：
 
 | 工具 | 用途 |
 | --- | --- |
-| `submit_image_video(image, prompt, parameters)` | 图片变为视频，默认 81 帧、16 FPS，约 5 秒 |
-| `submit_audio_video(image, audio, prompt, parameters)` | 图片随已有音频说话或唱歌，音频最长 60 秒 |
+| `submit_image_video(image, prompt, parameters, request_key)` | 参考图片生成带声音的视频，默认 5 秒、24 FPS、短边 768、50 步；多路模式使用唯一镜头尝试标识 |
+| `submit_audio_video(image, audio, prompt, parameters)` | 参考图片和已有音频生成音视频，不保证精确口型同步或逐字复现 |
 | `get_video_status(task_id, wait_seconds=60)` | 按原任务等待；不传 task_id 列出当前会话最近任务 |
 | `download_video(task_id)` | 下载已完成的 MP4、上传 COS，并在消息中展示播放器和下载链接 |
 
-配置默认使用 `WAN_I2V_BASE_URL=http://10.1.80.12:9016` 和
-`WAN_S2V_BASE_URL=http://10.1.80.12:9116`，地址不带 `/v1`，服务无需 API Key。
+保留既有 `WAN_*` 环境变量名，两个服务地址均默认使用 `http://10.1.80.12:9216`，
+即 `WAN_I2V_BASE_URL` 和 `WAN_S2V_BASE_URL`。地址不带 `/v1`，服务无需 API Key。
 HTTP 请求绕过环境代理。素材来自当前主会话，需启用 `SANDBOX_ENABLED`；图片支持
 附件或 `generate_image` 返回的 `/workspace/...` 路径及当前会话的文件链接，沿用当前图片输入的
 10 MiB、2000 万像素限制。音频只接受当前会话的 WAV、MP3、M4A、FLAC、OGG 文件，
-大小受附件上传限制和 Wan 的 64 MiB 上限共同约束。S2V 不提供文字转语音。
+大小受附件上传限制和工具的 64 MiB 上限共同约束。素材通过 `conditions` 的 data URI
+直接随 `/v1/videos` 请求传递，不再调用 `/v1/files`，不暴露 COS 凭证或公共素材链接。
 
-`parameters` 可设置 `size`、`frame_num`、`steps`、`seed`、`negative_prompt`、
-`guidance_scale`、`shift` 和 S2V 的 `num_clip`。I2V 帧数必须为 4n+1（17–161），
-S2V 为 4n（16–160）；想覆盖整段音频时省略 `num_clip`，单段预览才设为 1。
-服务的 size 是面积预算，实际宽高以服务结果为准，帧率固定 16 FPS。
+`parameters` 可设置 `seconds`（4–15 整数秒，默认 5）、`short_edge`（固定 768）、
+`aspect_ratio`（16:9、9:16、1:1、4:3、3:4）、`steps`（2–80，默认 50）、`seed`、
+`shift`（默认 12）和 `audio_flow_shift`（默认 3）。
+不支持旧 Wan 的 `size`、`frame_num`、`guidance_scale`、`negative_prompt`、`num_clip`；帧率为 24 FPS，
+服务会对齐实际帧数，时长与宽高以生成文件为准。参考图片不保证作为首帧；
+当前模型不支持纯文生视频和首尾帧约束，音频参考不自动决定输出时长。
 
 可直接上传图片后说“让这张图动起来，镜头缓慢推进，请生成视频”；
-同时上传人物图和音频后说“让这个人物跟随这段音频说话，请生成视频”。
-只有文字素材时，Agent 可先调用生图工具取得首帧，再提交图生视频。
+同时上传人物图和音频后说“参考这张人物图和这段音频生成视频”。
+只有文字素材时，Agent 可先调用生图工具取得参考图，再提交图生视频。
 
-任务的 `wan_...` 标识、服务根地址、远端 `video_...` ID、状态和交付结果持久保存于
+任务保留 `wan_...` 本地标识；服务根地址、远端 UUID、状态和交付结果持久保存于
 `agent_video_jobs`，查询和下载使用当前业务用户、当前会话的任务。
-每个会话对每套服务同时保留一个在途任务，重复提交工具调用会返回已有任务。
+I2V 默认每会话两个在途任务，对应 `WAN_I2V_CONCURRENCY=2` 和当前服务的双 worker；
+多个独立服务可用逗号分隔的 `WAN_I2V_BASE_URLS`，每地址一个槽位，最多四路。
+多路模式每个镜头尝试必须传入唯一 `request_key`（如 `EP01-S001-v1`）；相同标识
+重放复用原任务，包括已完成和提交结果不确定的任务。素材或参数变更使用新版本标识。
+槽位满返回 `capacity_full`，不创建新任务；查询原任务释放槽位后继续提交待办镜头。
+S2V 保留单任务逻辑。查询不传 ID 时同时返回实际 I2V 并发上限。
+原生 `in_progress` 状态映射为持久化的 `processing`，失败原因从 `error.message` 提取。
+使用相同 `request_key` 会复用已失败的尝试；修复输入或接口后重新生成请使用新版本标识。
 生成期间每 10 秒查询一次，每次工具最多等待 60 秒；达到工具预算后可在同一会话继续询问。
 关闭页面不会取消模型端任务；任务不会自动取消，也不会自动推送完成结果，需由 Agent 查询并交付。
 
@@ -327,6 +358,10 @@ MP4 下载上限由 `VIDEO_MAX_DOWNLOAD_BYTES` 控制（默认 512 MiB），新�
 验证：`python -m pytest -q tests/test_video_generation.py`；
 持久化、并发与隔离验证：`python -m pytest -q tests/test_video_jobs_postgres.py --video-postgres`，
 后者仅使用临时独立 schema，结束后清理。
+
+「短剧制作（I2V）」技能另提供 `review_storyboard_images`，将锁定人设、场景要求和
+真实候选图交给默认多模态 LLM 独立审核，不需要额外模型配置。候选图未通过时先调用
+现有参考图编辑接口修图并复审，通过后才用于该技能的 I2V 制作。
 
 完整真实链路验收（会实际提交一次 2 步短视频推理）：
 
@@ -347,6 +382,10 @@ python scripts/check_video_flow.py --kind s2v --audio /path/to/speech.wav --outp
 支持 16:9 版式、四种主题、文字要点、图片和演讲者备注，每份 1–50 页。
 前端按 `artifact.created` / `artifacts` 展示文件，直接使用 `metadata.url` 下载、
 `metadata.preview_url` 预览。`preview_status` 为 `ready` 时可预览；转换失败仍保留 PPTX。
+公开 `/v1` 接口返回有效期一小时的 COS 签名直链，`metadata.expires_at` 为过期时间；
+重新查询消息历史或重放 SSE 会刷新地址。内置网页继续使用同源文件接口。
+直接交付的 PDF（不超过 50 MiB）也会自动返回 PDF 预览信息，并可在对话文件卡片中展开。
+历史 PDF 交付链接可追加 `?preview=true` 获取内嵌 PDF 响应；原下载链接保持下载行为。
 配置见 [技能环境说明](skills/ppt-generation/references/environment.md)。
 
 ## Skills
@@ -690,7 +729,7 @@ same `error` object.
 | `POST /v1/runs` | `404` | `THREAD_NOT_FOUND` | `false` | Provided `thread_id` does not exist for the user. |
 | `POST /v1/runs` | `run.failed` / JSON `status=failed` | `IMAGE_DOWNLOAD_FAILED` | depends on cause | Image URL is invalid or the image preflight download failed. |
 | `POST /v1/runs` | `run.failed` / JSON `status=failed` | `ATTACHMENT_IMPORT_FAILED` | depends on cause | Source attachment could not be validated, downloaded, persisted or read in the session sandbox. |
-| `POST /v1/runs` | `run.failed` / JSON `status=failed` | `MODEL_PROVIDER_FAILED` | `true` | Model provider or LangChain model call failed. |
+| `POST /v1/runs` | `run.failed` / JSON `status=failed` | `MODEL_PROVIDER_FAILED` | depends on cause | Model provider or LangChain model call failed. Messages include a Chinese explanation, recovery guidance, and the redacted upstream error. Provider HTTP 4xx errors are not retryable except 408 and 429; connection failures, timeouts, and HTTP 5xx errors are retryable. |
 | `POST /v1/runs` | `run.failed` / JSON `status=failed` | `TOOL_CALL_FAILED` | `true` | Agent tool execution failed. |
 | `POST /v1/runs` | `run.failed` / JSON `status=failed` | `DB_OPERATION_FAILED` | `true` | Database operation failed during run execution. |
 | `POST /v1/runs` | `run.failed` / JSON `status=failed` | `AGENT_RUN_FAILED` | `true` | Unclassified Agent execution failure. |

@@ -53,7 +53,8 @@ def api(monkeypatch):
                         {"run_id": run, "user_id": user, "status": "completed"}
                         if user == state.user_id and run == "run_external" else None)
 
-    async def subscribe(user, run, after):
+    async def subscribe(user, run, after, *, transform=None):
+        state.event_transform = transform
         state.calls.append(("events", user, run, after))
         yield 'event: run.snapshot\ndata: {"status":"completed"}\n\n'
 
@@ -87,8 +88,31 @@ def test_public_queries_ignore_invalid_cookie_and_authorization(api):
                               headers={**headers, "Last-Event-ID": "5"})
     assert response.status_code == 200 and "run.snapshot" in response.text
     assert api.calls[-1] == ("events", api.user_id, "run_external", 5)
+    assert api.event_transform.keywords == {'user_id': api.user_id}
     assert api.client.get("/v1/runs/run_external", params={"user_id": "other"}).status_code == 404
     assert api.client.get("/v1/runs/run_external/events", params={**params, "after": -1}).status_code == 422
+
+
+def test_public_json_history_and_subtasks_resolve_artifact_links(api, monkeypatch):
+    calls = []
+
+    def resolve(value, *, user_id):
+        calls.append(user_id)
+        if hasattr(value, 'model_dump'):
+            value = value.model_dump()
+        return {**value, 'message': 'resolved'} if 'status' in value else value
+
+    monkeypatch.setattr(public, 'public_artifact_links', resolve)
+    monkeypatch.setattr(public.subagent_store, 'list', lambda *args: [])
+    response = api.client.post('/v1/runs', json={'user_id': api.user_id, 'stream': False, 'agent_role': 'general_assistant',
+        'content': [{'type': 'text', 'text': 'hello'}]})
+    assert response.status_code == 200
+    assert response.json()['message'] == 'resolved'
+    assert response.headers['cache-control'] == 'no-store'
+    for suffix in ('messages', 'subtasks'):
+        response = api.client.get(f'/v1/threads/{api.thread_id}/{suffix}', params={'user_id': api.user_id})
+        assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+    assert calls == [api.user_id] * 3
 
 
 def test_public_workspace_summary_and_subtasks_use_external_business_id(api, monkeypatch):
@@ -121,8 +145,11 @@ def test_upload_and_artifact_do_not_use_workspace_auth(api, monkeypatch):
     response = api.client.post("/v1/attachments", params={"user_id": api.user_id},
                                files={"file": ("report.txt", b"report")})
     assert response.status_code == 201
-    monkeypatch.setattr(public, "artifact_response", lambda token, name: {"name": name})
-    assert api.client.get("/v1/artifacts/sandbox/descriptor/report.pdf").status_code == 200
+    monkeypatch.setattr(public, "artifact_response", lambda token, name, *, preview: {"name": name, "preview": preview})
+    response = api.client.get("/v1/artifacts/sandbox/descriptor/report.pdf")
+    assert response.status_code == 200 and response.json()["preview"] is False
+    response = api.client.get("/v1/artifacts/sandbox/descriptor/report.pdf?preview=true")
+    assert response.status_code == 200 and response.json()["preview"] is True
 
 
 def test_only_business_routes_appear_in_public_schema(api):

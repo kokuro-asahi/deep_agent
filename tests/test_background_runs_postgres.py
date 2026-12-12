@@ -136,3 +136,145 @@ def test_real_http_disconnect_then_reconnect_completes_without_resubmission(run_
         server_thread.join(10)
         sock.close()
         assert not server_thread.is_alive()
+
+
+def test_cancel_is_owned_idempotent_and_serializes_delegation_and_completion(run_database):
+    from app.subagent_store import subagent_store
+    store, _ = run_database
+    thread = store.get_or_create_thread("admin", None, "general_assistant", None, [])
+    store.create_run("parent", "admin", thread["thread_id"], {})
+    store.create_run("other", "admin", thread["thread_id"], {})
+    scope = {"user_id": "admin", "thread_id": thread["thread_id"], "context_version": 1, "run_id": "parent"}
+    first = subagent_store.enqueue(scope, "writer", "执行中的任务", 32)
+    subagent_store.claim("worker")
+    second = subagent_store.enqueue(scope, "writer", "排队中的任务", 32)
+    untouched = subagent_store.enqueue({**scope, "run_id": "other"}, "writer", "其他轮次", 32)
+    reader = RunEventStore()  # Simulate a request handled by another process.
+    assert reader.request_cancel("stranger", "parent") is None
+    assert reader.get_run("admin", "parent")["status"] == "running"
+    for _ in range(2):
+        assert reader.request_cancel("admin", "parent")["status"] == "cancelling"
+    with store.connection() as conn:
+        rows = {row["task_id"]: row["status"] for row in conn.execute("SELECT task_id,status FROM agent_subtasks").fetchall()}
+    assert rows == {first["task_id"]: "cancelling", second["task_id"]: "cancelled", untouched["task_id"]: "pending"}
+    with pytest.raises(ValueError, match="停止"):
+        subagent_store.enqueue(scope, "writer", "不允许再派发", 32)
+    assert store.complete_run("parent", "迟到的完成") is False
+    store.fail_run("parent", "ERROR", "迟到的失败", False)
+    assert reader.get_run("admin", "parent")["status"] == "cancelling"
+    subagent_store.finish(first["task_id"], "worker", "completed", "迟到的结果")
+    assert not subagent_store.cancelling_parent_tasks("parent")
+    assert reader.finish_cancel("admin", "parent")["status"] == "cancelled"
+    assert reader.request_cancel("admin", "parent")["status"] == "cancelled"
+    assert store.complete_run("other", "已完成") is True
+    assert reader.request_cancel("admin", "other")["status"] == "completed"
+
+
+@pytest.mark.parametrize("race", ["waiting", "failure"])
+def test_whole_round_cancel_saves_partial_history_drains_children_and_releases_lock(run_database, monkeypatch, race):
+    from types import SimpleNamespace
+    from app.background_runs import BackgroundRuns, subscribe_run
+    from app.schemas import RunRequest
+    from app.services import RunService
+    from app.subagents import SubagentWorker
+    from app.subagent_store import subagent_store
+    from app.observability import run_id_var
+
+    store, connect = run_database
+    if race == "failure":
+        monkeypatch.setattr("app.background_runs.POLL_SECONDS", 10)
+    parent_entered, child_entered = asyncio.Event(), asyncio.Event()
+    child_exited = []
+    thread = store.get_or_create_thread("admin", None, "general_assistant", None, [])
+
+    class ChildGraph:
+        async def astream(self, *args, **kwargs):
+            child_entered.set()
+            try:
+                await asyncio.Event().wait()
+                yield "updates", {}
+            finally:
+                child_exited.append(True)
+
+    settings = SimpleNamespace(subagents_enabled=True, agent_backend="deepagents", subagent_concurrency=1,
+                               subagent_timeout_seconds=60, subagent_max_tool_calls=10, max_tool_calls=10)
+    worker = SubagentWorker(settings, subagent_store,
+                            SimpleNamespace(get_subagent=lambda *args, **kwargs: ChildGraph()))
+    monkeypatch.setattr("app.subagents.subagent_worker", worker)
+
+    async def stream(self, *args):
+        scope = {"user_id": "admin", "thread_id": thread["thread_id"], "context_version": 1, "run_id": run_id_var.get()}
+        for description in ("执行中的子任务", "排队中的子任务"):
+            await asyncio.to_thread(subagent_store.enqueue, scope, "writer", description, 32)
+        yield {"type": "text", "text": "保留这段部分回复"}
+        yield {"type": "trace", "message": {"role": "tool_call", "content": [
+            {"tool_call_id": "unfinished", "tool_name": "task", "arguments": {"description": "执行中的子任务"}}]}}
+        parent_entered.set()
+        if race == "failure":
+            await child_entered.wait()
+            await asyncio.to_thread(RunEventStore().request_cancel, "admin", scope["run_id"])
+            raise RuntimeError("停止与工具异常同时发生")
+        await asyncio.Event().wait()
+
+    async def allow(*args): return {"blocked": False, "action": "allow"}
+    monkeypatch.setattr("app.agent.AgentClient.astream_events", stream)
+    monkeypatch.setattr("app.services.runtime.get_sandbox_manager", lambda: None)
+    monkeypatch.setattr("app.services.runtime.get_todos", lambda *args: [])
+    monkeypatch.setattr("app.model_guard.ModelDisclosureGuard.check", allow)
+
+    async def run():
+        manager, service = BackgroundRuns(), RunService()
+        worker.start()
+        try:
+            request = RunRequest(user_id="admin", thread_id=thread["thread_id"], content=[{"type": "text", "text": "整体停止"}])
+            accepted = await manager.submit(service, request)
+            owner = manager.tasks[accepted["run_id"]]
+            await asyncio.wait_for(parent_entered.wait(), 3)
+            await asyncio.wait_for(child_entered.wait(), 3)
+            await asyncio.to_thread(RunEventStore().request_cancel, "admin", accepted["run_id"])
+            await asyncio.wait_for(owner, 5)
+            result = await asyncio.to_thread(run_event_store.get_run, "admin", accepted["run_id"])
+            assert result["status"] == "cancelled" and result["message"] == "保留这段部分回复"
+            assert child_exited and service._run_guard.closed
+            tasks = await asyncio.to_thread(subagent_store.list, "admin", thread["thread_id"], 1)
+            assert len(tasks) == 2 and {task["status"] for task in tasks} == {"cancelled"}
+            history = await service.messages("admin", thread["thread_id"], 1, 100)
+            assert history.run_status == "cancelled" and history.active_run_id is None
+            assert history.messages[0].assistant.content[0]["text"] == "保留这段部分回复"
+            assert history.messages[0].tool_messages[0].role == "tool_call"
+            output = "".join([item async for item in subscribe_run("admin", accepted["run_id"])])
+            assert "run.cancelled" in output and "run.failed" not in output
+            next_guard = RunGuard(store, "admin", thread["thread_id"], connect=connect)
+            await asyncio.to_thread(next_guard.open)
+            await asyncio.to_thread(next_guard.close)
+        finally:
+            await manager.stop()
+            await worker.stop()
+
+    asyncio.run(run())
+
+
+def test_synchronous_json_run_can_be_cancelled_from_another_request(run_database, monkeypatch):
+    from app.schemas import RunRequest
+    from app.services import RunService
+    store, _ = run_database
+    thread = store.get_or_create_thread("admin", None, "general_assistant", None, [])
+    entered = asyncio.Event()
+    async def invoke(*args):
+        entered.set()
+        await asyncio.Event().wait()
+    async def allow(*args): return {"blocked": False, "action": "allow"}
+    monkeypatch.setattr("app.agent.AgentClient.ainvoke", invoke)
+    monkeypatch.setattr("app.services.runtime.get_sandbox_manager", lambda: None)
+    monkeypatch.setattr("app.model_guard.ModelDisclosureGuard.check", allow)
+
+    async def run():
+        service = RunService()
+        task = asyncio.create_task(service.run_json(RunRequest(user_id="admin", thread_id=thread["thread_id"],
+            stream=False, content=[{"type": "text", "text": "同步执行"}])))
+        await asyncio.wait_for(entered.wait(), 3)
+        await asyncio.to_thread(RunEventStore().request_cancel, "admin", service._run_guard.run_id)
+        result = await asyncio.wait_for(task, 5)
+        assert result.status == "cancelled" and result.error is None
+        assert service._run_guard.closed
+    asyncio.run(run())

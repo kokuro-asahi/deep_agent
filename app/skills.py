@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import logging
 from pathlib import Path
 
 import yaml
 
 from app.config import Settings, get_settings
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,7 @@ class SkillRegistry:
     def list(self) -> list[SkillDefinition]:
         root = Path(self.settings.agent_filesystem_root).expanduser().resolve()
         skills: dict[str, SkillDefinition] = {}
+        duplicate_ids: set[str] = set()
         for configured_path in self.settings.agent_skills_paths:
             source = (root / configured_path).resolve()
             try:
@@ -44,9 +49,18 @@ class SkillRegistry:
             for skill_file in source.glob("*/SKILL.md"):
                 if skill_file.parent.name.startswith("."):
                     continue
-                definition = self._parse(skill_file, root)
-                if definition.id in skills:
-                    raise RuntimeError(f"Duplicate skill id: {definition.id}")
+                try:
+                    definition = self._parse(skill_file, root)
+                except (OSError, ValueError, yaml.YAMLError) as exc:
+                    logger.warning("Skipping invalid skill package %s: %s", skill_file, exc)
+                    continue
+                if definition.id in skills or definition.id in duplicate_ids:
+                    # Neither conflicting package is safe to select. Keep the
+                    # remaining independent packages available.
+                    skills.pop(definition.id, None)
+                    duplicate_ids.add(definition.id)
+                    logger.warning("Disabling duplicate skill id %s at %s", definition.id, skill_file)
+                    continue
                 skills[definition.id] = definition
         return sorted(skills.values(), key=lambda skill: skill.id)
 
@@ -64,11 +78,15 @@ class SkillRegistry:
             raise ValueError(f"Skill frontmatter is required: {skill_file}")
         _, frontmatter, _ = content.split("---", 2)
         metadata = yaml.safe_load(frontmatter) or {}
+        if not isinstance(metadata, dict):
+            raise ValueError(f"Skill frontmatter must be a mapping: {skill_file}")
         name = metadata.get("name")
         description = metadata.get("description")
         if not isinstance(name, str) or not name.strip() or not isinstance(description, str) or not description.strip():
             raise ValueError(f"Skill name and description are required: {skill_file}")
-        ui_metadata = metadata.get("metadata") or {}
+        ui_metadata = metadata.get("metadata")
+        if ui_metadata is None:
+            ui_metadata = {}
         if not isinstance(ui_metadata, dict):
             raise ValueError(f"Skill metadata must be a mapping: {skill_file}")
         display_name = ui_metadata.get("display_name", name)

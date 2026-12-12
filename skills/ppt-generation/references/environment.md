@@ -1,6 +1,7 @@
 # 环境配置
 
-本技能通过主 Agent 的 AGS 沙箱执行 `scripts/render.py`，不再提供 `scripts/tools.py:get_tools()`。
+本技能通过 `scripts/tools.py:get_tools()` 注册 `submit_presentation`。工具按渲染器现有
+Pydantic Schema 校验内容并保存 JSON，再通过主 Agent 的 AGS 沙箱执行 `scripts/render.py`。
 新建会话选择 `ppt-generation` 后，首次创建沙箱时上传选中 Skill 包；同一实例跨 Run 复用。
 销毁重建后重新上传。独立脚本仅依赖 Python 环境，不导入服务器 `app`，也不读取 `.env`。
 MCP 知识库保留原有服务器工具调用，不受本次迁移影响。

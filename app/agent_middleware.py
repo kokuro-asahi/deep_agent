@@ -5,6 +5,50 @@ from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import RemoveMessage, SystemMessage
 from langgraph.runtime import Runtime
+import asyncio
+from app.run_cancellation import check_cancelled, signal_cancellation
+
+
+class RunCancellationMiddleware(AgentMiddleware):
+    """Check immediately before each model/tool dispatch, including sync tools."""
+
+    def before_agent(self, state, runtime):
+        check_cancelled()
+
+    async def abefore_agent(self, state, runtime):
+        return self.before_agent(state, runtime)
+
+    def wrap_model_call(self, request, handler):
+        check_cancelled()
+        return handler(request)
+
+    async def awrap_model_call(self, request, handler):
+        check_cancelled()
+        return await handler(request)
+
+    def wrap_tool_call(self, request, handler):
+        check_cancelled()
+        return handler(request)
+
+    async def awrap_tool_call(self, request, handler):
+        check_cancelled()
+        if getattr(request.tool, "coroutine", None) is not None:
+            return await handler(request)
+        # LangChain runs synchronous tools in executor threads. Keep ownership
+        # until those threads return, even if their async wrapper is cancelled.
+        task = asyncio.create_task(handler(request))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            signal_cancellation()
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+            if not task.cancelled():
+                task.exception()
+            raise
 
 
 class RolePromptState(AgentState):

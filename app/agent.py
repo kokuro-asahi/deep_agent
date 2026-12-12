@@ -177,10 +177,15 @@ async def join_thread(operation, *args, **kwargs):
     except asyncio.CancelledError:
         # The SDK process timeout still bounds shell execution. Await the sync
         # call before callers close streams or release the Run lock.
-        try:
-            await asyncio.shield(task)
-        finally:
-            raise
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+        # Retrieve any exception so a cancelled caller does not leak it.
+        if not task.cancelled():
+            task.exception()
+        raise
 
 
 def _last_user_text(messages: list[dict[str, Any]]) -> str:
@@ -481,6 +486,8 @@ def _trace_key(record: dict[str, Any]) -> str:
 
 
 def _next_stream_item(stream: Any) -> Any:
+    from app.run_cancellation import check_cancelled
+    check_cancelled()
     try:
         return next(stream)
     except StopIteration:

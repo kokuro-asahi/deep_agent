@@ -1,0 +1,73 @@
+{
+  "title": "雨夜归程",
+  "version": "虚构试跑样例",
+  "report_date": "2026-11-23",
+  "source_check_date": "2026-11-23",
+  "coverage": "full",
+  "scope": "三场虚构剧本的模拟审读结果，证据按原场号定位，采用 2026-11-23 本地基线。用于试跑 PDF。",
+  "summary": "示例的主要风险集中在车厢火警的惊吓呈现。建议压缩连续的刺激性声音，让撤离动作和后续结果推动剧情。",
+  "risks": [
+    {
+      "dimension": "E",
+      "severity": 2,
+      "kind": "presentation",
+      "title": "车厢火警的持续惊吓声画",
+      "evidence": [
+        {
+          "location": "第 2 场 · 车厢",
+          "excerpt": "转述。车厢响起火警，剧本连续描写近距离烟雾、乘客尖叫和突然的画面切换。",
+          "quote": {
+            "text": "车厢里接连响起尖叫。",
+            "location": "第 2 场",
+            "speaker": ""
+          }
+        },
+        {
+          "location": "第 3 场 · 站台",
+          "excerpt": "转述。镜头转到站台时，乘客已撤离车厢，车组清点人数，火警的惊吓呈现告一段落。"
+        }
+      ],
+      "analysis": "故事需要火警促成撤离。高密度的惊吓声画可能加重刺激，尺度取决于最终剪辑与声音强度。",
+      "basis": [
+        {
+          "source": "L2",
+          "article": "第14条第4项"
+        }
+      ],
+      "stages": [
+        "production",
+        "release"
+      ],
+      "action": "保留火警响起与乘客撤离的结果，缩短连续尖叫，改用人物反应串联。复核改稿时，确认撤离原因和人物去向仍能看懂。"
+    }
+  ],
+  "dimension_summaries": {
+    "E": "涉及车厢火警的持续尖叫、近景烟雾和突发画面切换。"
+  },
+  "followups": [
+    {
+      "kind": "adaptation",
+      "title": "按成片核对观影提示",
+      "location": "第 2 场 · 车厢",
+      "action": "结合定剪和混音确认是否可能引起未成年人等观众不适。达到条件时，在发行交付中安排显著提示。",
+      "basis": [
+        {
+          "source": "L1",
+          "article": "第20条"
+        }
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "id": "L1",
+      "title": "《中华人民共和国电影产业促进法》",
+      "url": "https://www.chinafilm.gov.cn/xxgk/zcfg/flfg/201611/t20161107_1460.html"
+    },
+    {
+      "id": "L2",
+      "title": "《电影剧本（梗概）备案、电影片管理规定》",
+      "url": "https://www.chinafilm.gov.cn/xxgk/zcfg/bmgz/202112/t20211214_441295.html"
+    }
+  ]
+}

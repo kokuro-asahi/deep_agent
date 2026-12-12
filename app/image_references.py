@@ -129,9 +129,11 @@ def _read_generated(url):
         raise ImageGenerationError("参考图下载失败") from None
 
 
-def load_reference_images(settings, values):
-    if not isinstance(values, list) or not 1 <= len(values) <= MAX_REFERENCES:
-        raise ImageGenerationError("参考图数量必须为 1 到 8 张")
+def load_reference_images(settings, values, *, max_references=MAX_REFERENCES):
+    if not isinstance(values, list) or not values:
+        raise ImageGenerationError("至少需要一张参考图")
+    if max_references is not None and len(values) > max_references:
+        raise ImageGenerationError(f"参考图数量必须为 1 到 {max_references} 张")
     sources = [_source(settings, value) for value in values]
     return [_checked_image(name, _read_workspace(settings, value) if kind == "workspace" else _read_generated(value))
             for kind, value, name in sources]

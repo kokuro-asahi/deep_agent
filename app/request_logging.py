@@ -27,6 +27,7 @@ async def request_log_middleware(request: Request, call_next: RequestResponseEnd
     try:
         response = await call_next(request)
         status_code = response.status_code
+        error = getattr(request.state, "request_error", None)
     except Exception as exc:
         error = {"type": exc.__class__.__name__, "message": str(exc)}
         _complete_request_log(

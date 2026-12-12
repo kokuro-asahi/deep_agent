@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from asyncio import to_thread
+import asyncio
 from time import perf_counter
 from typing import Any
 
@@ -25,6 +26,10 @@ from app.schemas import (
 )
 from app.tool_sse import artifacts_from_tool_trace, tool_trace_sse_event
 from app.usage import add_usage, empty_usage
+import logging
+
+
+logger = logging.getLogger(__name__)
 
 
 class RunService:
@@ -68,10 +73,18 @@ class RunService:
             raise
 
     async def finish_run(self):
-        if self._run_guard is not None:
+        if self._run_guard is not None and not getattr(self._run_guard, "closed", False):
             from app.subagents import subagent_worker
             try:
-                await subagent_worker.finish_parent(self._run_guard.run_id)
+                if self._stream_initial is not None:
+                    from app.run_events import run_event_store
+                    row = await to_thread(run_event_store.get_run, self._run_guard.user_id, self._run_guard.run_id)
+                    if row and row["status"] == "cancelling":
+                        self._cancel_requested = True
+                if getattr(self, "_cancel_requested", False):
+                    await subagent_worker.cancel_parent(self._run_guard.run_id)
+                else:
+                    await subagent_worker.finish_parent(self._run_guard.run_id)
             finally:
                 await self._run_guard.finish(runtime.get_sandbox_manager())
 
@@ -142,10 +155,45 @@ class RunService:
 
     async def run_json(self, request: RunRequest) -> RunResponse:
         await self.prepare_run(request)
-        try:
-            return await self._run_json(request)
-        finally:
-            await self.finish_run()
+        from app.run_cancellation import cancellation_scope
+        from app.run_events import run_event_store
+
+        with cancellation_scope() as signal:
+            execution = asyncio.create_task(self._run_json(request))
+
+            async def watch_cancel():
+                while not execution.done():
+                    if getattr(self, "_json_initialized", False):
+                        try:
+                            row = await to_thread(run_event_store.get_run, request.user_id, self._run_guard.run_id)
+                        except Exception:
+                            logger.warning("Could not check JSON run cancellation: %s", self._run_guard.run_id)
+                            await asyncio.sleep(0.5)
+                            continue
+                        if row and row["status"] == "cancelling":
+                            self._cancel_requested = True
+                            signal.set()
+                            execution.cancel()
+                            return
+                    await asyncio.sleep(0.5)
+
+            watcher = asyncio.create_task(watch_cancel())
+            try:
+                return await execution
+            except asyncio.CancelledError:
+                signal.set()
+                row = (await to_thread(run_event_store.get_run, request.user_id, self._run_guard.run_id)
+                       if getattr(self, "_json_initialized", False) else None)
+                if not row or row["status"] != "cancelling":
+                    raise
+                self._cancel_requested = True
+                await self.finish_run()
+                row = await to_thread(run_event_store.finish_cancel, request.user_id, self._run_guard.run_id)
+                return RunResponse(**{**row, "message": row.get("message") or "", "usage": row.get("usage") or {}})
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+                await self.finish_run()
 
     async def _run_json(self, request: RunRequest) -> RunResponse:
         thread = self._run_guard.thread
@@ -190,6 +238,7 @@ class RunService:
                 0,
                 input_summary=_content_summary(content),
             )
+        self._json_initialized = True
         try:
             with run_context(
                 run_id=run_id,
@@ -342,6 +391,8 @@ class RunService:
                     error_info["retryable"],
                     input_summary={"code": error_info["code"]},
                 )
+            if error is None:
+                raise asyncio.CancelledError("本轮已请求停止")
             return RunResponse(
                 run_id=run_id,
                 user_id=request.user_id,
@@ -626,6 +677,11 @@ class RunService:
                 todos=todos,
                 artifacts=artifacts,
             ).model_dump(mode="json")
+        except asyncio.CancelledError:
+            # Persist the accumulated output before generator cleanup releases
+            # the sandbox and session lock. Interrupted tool calls stay visible.
+            await self._save_interrupted_stream(request, thread_id, sequence, chunks, trace_messages, artifacts, todos, usage)
+            raise
         except Exception as exc:
             with run_context(
                 run_id=run_id,
@@ -643,12 +699,26 @@ class RunService:
                     error_info["retryable"],
                     input_summary={"code": error_info["code"]},
                 )
+            if error is None:
+                await self._save_interrupted_stream(request, thread_id, sequence, chunks, trace_messages, artifacts, todos, usage)
+                raise asyncio.CancelledError("本轮已请求停止")
             yield "run.failed", {
                 "run_id": run_id,
                 "status": "failed",
                 "error": error,
                 "todos": todos,
             }
+
+    async def _save_interrupted_stream(self, request, thread_id, sequence, chunks, trace_messages, artifacts, todos, usage):
+        from app.agent import join_thread
+        run_id = self._run_guard.run_id
+        message = "".join(chunks)
+        self._cancel_result = {"todos": todos, "artifacts": artifacts}
+        await join_thread(business_store.save_trace_messages, run_id, request.user_id, thread_id, sequence, trace_messages)
+        if message or artifacts:
+            await join_thread(business_store.save_message, run_id, request.user_id, thread_id,
+                              sequence, "assistant", _assistant_content(message, artifacts), 1000)
+        await join_thread(business_store.save_run_progress, run_id, message, usage)
 
     async def messages(self, user_id: str, thread_id: str, page: int, page_size: int) -> ThreadMessagesResponse:
         thread = await to_thread(business_store.get_thread, user_id, thread_id)
@@ -671,7 +741,7 @@ class RunService:
             messages=rows,
             todos=todos,
             run_status=run_status,
-            active_run_id=latest["run_id"] if latest and run_status == "running" else None,
+            active_run_id=latest["run_id"] if latest and run_status in {"running", "cancelling"} else None,
         )
 
 
@@ -738,6 +808,8 @@ async def _db_event(event_name: str, operation, *args, input_summary: dict[str, 
     start_time = perf_counter()
     try:
         result = await to_thread(operation, *args)
+        if event_name == "complete_run" and result is False:
+            raise asyncio.CancelledError("本轮已请求停止")
     except Exception as exc:
         log_agent_event(
             event_type="db",

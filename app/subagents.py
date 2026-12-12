@@ -23,6 +23,7 @@ from langchain_core.tools import ToolException
 from app.config import get_settings
 from app.subagent_store import TERMINAL, public_task, subagent_store
 from app.task_contract import check_task_progress, parse_task_contract, subagent_tool_limit, task_handoff
+from app.run_cancellation import cancellation_scope, check_cancelled
 
 
 logger = logging.getLogger(__name__)
@@ -49,7 +50,7 @@ SUBAGENTS = {
     "writer": {"name": "内容撰写", "description": "根据给定材料和约束交付文案、剧本、方案或已启用技能支持的文件。"},
     "reviewer": {"name": "检查评审", "description": "审查提供的草稿与验收标准，交付评审意见；不覆盖原稿。"},
 }
-READ_TOOLS = {"get_current_time", "bocha_search", "search_enterprise_policy"}
+READ_TOOLS = {"get_current_time", "bocha_search"}
 CONTROL_PROMPT = (Path(__file__).parent / "prompts/subagents/dispatch.md").read_text().strip()
 
 
@@ -65,19 +66,22 @@ def load_subagent_prompt(agent_name: str) -> str:
 class SubagentControlMiddleware(AgentMiddleware):
     """Add orchestration instructions without replacing native task semantics."""
 
-    def __init__(self, tool_limit=0, child_tool_limit=None):
+    def __init__(self, tool_limit=0, child_tool_limit=None, *, concurrency=4):
         self.tool_limit = tool_limit
         self.child_tool_limit = tool_limit if child_tool_limit is None else child_tool_limit
+        self.concurrency = concurrency
 
     def _request(self, request: ModelRequest) -> ModelRequest:
         system = request.system_message or SystemMessage(content="")
+        capacity = (f"\n当前后端进程的子任务并发上限为 {self.concurrency}；容量由该进程内的任务共享，"
+                    "这不是当前空闲数。按此容量规划同轮独立 task 调用，实际执行和排队由调度器控制。")
         budget = (f"\n主任务本轮工具调用上限为 {self.tool_limit} 次，含文件读取、计划更新和 task 调度。"
                   "分批规划时为核对、修订、保存进度和最终汇总预留调用。" if self.tool_limit > 0 else "")
         if self.child_tool_limit > 0:
             budget += (f"\n每个子任务独立拥有 {self.child_tool_limit} 次工具调用。"
                        "派发前估算读取输入、逐单元保存、自检、修订和进度更新的调用量，预留收尾额度；预计不足就拆成更小批次。")
         return request.override(system_message=system.model_copy(update={
-            "content": [*system.content_blocks, {"type": "text", "text": "\n\n" + CONTROL_PROMPT + budget}],
+            "content": [*system.content_blocks, {"type": "text", "text": "\n\n" + CONTROL_PROMPT + capacity + budget}],
         }))
 
     def wrap_model_call(self, request, handler):
@@ -95,6 +99,7 @@ def _config_scope(config: RunnableConfig) -> dict:
 
 
 def start_task(scope: dict, subagent_type: str, instructions: str) -> dict:
+    check_cancelled()
     settings = get_settings()
     if not settings.subagents_enabled or settings.agent_backend != "deepagents":
         raise ValueError("当前服务未启用子 agent")
@@ -152,6 +157,7 @@ def compiled_subagents() -> list[CompiledSubAgent]:
             except ValueError as exc:
                 return _native_result({"agent_name": agent_name, "status": "failed", "error": str(exc)})
             while task["status"] not in TERMINAL:
+                check_cancelled()
                 sleep(0.5)
                 task = _read_task(scope, task["task_id"])
             return _native_result(task)
@@ -162,6 +168,7 @@ def compiled_subagents() -> list[CompiledSubAgent]:
             except ValueError as exc:
                 return _native_result({"agent_name": agent_name, "status": "failed", "error": str(exc)})
             while task["status"] not in TERMINAL:
+                check_cancelled()
                 await asyncio.sleep(0.5)
                 task = await asyncio.to_thread(_read_task, scope, task["task_id"])
             return _native_result(task)
@@ -226,6 +233,19 @@ class SubagentWorker:
         await asyncio.to_thread(self.store.finish_sandbox_parent, run_id, self.worker_id)
         self.sandbox_parents.discard(run_id)
 
+    async def cancel_parent(self, run_id):
+        # request_cancel has already invalidated queued/running tasks in SQL,
+        # including those owned by a different API process.
+        async with self.dispatch_lock:
+            tasks = [task for task_id, task in self.active.items() if self.parent_runs.get(task_id) == run_id]
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        while await asyncio.to_thread(self.store.cancelling_parent_tasks, run_id):
+            await asyncio.sleep(0.1)
+        self.sandbox_parents.discard(run_id)
+
     async def _loop(self) -> None:
         last_heartbeat = monotonic()
         while True:
@@ -235,19 +255,23 @@ class SubagentWorker:
                 owned = {row["task_id"]: row["status"] for row in rows}
                 for task_id, task in list(self.active.items()):
                     if task.done():
+                        if task.cancelled():
+                            # A coroutine cancelled before its first resume has
+                            # no opportunity to acknowledge the SQL request.
+                            await asyncio.to_thread(self.store.finish, task_id, self.worker_id,
+                                                    "failed", "", "执行进程停止")
                         self.active.pop(task_id)
                         self.parent_runs.pop(task_id, None)
                         if not task.cancelled() and task.exception() is not None:
                             logger.error("subagent worker failed to save task %s", task_id, exc_info=task.exception())
-                    elif owned.get(task_id) != "running":
+                    elif owned.get(task_id) != "running" and not task.cancelling():
                         task.cancel()
                 async with self.dispatch_lock:
                     while len(self.active) < self.settings.subagent_concurrency:
                         row = await asyncio.to_thread(self.store.claim, self.worker_id)
                         if row is None:
                             break
-                        if row.get("sandbox_worker_id"):
-                            self.parent_runs[row["task_id"]] = row["parent_run_id"]
+                        self.parent_runs[row["task_id"]] = row.get("parent_run_id")
                         self.active[row["task_id"]] = asyncio.create_task(self.execute(row))
             except asyncio.CancelledError:
                 raise
@@ -259,6 +283,14 @@ class SubagentWorker:
             await asyncio.sleep(0.5)
 
     async def execute(self, row: dict) -> None:
+        with cancellation_scope() as signal:
+            try:
+                await self._execute(row)
+            except asyncio.CancelledError:
+                signal.set()
+                raise
+
+    async def _execute(self, row: dict) -> None:
         from app.agent import _tool_callback_record
         from app.errors import classify_run_error
         from app.observability import log_agent_event, run_context

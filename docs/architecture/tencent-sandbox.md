@@ -78,22 +78,35 @@ LibreOffice 和中文字体；缺少 Python 依赖时按 Skill 说明在沙箱�
 
 `publish_sandbox_files` 只提供给主 Agent，可交付 `/workspace` 中任意已生成文件；PPT
 支持 PDF 预览。最多八个文件，单文件 100MiB、PDF 预览 50MiB，拒绝目录穿越和工作区外部链接。
+交付清单顶层仅允许 `version: 1` 和 `files`。普通 PDF 使用
+`{"version":1,"files":[{"path":"/workspace/report.pdf"}]}`，自动提供 PDF 预览。
+PPTX 的 `preview_status`、`preview_path` 以及可选的 `slide_count`、`theme`、`theme_name`
+均放在 `files[]` 的文件项中，不能写在顶层；预览路径仅用于 PPTX 的 PDF 预览。
+不支持 `name` / `file_name` 或其他额外字段；文件名取实际路径，需要改名时先修改文件名。
+清单格式及字段路径校验失败时，工具返回带具体字段和修正示例的错误消息，主 Agent
+可在同一轮修改清单、复用已生成文件后再次交付。该处理仅适用于清单输入错误，
+沙箱连接失败或执行结果超时等基础设施异常仍按原规则终止本轮，不自动重试命令。
 `SANDBOX_COS_BUCKET` / `SANDBOX_COS_REGION` 指定挂载桶与地域，留空时回退到 `COS_BUCKET` / `COS_REGION`。
 `SANDBOX_COS_PATH` 必须与控制台存储模板的路径模式一致；`.env` 使用 `data/{reuse_key}`，
 控制台使用 `data/${reuse_key}`。后端用数据库中该会话已绑定的 `storage_key` 替换变量，
 再拼接解析过符号链接的 `/workspace` 相对路径；例如得到 `data/thread_x/report.csv`。
 后端 COS 凭据需要挂载桶对应目录的读取权限，不能仅有生图桶的上传权限。
 
-交付结果的 `url` / `preview_url` 是 `/v1/artifacts/sandbox/<签名描述符>/<文件名>` 同源相对路径。
-SSE、JSON、消息历史和前端文件卡片保留原有字段；API 客户端应基于服务地址解析相对链接，并带上登录凭据。
-下载接口检查当前用户及会话归属，再生成有效期五分钟的 COS 签名地址并 307 跳转；
-历史保存应用地址，每次点击重新签名，避免保存已过期的 COS 地址。
-PDF 预览由该接口带后端凭据读取并以内联 PDF 返回，兼容私有挂载桶。
+公开接口 `/v1` 的 SSE、JSON、消息历史和子任务产物中，`metadata.url` / `metadata.preview_url`
+返回可直接访问的 HTTPS COS 签名地址，有效期一小时，`metadata.expires_at` 表示过期时间。
+预览地址指定内嵌显示，下载地址保留下载行为；不需要拼接 API 服务地址或附加登录凭据。
+过期后重新获取消息历史或重放 SSE，接口会按原字段重新签发链接。对象不可用或完整性校验失败时，
+保留应用文件地址，访问后按原有方式返回文件错误。
+
+数据库中的产物和已保存事件仍使用 `/v1/artifacts/sandbox/<签名描述符>/<文件名>` 持久地址，
+避免保存过期的 COS 签名。内置网页 `/_ui` 继续使用这些同源路径：下载时检查用户与会话归属，
+生成有效期五分钟的 COS 签名地址并 307 跳转；PDF 预览由后端以内联 PDF 返回。
+直接交付的 PDF（不超过 50MiB）会自动提供预览；历史 PDF 下载地址支持 `?preview=true` 内嵌预览。
 
 交付不再创建独立文件副本。文件被删除后下载返回 404；文件被覆盖且 ETag 或大小改变时返回 409，
 需要重新交付。需要保留多个版本时应在 `/workspace` 使用不同文件名或目录。
-链接描述符使用后端 COS 密钥作带用途前缀的 HMAC 签名，且仅限匹配的登录用户访问；
-轮换该密钥会使此前生成的应用交付链接失效。
+链接描述符使用后端 COS 密钥作带用途前缀的 HMAC 签名；内置网页要求匹配的登录用户，
+公开兼容接口通过签名描述符定位文件。轮换该密钥会使此前生成的应用交付链接失效。
 
 前端在顶部提供“工作区”入口，打开独立右侧文件栏后请求 `GET /v1/threads/{thread_id}/files`。
 接口先检查会话归属，再按绑定的 `storage_key` 列出挂载 COS 目录的直接子项，不创建、
@@ -131,8 +144,19 @@ SDK 控制 API 返回的 HTTP 状态。仅实例控制接口的明确 404 表示
 锁定的 `e2b==2.5.0`，升级 SDK 时需要重新验证。
 
 命令在沙箱内由 GNU `timeout` 限制进程组运行时间，SDK 连接超时另留清理余量。
+`execute.timeout` 超过 `SANDBOX_COMMAND_TIMEOUT_SECONDS` 时仍按服务器上限执行，
+当前上限会写入主 Agent 提示词。下载应使用更短的连接及总超时（例如
+`curl --fail --location --connect-timeout 5 --max-time 30`）。命令返回 124/137 时保留
+输出并提示可能超时；SDK 等待结果超时则终止 Run，返回 `TOOL_CALL_FAILED` 和实际
+执行上限，不自动重试状态不明的命令。
 禁止依赖脱离命令的后台进程；Run 结束发现 envd 仍有运行的命令时，会退役该实例。
 网络故障时无法承诺远端进程已停止；异常实例先标记待核对，复用前必须确认销毁。
+
+ReportLab 的 `TTFont` 不支持系统 Noto CJK TTC 中的 PostScript 轮廓。中文 PDF 优先
+使用选中技能内已验证的 TTF；没有可用 TTF 时，可以通过
+`pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))` 离线注册内置 CID 字体，
+并为中文段落设置 `fontName="STSong-Light"`、`wordWrap="CJK"`。CID 方案依赖阅读器
+提供中文字体；需要字体嵌入时应使用技能自带的中文 TTF，避免运行时下载大字体阻塞生成。
 
 COS 挂载并不等于完整 rootfs 或内存快照。系统依赖来自镜像；内存变量、进程、临时
 目录不跨实例保留。文件关闭、刷新、目录重命名等具体行为依赖 AGS 的 COSFS 实现。
@@ -210,9 +234,42 @@ conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py 
 ```
 
 该模式使用包含字体的完整技能包，在一个新实例中检查或安装 ReportLab、pypdf、Pillow，
-用虚构项目示例验证 PDF、评分、打分细则、改写建议及文件交付清单，结束后清理实例。
+用新版 `input-script-evaluation` 的虚构 Markdown 示例验证 PDF、74 分、B 档、修改方案及文件交付清单，结束后清理实例。
 依赖默认使用沙箱镜像构建时的腾讯云公开源，可用 `--pip-index-url` 覆盖。
-它不运行六席模型评审，不把示例报告当作真实稿件评估。
+它不调用模型，不把示例报告当作真实稿件评估。
+
+电影剧本故事质量评分技能可用同样方式验收：
+
+```bash
+conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py --story-scoring --report /tmp/ags-story-scoring-check.json
+```
+
+该模式只上传 `input-lab-story-scoring` 技能及随包字体，在新沙箱生成带十维评分与雷达图的
+虚构报告，核对 66.9 分、正文、页数及交付清单，结束后回收实例。
+实际使用时在新对话选择「电影剧本故事质量评分」，由主 Agent 复用上传稿件的解析正文、
+独立评分并通过 `publish_sandbox_files` 交付 PDF，无需六席子 Agent。
+
+其余四个 Input Lab 技能可在一个新沙箱中验收：
+
+```bash
+conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py --input-lab --report /tmp/ags-input-lab-check.json
+```
+
+该模式只上传合规审核、尼科尔评估、小说影视改编、电影剧本创作四个技能，
+请求 600 秒 TTL，按需安装沙箱依赖，检查两份 PDF、十板块 Word、编剧阶段版本与文件清单，
+同步 COS 后回收实例。测试使用虚构样例和格式模板，不运行模型评估或联网研究。
+
+| 技能目录 | 会话技能 ID | 交付方式 |
+|---|---|---|
+| `input-lab-audit` | `input-lab-audit` | 审核 JSON → PDF，带范围与风险分 |
+| `input-lab-nicholl` | `input-lab-nicholl` | 六节 Markdown → Markdown + PDF |
+| `input-lab-novel-adaptation` | `input-lab-novel-adaptation` | 十板块 Markdown → Markdown + Word |
+| `input-lab-screenwriting` | `input-lab-screenwriting` | 保存或重新发布不可变的阶段 Markdown／Fountain |
+
+小说影视化分析使用 `reviewer` 独立诊断、`writer` 撰写，需启用 `SUBAGENTS_ENABLED`；
+主 Agent 核对完整成果后执行 Word 渲染与最终发布。其余三个技能不强制要求子 Agent。
+全部输出均保存到 `/workspace`，经 `publish_sandbox_files` 获得真实下载链接。
+小说技能原导入的中文 `name` 已规范为表中的 ID；旧中文 ID 的会话需新建后重新选择。
 
 参考：[AGS 存储模板](https://cloud.tencent.com/document/product/1814/138792)、
 [挂载存储](https://cloud.tencent.com/document/product/1814/138794)、

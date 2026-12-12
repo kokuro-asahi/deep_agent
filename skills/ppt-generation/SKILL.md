@@ -5,29 +5,24 @@ description: 根据用户需求制作可编辑的 PowerPoint 演示文稿，支�
 
 # PPT 生成
 
-主 Agent 使用 `execute` 在沙箱运行本技能的 `scripts/render.py`，生成 `.pptx` 和可选 PDF，
-再调用 `publish_sandbox_files` 交付下载卡片。脚本不注册为服务器工具，不依赖服务器 `app` 模块。
-子 Agent 可帮助组织内容，在自己的 `/workspace/subtasks/<task_id>/` 目录保存大纲或逐页 JSON，
-返回摘要和文件路径；主 Agent 先读取检查，再执行渲染脚本和最终文件交付。
+主 Agent 通过 `submit_presentation(presentation=内容对象)` 提交结构化内容，由程序校验、保存 JSON，
+在沙箱调用现有渲染器生成 `.pptx` 和可选 PDF，再用 `publish_sandbox_files` 交付下载卡片。
+子 Agent 可帮助组织内容，在自己的 `/workspace/subtasks/<task_id>/` 目录保存大纲和逐页内容，
+返回摘要和文件路径；主 Agent 先读取检查，再提交结构化对象完成渲染和交付。
 
 ## 执行流程
 
-1. 使用文件工具将输入 JSON 写入 `/workspace/ppt-input.json`，包含 `title`、`slides` 和可选 `theme`。
+1. 准备包含 `title`、`slides` 和可选 `theme` 的内容对象，遵循工具字段定义，不手写 JSON 文件。
 2. 首次运行前检查依赖：`python3 -c 'import pptx, pydantic, httpx'`。
    如果缺少依赖，在沙箱执行 `python3 -m pip install --user -r /skills/ppt-generation/scripts/requirements.txt`。
    同一实例无需反复安装；安装失败时如实说明，不改在服务器执行。
-3. 通过 `execute` 执行：
-
-   ```bash
-   python3 /skills/ppt-generation/scripts/render.py --input /workspace/ppt-input.json
-   ```
-
-   可用 `--output-dir /workspace/presentations/my-deck` 指定输出目录。
-4. 检查命令退出码和 JSON 中的 `status`。成功后读取其 `manifest_path`，调用
+3. 调用 `submit_presentation(presentation=内容对象)`。程序先校验页数、版式和图片要求，
+   再序列化并在 `/workspace/presentations/` 下使用独立目录渲染。字段错误按反馈修正对象。
+4. 检查返回的 `status`。成功后读取其 `manifest_path`，调用
    `publish_sandbox_files(manifest_path=返回的路径)`。
 5. 以交付工具返回的真实文件链接为准。只有本地路径或脚本输出，尚未完成网页文件交付。
 
-输入示例：
+结构化参数示例（作为 `presentation` 对象提交，不传 JSON 字符串）：
 
 ```json
 {"title":"季度汇报","theme":"business","slides":[{"layout":"cover","title":"季度汇报"},{"title":"工作成果","bullets":["完成主要目标"]},{"layout":"closing","title":"谢谢"}]}

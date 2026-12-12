@@ -1,0 +1,4 @@
+interface:
+  display_name: '影谱 · 电影剧本创作'
+  short_description: '从一句电影点子到完整剧本，按阶段共创、改稿并保留版本'
+  default_prompt: '用 $input-lab-screenwriting 帮我把这个电影点子写成可继续开发的故事。'

@@ -136,8 +136,8 @@ def test_native_child_file_tools_write_to_sandbox_without_shell(sandbox, monkeyp
 @pytest.mark.parametrize("agent_name", ["researcher", "reviewer"])
 def test_readonly_child_reads_selected_skill_and_saves_review(sandbox, monkeypatch, agent_name):
     backend, _, _ = workspace_for(sandbox)
-    skill_id = "yingpu-script-evaluation-agent"
-    instruction_path = f"/skills/{skill_id}/agents/screenwriting-evaluator/AGENT.md"
+    skill_id = "input-script-evaluation"
+    instruction_path = f"/skills/{skill_id}/SKILL.md"
     target = backend.directory + "/review.json"
     model = ToolModel(responses=[
         AIMessage(content="", tool_calls=[{"name": "read_file", "args": {
@@ -161,7 +161,7 @@ def test_readonly_child_reads_selected_skill_and_saves_review(sandbox, monkeypat
     graph = runtime.get_subagent([skill_id], agent_name, workspace=backend)
     result = asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "按本席规则评审并保存 JSON"}]}))
     callbacks = {m.tool_call_id: m.text for m in result["messages"] if m.type == "tool"}
-    assert "独立评审助手" in callbacks["rules"]
+    assert "影谱剧本评估" in callbacks["rules"]
     assert "error" in callbacks["hidden"].lower() or "not found" in callbacks["hidden"].lower()
     assert json.loads(backend.read(target).file_data["content"])["role"] == "编剧"
     assert skill_id in model.received[0][0].text

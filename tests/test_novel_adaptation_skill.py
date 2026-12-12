@@ -1,0 +1,203 @@
+"""Offline regression checks for full-book extraction and unchanged PDF/source delivery.
+
+Can run directly with unittest; no application server, database, or model is needed.
+"""
+
+import copy
+from contextlib import redirect_stdout
+import io
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "skills" / "小说改编开发助手" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+from merge_chunks import merge
+from validate_final import validate_workspace
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+class NovelAdaptationTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="novel-adaptation-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.quote = "命运的齿轮转动了，但这句话是原著。"
+        self.source = self.root / "原文.txt"
+        body = ("林舟返回故乡查明父亲失踪的原因。" + self.quote + "\n") * 500
+        self.source.write_text("\ufeff序章\r\n" + body + "\r\n第一章 归乡\r\n" + body + "\r\n番外\r\n" + body, encoding="utf-8")
+        self.chunks = self.root / "chunks"
+        self.run_script("split_novel.py", self.source, self.chunks)
+        self.manifest = json.loads((self.chunks / "split_manifest.json").read_text())
+        self.mapping = {}
+        for index, entry in enumerate(self.manifest["chunks"], 1):
+            path = self.root / f"task-{index}.json"
+            save(path, {
+                "points": [{"chapter": "序章" if index == 1 else "番外", "text": f"林舟在第{index}次调查中取得线索，决定继续寻找失踪的父亲。"}],
+                "scenes": [{"name": f"雨夜重逢{index}", "chapter": "番外", "dimension": "情感冲击力", "emotion_type": "震撼/反转", "quote": self.quote, "description": f"第{index}次重逢中，林舟得知账册被人隐瞒。", "why_classic": "人物关系发生逆转。"}],
+            })
+            self.mapping[entry["file"]] = str(path)
+        self.map_path = self.root / "extractions.json"
+        save(self.map_path, dict(reversed(list(self.mapping.items()))))
+        with redirect_stdout(io.StringIO()):
+            merge(self.chunks, self.map_path, self.root)
+        self.points = json.loads((self.root / "情节点_raw.json").read_text())["points"]
+        self.scenes = json.loads((self.root / "名场面_raw.json").read_text())["scenes"]
+        self.data = self.report()
+        self.write_report()
+
+    def run_script(self, script, *args, success=True):
+        result = subprocess.run([sys.executable, str(SCRIPTS / script), *map(str, args)], capture_output=True, text=True)
+        if success:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+        return result
+
+    def report(self):
+        return {
+            "user_intent": {"novel_file": str(self.source), "book_title": "归乡", "author": None, "target_format": "series", "volume_plan": "12集，每集45分钟", "manual_reviews_file": None, "manual_reviews_text": None},
+            "overview": {
+                "basic_info": {"title": "归乡", "author": None, "word_count": "约5万字", "chapter_count": 3, "synopsis": ("林舟返回故乡，试图查明父亲失踪的原因，却发现陈川一直在暗中保护证人。" * 10)[:260]},
+                "story_arcs": [{"stage": f"阶段{i}", "title": "重返故乡", "summary": "林舟查找账册线索，决定与陈川合作。"} for i in range(1, 5)],
+                "full_synopsis": "林舟归乡调查，与陈川共同寻找失踪的父亲。" * 65,
+                "characters": [{"name": "林舟", "role": "调查者", "faction": "调查方", "bio": "林舟因父亲失踪回乡，最终理解了父亲的选择。"}, {"name": "陈川", "role": "保护证人", "faction": "证人方", "bio": "陈川隐藏账册，却在最后帮助林舟找到证人。"}],
+                "relations": [{"from": "林舟", "to": "陈川", "pair": "林舟 — 陈川", "short_label": "相互猜疑→合作", "relation_type": "ally", "trajectory": "两人从互相猜疑到归还账册后合作寻找真相。"}],
+                "section_takeaway": "调查与父子关系共同推进故事，改编需要保留两条线的关联。",
+            },
+            "adaptation": {
+                "genre_tags": "悬疑 · 家庭", "recommended_volume": "12集，每集45分钟", "cover_positioning": "围绕归乡调查展开的家庭悬疑故事，以父子关系和证人保护构成双线看点。",
+                "executive_verdict": {
+                    "level": "conditional", "badge": "有条件推荐开发", "sub_tag": "先验证双线改编", "one_liner": "建议先试写前三集，验证调查线与父子线能否形成连续推进。预算和版权价格尚未确定，投资判断以进一步核实为前提。",
+                    "scorecard": [{"dim": dim, "status": "需做验证", "light": "amber", "desc": "文本提供改编基础，具体开发条件仍待试写和预算核实。"} for dim in ("故事与结构", "形态适配度", "市场与过审", "投入产出比")],
+                    "left_title": "主要开发价值", "left_items": [{"head": "父子关系", "detail": "调查过程持续改变对父亲的理解。"}, {"head": "信任变化", "detail": "陈川的选择带来关键转折。"}],
+                    "right_title": "风险与开发前提", "right_items": [{"head": "信息重复", "detail": "合并重复调查，保留必要的证据链。"}, {"head": "预算待估", "detail": "场景与版权条件尚需核实。"}],
+                    "actions_title": "下一步动作", "actions": [{"tag": tag, "detail": "围绕账册线索形成可核验的开发材料。"} for tag in ("试写前三集", "核实版权", "估算制作成本")],
+                },
+                "diagnostics": [{"dimension": dim, "content": "以林舟寻找证人的具体事件为依据，保留因果关联。"} for dim in ("类型与卖点", "受众与破圈", "核心矛盾", "人物驱动力", "必须守住的底线", "制作与尺度难点")],
+                "comparables": [],
+                "adaptation_cuts": [{"action": action, "detail": "保留账册与父亲失踪的联系。", "reason": "避免删减后调查动机中断。"} for action in ("必须保住", "适度调整", "大刀删减", "原创补齐")],
+                "structure": {"name": "调查与亲情双线", "reason": "每次调查都改变林舟对父亲的理解。", "stages": [{"stage_label": f"阶段{i}", "range": f"EP{(i-1)*4+1:02}–{i*4:02}", "title": "寻找真相", "summary": "林舟取得线索后重新判断陈川的立场。"} for i in range(1, 4)], "rhythm_table": [{"range": f"EP{(i-1)*3+1:02}–{i*3:02}", "unit_title": "调查推进", "summary": "线索带来新的信任问题。"} for i in range(1, 5)], "full_episode_outline": [{"ep": f"EP{i:02}", "title": "调查", "summary": f"第{i}集林舟追查证人，修正对陈川的判断。", "hook": "账册为何被藏起来？"} for i in range(1, 13)]},
+                "section_takeaway": "先用试写验证双线推进；本离线样例没有外部对标，实际开发需补充核实。",
+            },
+            "public_opinion": {"has_public_feedback": True, "summary_line": "测试用导入样本，不代表公开市场。", "source_overview": [{"platform": "用户导入", "sample": "3条样本", "note": "仅代表提供的样本", "source": "/workspace/reviews.md"}], "sentiment_ratio": None, "tags": [{"label": "亲情有力", "sentiment": "positive", "tier": 1}], "topics": [{"focus": "父子关系", "summary": "反馈关注人物选择。", "quote": "调查背后的亲情让人印象深刻。", "source": "/workspace/reviews.md"}], "adaptation_actions": [{"action": "必须保住", "feedback": "父子关系", "plan": "保留调查中的情感变化。"}], "section_takeaway": "用户提供样本只能支持有限的定性判断。"},
+            "plot_points": {"segments": [{"name": "调查归乡", "chapter_range": "序章–番外", "summary": "林舟通过调查重新理解父亲。", "rating": "保留", "reason": "每条事件连接到下一步调查。", "points": self.points}], "section_takeaway": "保留线索和人物选择，压缩重复信息。"},
+            "key_scenes": {"scenes": [{**scene, "must_keep": True, "shoot_tip": "先拍交还账册的手，再切到人物反应。"} for scene in self.scenes], "section_takeaway": "场面应保留人物选择的变化。"},
+        }
+
+    def write_report(self):
+        for name, value in self.data.items():
+            save(self.root / f"{name}.json", value)
+
+    def test_split_is_lossless_and_resume_checks_fingerprint(self):
+        normalized = self.source.read_text(encoding="utf-8-sig")
+        actual = "".join((self.chunks / entry["file"]).read_text() for entry in self.manifest["chunks"])
+        self.assertEqual(actual, normalized)
+        self.assertGreater(len(self.manifest["chunks"]), 1)
+        self.run_script("split_novel.py", self.source, self.chunks)
+        self.source.write_text("另一部小说", encoding="utf-8")
+        self.run_script("split_novel.py", self.source, self.chunks, success=False)
+
+    def test_merge_requires_every_chunk_and_verbatim_quotes(self):
+        self.assertEqual(self.points[0]["source_id"], "chunk_001:p0001")
+        first = next(iter(self.mapping))
+        save(self.map_path, {key: value for key, value in self.mapping.items() if key != first})
+        with self.assertRaisesRegex(ValueError, "缺失"):
+            merge(self.chunks, self.map_path, self.root)
+        save(self.map_path, self.mapping)
+        path = Path(self.mapping[first])
+        value = json.loads(path.read_text())
+        value["scenes"][0]["quote"] = "原著没有说过的话"
+        save(path, value)
+        with self.assertRaisesRegex(ValueError, "quote"):
+            merge(self.chunks, self.map_path, self.root)
+
+    def test_valid_reports_allow_real_quotes_and_all_target_formats(self):
+        for target in ("movie", "series", "short_drama"):
+            with self.subTest(target=target):
+                self.data["user_intent"]["target_format"] = target
+                self.write_report()
+                self.assertEqual(validate_workspace(self.root)[0], [])
+
+    def test_counted_sample_percentages_are_accepted(self):
+        self.data["public_opinion"].update(sentiment_ratio={"positive": 40, "neutral": 20, "negative": 40}, sample_size=10, methodology="去重后逐条标注情感，每条评论只计一次。")
+        self.write_report()
+        self.assertEqual(validate_workspace(self.root)[0], [])
+
+    def test_invalid_nested_data_is_rejected_without_crashing(self):
+        original = copy.deepcopy(self.data)
+        for name, field, value in (("overview", "characters", [{}]), ("adaptation", "executive_verdict", []), ("key_scenes", "scenes", [{"dimension": []}]), ("plot_points", "segments", [{}])):
+            with self.subTest(name=name):
+                self.data = copy.deepcopy(original)
+                self.data[name][field] = value
+                self.write_report()
+                self.assertTrue(validate_workspace(self.root)[0])
+
+    def test_no_scenes_and_no_feedback_have_valid_compact_fallbacks(self):
+        save(self.root / "名场面_raw.json", {"scenes": [], "total": 0})
+        self.data["key_scenes"]["scenes"] = []
+        self.data["public_opinion"].update(has_public_feedback=False, source_overview=[], tags=[], topics=[], adaptation_actions=[], sentiment_ratio=None)
+        self.write_report()
+        self.assertEqual(validate_workspace(self.root)[0], [])
+        if importlib.util.find_spec("reportlab") and importlib.util.find_spec("pypdf"):
+            from pypdf import PdfReader
+            path = self.root / "无样本报告.pdf"
+            self.run_script("generate_pdf_report.py", self.root, "--output", path)
+            self.assertIn("无公开口碑声明", "\n".join(page.extract_text() for page in PdfReader(path).pages))
+
+    def test_missing_facts_and_unsupported_percentages_fail(self):
+        self.data["plot_points"]["segments"][0]["points"] = []
+        self.data["public_opinion"]["sentiment_ratio"] = {"positive": 40, "neutral": 20, "negative": 40}
+        self.write_report()
+        errors = validate_workspace(self.root)[0]
+        self.assertTrue(any("终稿与全量提取不一致" in error for error in errors))
+        self.assertTrue(any("sample_size" in error for error in errors))
+
+    def test_companion_delivery_keeps_names_all_facts_quotes_and_outlines(self):
+        output = self.root / "底料与AI源文档"
+        self.run_script("export_ai_sources.py", self.root, "--output", output)
+        self.assertEqual(len(list(output.glob("*.md"))), 4)
+        self.assertEqual(len(list((output / "json").glob("*.json"))), 6)
+        for name, value in self.data.items():
+            self.assertEqual(json.loads((output / "json" / f"{name}.json").read_text()), value)
+        points = (output / "03_全书情节点完整清单.md").read_text()
+        scenes = (output / "04_原著名场面完整摘录.md").read_text()
+        self.assertIn("调查归乡", points)
+        for item in self.points:
+            self.assertIn(item["text"], points)
+        for item in self.scenes:
+            for field in ("name", "description", "quote", "why_classic"):
+                self.assertIn(item[field], scenes)
+        self.assertIn("EP12", (output / "02_原著诊断与完整改编方案.md").read_text())
+
+    @unittest.skipUnless(importlib.util.find_spec("reportlab") and importlib.util.find_spec("pypdf"), "PDF libraries unavailable")
+    def test_pdf_keeps_cover_toc_verdict_five_chapters_and_actual_content(self):
+        from pypdf import PdfReader
+
+        pdf = self.root / "归乡影视化改编开发评估报告.pdf"
+        self.run_script("generate_pdf_report.py", self.root, "--output", pdf)
+        reader = PdfReader(pdf)
+        texts = [page.extract_text() for page in reader.pages]
+        self.assertIn("影视化改编开发评估报告", texts[0])
+        self.assertIn("CONTENTS", texts[1])
+        self.assertIn("全篇总评估结论", texts[2])
+        full_text = "\n".join(texts)
+        self.assertIn("不计算声量比例", full_text)
+        for heading in ("小说信息总览", "原著诊断与改编策略", "受众反馈分析", "全书情节点地图", "原著名场面清单", "调查归乡", "雨夜重逢1"):
+            self.assertIn(heading, full_text)
+        for page in reader.pages:
+            self.assertAlmostEqual(float(page.mediabox.width), 595.2756, places=2)
+            self.assertAlmostEqual(float(page.mediabox.height), 841.8898, places=2)
+
+
+if __name__ == "__main__":
+    unittest.main()
