@@ -1,18 +1,28 @@
 from asyncio import to_thread
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.auth import get_current_user, require_own_user
+from app.business_store import business_store
+from app.observability import current_request_id
 from app.schemas import CurrentUser, RunAccepted, RunCreateRequest, RunRequest, RunResponse
 from app.services import RunService
-from app.skills import skill_registry
 from app.background_runs import background_runs, subscribe_run
 from app.run_events import run_event_store
 from app.models import request_model_spec
 from app.credential_redaction import model_credentials
 
 router = APIRouter(prefix="/v1", tags=["runs"])
+
+
+class BrowserTiming(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_name: Literal["browser.first_text_rendered", "browser.terminal_received"]
+    duration_ms: int = Field(strict=True, ge=0, le=2_147_483_647)
 
 
 @router.post("/runs", response_model=RunAccepted | RunResponse,
@@ -31,11 +41,6 @@ async def submit_run(request: RunRequest, response: Response):
 
 async def _submit_run(request: RunRequest, response: Response):
     request_model_spec(request)
-    if not request.thread_id:
-        try:
-            skill_registry.paths_for(request.active_skill_ids)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
     service = RunService()
     if request.stream:
         await service.validate_thread_exists(request)
@@ -73,6 +78,14 @@ async def get_run(run_id: str, response: Response, user: CurrentUser = Depends(g
     return await owned_run(user.user_id, run_id)
 
 
+@router.post("/runs/{run_id}/timing", status_code=204)
+async def report_browser_timing(run_id: str, body: BrowserTiming, user: CurrentUser = Depends(get_current_user)):
+    await owned_run(user.user_id, run_id)
+    await to_thread(business_store.record_browser_timing, current_request_id(), run_id, user.user_id,
+                    body.event_name, body.duration_ms)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/runs/{run_id}/events")
 async def run_events(run_id: str, after: int = Query(0, ge=0, le=9223372036854775807),
                      last_event_id: str | None = Header(None),
@@ -80,7 +93,7 @@ async def run_events(run_id: str, after: int = Query(0, ge=0, le=922337203685477
     return await event_response(user.user_id, run_id, after, last_event_id)
 
 
-async def event_response(user_id: str, run_id: str, after: int, last_event_id: str | None, *, transform=None):
+async def event_response(user_id: str, run_id: str, after: int, last_event_id: str | None):
     await owned_run(user_id, run_id)
     if last_event_id is not None:
         try:
@@ -89,6 +102,6 @@ async def event_response(user_id: str, run_id: str, after: int, last_event_id: s
             raise HTTPException(422, detail="Last-Event-ID 必须为非负整数")
         if not 0 <= int(last_event_id) <= 9223372036854775807:
             raise HTTPException(422, detail="Last-Event-ID 必须为非负整数")
-    events = subscribe_run(user_id, run_id, after, transform=transform) if transform else subscribe_run(user_id, run_id, after)
+    events = subscribe_run(user_id, run_id, after)
     return StreamingResponse(events, media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

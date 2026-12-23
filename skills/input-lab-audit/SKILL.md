@@ -2,6 +2,7 @@
 name: input-lab-audit
 description: 审读用户上传的电影剧本，按中国大陆院线电影公开审查依据识别内容合规风险，生成带总体结论、0–10 分风险评分、分项速览和逐场证据的中文 PDF。用于剧本开发、备案前或成片送审前的文本预审。
 metadata:
+  requires: sandbox_enabled
   display_name: 电影剧本内容合规审核
 ---
 

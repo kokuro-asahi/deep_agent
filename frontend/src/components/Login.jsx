@@ -16,7 +16,7 @@ export default function Login({ state, workspace }) {
   }
   return <div id="loginOverlay" className="login-overlay" role="dialog" aria-modal="true" aria-labelledby="loginTitle" ref={modal}>
     <form id="loginForm" className="login-card" aria-busy={busy} onSubmit={submit}>
-      <div className="orb-mark"><i /><i /><i /></div><p>ORBiS WORKSPACE</p>
+      <div className="orb-mark"><i /><i /><i /></div><p>rancy_agent</p>
       <h1 id="loginTitle">登录你的工作区</h1><span>使用账号和密码登录，继续你的 Agent 对话。</span>
       <label htmlFor="loginUsername">账号<input id="loginUsername" name="username" ref={usernameRef} required maxLength="100"
         value={username} onChange={(event) => setUsername(event.target.value)} placeholder="请输入账号" autoComplete="username"

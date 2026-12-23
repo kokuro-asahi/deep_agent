@@ -200,4 +200,4 @@ def test_actual_with_structured_output_parses_tool_arguments_and_accumulates_ret
     assert seen[0]['stream'] is False and 'streaming' not in seen[0]
     assert seen[0]['tool_choice']['function']['name'] == 'Review'
     assert seen[0]['tools'][0]['function']['parameters']['properties']['candidates']['type'] == 'array'
-    assert result['usage'] == dict(input_tokens=14, output_tokens=6, total_tokens=20)
+    assert result['usage'] == dict(input_tokens=14, output_tokens=6, total_tokens=20, cached_input_tokens=None)

@@ -9,6 +9,7 @@ Split strategy:
 3. Output chunk_001.txt, chunk_002.txt, etc. + split_manifest.json
 """
 
+import argparse
 import sys
 import os
 import re
@@ -43,6 +44,11 @@ TARGET_CHUNK_SIZE: int = 30_000   # ideal size
 MIN_CHUNK_SIZE: int = 18_000       # won't flush a chunk smaller than this
 MAX_CHUNK_SIZE: int = 39_000       # will flush before exceeding this
 MANIFEST_VERSION: int = 2
+SPLIT_PROFILES = {
+    "default": {"target": 30_000, "min": 18_000, "max": 39_000},
+    "web": {"target": 22_000, "min": 15_000, "max": 25_000},
+    "web-recovery": {"target": 4_000, "min": 3_000, "max": 5_000},
+}
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +280,18 @@ def _sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
-def _resume_status(output_dir: str, text: str) -> tuple[bool, str]:
+def split_web_recovery(text: str, start: int = 0) -> list[Chunk]:
+    """Bisect a failed web reading unit; keep every character and source offset."""
+    if len(text) <= SPLIT_PROFILES["web-recovery"]["max"]:
+        return [Chunk(text, start, start + len(text), [title for _, title in find_chapter_boundaries(text)])]
+    middle = len(text) // 2
+    boundary = text.rfind("\n", max(1, middle - 250), middle + 250)
+    if boundary > 0:
+        middle = boundary + 1
+    return split_web_recovery(text[:middle], start) + split_web_recovery(text[middle:], start + middle)
+
+
+def _resume_status(output_dir: str, text: str, profile: str = "default") -> tuple[bool, str]:
     """Validate that an existing split belongs to this exact normalized input."""
     manifest_path = os.path.join(output_dir, "split_manifest.json")
     if not os.path.isfile(manifest_path):
@@ -294,11 +311,9 @@ def _resume_status(output_dir: str, text: str) -> tuple[bool, str]:
     if manifest.get("total_chars") != len(text):
         return False, "现有 manifest 的 total_chars 与输入不一致"
     params = manifest.get("split_params")
-    expected_params = {
-        "target": TARGET_CHUNK_SIZE,
-        "min": MIN_CHUNK_SIZE,
-        "max": MAX_CHUNK_SIZE,
-    }
+    expected_params = SPLIT_PROFILES.get(profile)
+    if expected_params is None or manifest.get("execution_profile", "default") != profile:
+        return False, "现有 manifest 的执行模式与当前请求不一致"
     if params != expected_params:
         return False, "现有 manifest 的切分参数与当前脚本不一致"
     chunks = manifest.get("chunks")
@@ -323,6 +338,8 @@ def _resume_status(output_dir: str, text: str) -> tuple[bool, str]:
             return False, f"{expected_name} 无法读取：{exc}"
         if item.get("char_count") != char_count:
             return False, f"{expected_name} 的 char_count 与文件不一致"
+        if char_count > expected_params["max"]:
+            return False, f"{expected_name} 超过当前模式的单块上限"
         if item.get("end_char") != cursor + char_count:
             return False, f"{expected_name} 的 end_char 与文件不一致"
         if item.get("sha256") != _sha256_file(path):
@@ -337,12 +354,15 @@ def _resume_status(output_dir: str, text: str) -> tuple[bool, str]:
 # CLI
 # ---------------------------------------------------------------------------
 def main() -> None:
-    if len(sys.argv) < 3:
-        print("Usage: python split_novel.py <input.txt> <output_dir>")
-        sys.exit(1)
-
-    input_path = sys.argv[1]
-    output_dir = sys.argv[2]
+    global TARGET_CHUNK_SIZE, MIN_CHUNK_SIZE, MAX_CHUNK_SIZE
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input")
+    parser.add_argument("output_dir")
+    parser.add_argument("--profile", choices=SPLIT_PROFILES, default="default")
+    args = parser.parse_args()
+    input_path, output_dir = args.input, args.output_dir
+    params = SPLIT_PROFILES[args.profile]
+    TARGET_CHUNK_SIZE, MIN_CHUNK_SIZE, MAX_CHUNK_SIZE = (params[key] for key in ("target", "min", "max"))
 
     if not os.path.exists(input_path):
         print(f"Error: File not found: {input_path}")
@@ -361,7 +381,7 @@ def main() -> None:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
 
     if os.path.isdir(output_dir) and os.listdir(output_dir):
-        resumable, message = _resume_status(output_dir, text)
+        resumable, message = _resume_status(output_dir, text, args.profile)
         if resumable:
             print(f"Resume: {message}；保留现有分块，不重复覆盖。")
             return
@@ -372,11 +392,12 @@ def main() -> None:
 
     print(f"Total characters: {len(text):,}")
 
-    chunks = split_text(text)
+    chunks = split_web_recovery(text) if args.profile == "web-recovery" else split_text(text)
     print(f"Split into {len(chunks)} chunk(s)")
 
     manifest: dict = {
         "manifest_version": MANIFEST_VERSION,
+        "execution_profile": args.profile,
         "source_file": os.path.basename(input_path),
         "source_sha256": _sha256_text(text),
         "total_chars": len(text),

@@ -5,11 +5,11 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import AIMessage
 
+from app.runtime import AgentRuntime
 from app.subagents import SubagentWorker, _native_result, start_task
-from app.sandbox.subagents import SubagentWorkspaceBackend
 from app.task_contract import check_task_progress, parse_task_contract, subagent_tool_limit
 from sandbox_helpers import sandbox
-from test_subagents import SCOPE, settings
+from test_subagents import MemoryQueue, SCOPE, ToolModel, settings
 from test_subagent_workspace import workspace_for
 
 
@@ -57,6 +57,117 @@ def test_contract_rejects_duplicate_unit_ids():
 
 def test_plain_text_tasks_remain_compatible():
     assert parse_task_contract("研究 /workspace/input.md（原稿），返回结论") is None
+    assert parse_task_contract("继续核对 /workspace/input.md 中的日期并返回问题") is None
+
+
+@pytest.mark.parametrize("description", ["Resumed", " RESUME! ", "继续。", "续做", "Continue",
+                                         json.dumps(contract(objective="Resumed"))])
+def test_bare_resume_never_enters_queue(monkeypatch, description):
+    monkeypatch.setattr("app.subagents.get_settings", lambda: settings(sandbox_enabled=True))
+    monkeypatch.setattr("app.subagents.subagent_store.enqueue", lambda *a: pytest.fail("enqueued"))
+    with pytest.raises(ValueError, match="续做"):
+        start_task({}, "writer", description)
+
+
+def test_worker_rejects_old_queued_resume_and_returns_failure_to_parent():
+    queue = MemoryQueue()
+    queue.enqueue(SCOPE, "writer", "Resumed", 32)
+    runtime = SimpleNamespace(get_subagent=lambda *a, **kw: pytest.fail("model called"))
+    worker = SubagentWorker(settings(), queue, runtime)
+    asyncio.run(worker.execute(queue.claim(worker.worker_id)))
+    payload = json.loads(_native_result(queue.rows["sub_1"])["messages"][0].text)
+    assert payload["status"] == "failed"
+    assert "续做" in payload["error"]
+    assert "handoff" not in payload
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_reply_review_reads_authorized_input_and_returns_full_text_without_files(sandbox, monkeypatch, legacy):
+    output = dict(id="read-back", acceptance=["回复中给出问题清单", "不保存任何文件"])
+    data = contract(objective="评审后半段", outputs=[output])
+    if legacy:
+        output["path"] = "无文件交付"
+    else:
+        data["delivery"] = "reply"
+    backend, queue, row = workspace_for(sandbox, instructions=json.dumps(data, ensure_ascii=False))
+    row["agent_name"] = "reviewer"
+    path = data["inputs"][0]["path"]
+    with sandbox.manager.operation(backend.scope) as handle:
+        handle.files.write(path, "待评审的场景")
+    assert backend.write(backend.directory + "/review.md", "报告").error
+    assert backend.upload_files([(backend.directory + "/review.md", b"report")])[0].error
+    review = "评审不通过。第 2100 行人物动机与前文冲突，建议调整。" * 95
+    model = ToolModel(responses=[
+        AIMessage(content="", tool_calls=[dict(name="read_file", args={"file_path": path}, id="read")]),
+        AIMessage(content=review),
+    ])
+    config = settings(sandbox_enabled=True)
+    runtime = AgentRuntime(config)
+    runtime.sandbox_manager = sandbox.manager
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    monkeypatch.setattr("app.business_store.business_store.record_agent_event", lambda **event: None)
+    worker = SubagentWorker(config, queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    payload = json.loads(_native_result(queue.rows[row["task_id"]])["messages"][0].text)
+    assert payload["status"] == "completed", payload["error"]
+    assert payload["files"] == []
+    assert payload["result"] == review
+    assert payload["handoff"] == {"delivery": "reply", "review_required": True,
+                                   "outputs": [dict(id="read-back", acceptance=output["acceptance"])]}
+    assert "待评审的场景" in model.received[-1][-1].text
+    assert not {"write_file", "edit_file", "execute"} & model.offered[-1]
+
+
+@pytest.mark.parametrize("data", [
+    contract(delivery="reply"),
+    contract(outputs=[dict(id="a", acceptance=["核查"])]),
+    contract(outputs=[dict(id="a", acceptance=["核查"], path="无文件交付"),
+                      dict(id="b", acceptance=["报告"], path="report.md")]),
+])
+def test_reply_mode_cannot_silently_drop_required_files(data):
+    with pytest.raises(ValueError, match="子任务模板无效"):
+        parse_task_contract(json.dumps(data))
+
+
+@pytest.mark.parametrize("answer", ["  ", "Resumed", "[BLOCKED] 缺少前序成稿"])
+def test_reply_mode_fails_on_empty_or_blocked_result(sandbox, answer):
+    data = contract(delivery="reply", inputs=[], outputs=[dict(id="review", acceptance=["核查"])])
+    _, queue, row = workspace_for(sandbox, instructions=json.dumps(data))
+
+    class Graph:
+        async def astream(self, *args, **kwargs):
+            yield "updates", {"model": {"messages": [AIMessage(content=answer)]}}
+
+    runtime = SimpleNamespace(get_sandbox_manager=lambda: sandbox.manager, get_subagent=lambda *a, **k: Graph())
+    worker = SubagentWorker(settings(sandbox_enabled=True), queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    finished = queue.rows[row["task_id"]]
+    assert finished["status"] == "failed"
+    assert finished["result"] == answer
+    assert finished["files"] == []
+
+
+@pytest.mark.parametrize("remaining,blockers", [([], ["缺少原任务说明"]), (["last"], [])])
+def test_legacy_prose_progress_cannot_report_blockers_as_completed(sandbox, remaining, blockers):
+    backend, queue, row = workspace_for(sandbox, instructions="继续前序任务，按原要求补齐最后一段")
+
+    class Graph:
+        async def astream(self, *args, **kwargs):
+            progress = dict(completed=[], remaining=remaining, blockers=blockers)
+            backend.write(backend.directory + "/progress.json", json.dumps(progress))
+            yield "updates", {"model": {"messages": [AIMessage(content="无法完成，已记录缺口")]}}
+
+    runtime = SimpleNamespace(get_sandbox_manager=lambda: sandbox.manager, get_subagent=lambda *a, **k: Graph())
+    worker = SubagentWorker(settings(sandbox_enabled=True), queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    finished = queue.rows[row["task_id"]]
+    assert finished["status"] == "failed"
+    assert "progress.json" in finished["error"]
+    assert "已记录缺口" in finished["result"]
 
 
 def test_template_validation_happens_before_queue_submission(monkeypatch):
@@ -67,8 +178,13 @@ def test_template_validation_happens_before_queue_submission(monkeypatch):
         start_task({}, "writer", '{"version": 1, "objective": "缺少交付物"}')
 
 
-def test_required_input_preflight_prevents_model_execution(sandbox):
-    backend, queue, row = workspace_for(sandbox, instructions=json.dumps(contract()))
+@pytest.mark.parametrize("reply_only", [False, True])
+def test_required_input_preflight_prevents_model_execution(sandbox, reply_only):
+    data = contract()
+    if reply_only:
+        data["delivery"] = "reply"
+        del data["outputs"][0]["path"]
+    backend, queue, row = workspace_for(sandbox, instructions=json.dumps(data))
     runtime = SimpleNamespace(get_sandbox_manager=lambda: sandbox.manager,
                               get_subagent=lambda *args, **kwargs: pytest.fail("Missing input must stop before model"))
     worker = SubagentWorker(settings(sandbox_enabled=True), queue, runtime)

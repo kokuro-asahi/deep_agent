@@ -21,16 +21,14 @@ class GeneratedMediaStore:
             self.root = workspace.directory + "/generated"
             self.skill_files = workspace.skill_files
         else:
-            from langgraph.config import get_config
             from app.runtime import runtime
-            from app.sandbox.backend import execution_scope, selected_skills_backend
+            from app.sandbox.backend import execution_scope
 
             self.scope = execution_scope()
             self.manager = runtime.get_sandbox_manager()
             if self.manager is None:
                 raise ValueError("生成结果保存需要启用当前会话沙箱")
-            active = get_config().get("configurable", {}).get("subagent_scope", {}).get("active_skill_ids", [])
-            _, self.skill_files = selected_skills_backend(settings, tuple(active))
+            self.skill_files = ()
             self.root = "/workspace/generated"
 
     @contextmanager

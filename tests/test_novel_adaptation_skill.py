@@ -121,6 +121,96 @@ class NovelAdaptationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "quote"):
             merge(self.chunks, self.map_path, self.root)
 
+    def web_extractions(self):
+        chunks = self.root / "web-chunks"
+        self.run_script("split_novel.py", self.source, chunks, "--profile", "web")
+        manifest = json.loads((chunks / "split_manifest.json").read_text())
+        template = json.loads(Path(next(iter(self.mapping.values()))).read_text())
+        mapping = {}
+        for index, item in enumerate(manifest["chunks"], 1):
+            path = self.root / f"web-task-{index}.json"
+            save(path, copy.deepcopy(template))
+            mapping[item["file"]] = str(path)
+        results = self.root / "web-extractions.json"
+        save(results, mapping)
+        return chunks, results, mapping
+
+    def test_web_profiles_limit_size_without_changing_default_or_losing_text(self):
+        normal_sizes = [entry["char_count"] for entry in self.manifest["chunks"]]
+        self.assertGreater(max(normal_sizes), 25_000)
+        normalized = self.source.read_text(encoding="utf-8-sig")
+        for profile, limit in (("web", 25_000), ("web-recovery", 5_000)):
+            directory = self.root / profile
+            self.run_script("split_novel.py", self.source, directory, "--profile", profile)
+            manifest = json.loads((directory / "split_manifest.json").read_text())
+            self.assertEqual(manifest["execution_profile"], profile)
+            self.assertTrue(all(0 < entry["char_count"] <= limit for entry in manifest["chunks"]))
+            self.assertEqual("".join((directory / entry["file"]).read_text() for entry in manifest["chunks"]), normalized)
+            self.run_script("split_novel.py", self.source, directory, "--profile", profile)
+            self.run_script("split_novel.py", self.source, directory, success=False)
+
+    def test_chunk_validator_only_requires_points_and_scenes(self):
+        self.run_script("validate_chunks.py", self.chunks)
+
+    def test_quote_omission_needs_both_web_profile_and_explicit_reason(self):
+        first_path = Path(next(iter(self.mapping.values())))
+        value = json.loads(first_path.read_text())
+        value["scenes"][0].update(quote="", quote_omitted_reason="data_inspection_failed")
+        save(first_path, value)
+        self.run_script("validate_chunks.py", self.chunks, self.map_path, success=False)
+        chunks, results, mapping = self.web_extractions()
+        self.run_script("validate_chunks.py", chunks, results)
+        path = Path(next(iter(mapping.values())))
+        value = json.loads(path.read_text())
+        for bad_quote, reason in (("", None), (None, "data_inspection_failed"), (" ", "data_inspection_failed"), ("", "unknown")):
+            with self.subTest(quote=bad_quote, reason=reason):
+                scene = value["scenes"][0]
+                scene["quote"] = bad_quote
+                scene["quote_omitted_reason"] = reason
+                save(path, value)
+                self.run_script("validate_chunks.py", chunks, results, success=False)
+
+    def test_web_still_checks_nonempty_quotes_against_original(self):
+        chunks, results, mapping = self.web_extractions()
+        path = Path(next(iter(mapping.values())))
+        value = json.loads(path.read_text())
+        value["scenes"][0]["quote"] = "这段引文不在原文中"
+        save(path, value)
+        self.run_script("validate_chunks.py", chunks, results, success=False)
+
+    def test_web_omitted_quote_survives_merge_final_validation_and_delivery(self):
+        chunks, results, mapping = self.web_extractions()
+        path = Path(next(iter(mapping.values())))
+        value = json.loads(path.read_text())
+        value["scenes"][0].update(quote="", quote_omitted_reason="data_inspection_failed")
+        save(path, value)
+        self.run_script("validate_chunks.py", chunks, results)
+        self.run_script("merge_chunks.py", chunks, results, "--output", self.root)
+        self.points = json.loads((self.root / "情节点_raw.json").read_text())["points"]
+        self.scenes = json.loads((self.root / "名场面_raw.json").read_text())["scenes"]
+        self.data = self.report()
+        self.data["user_intent"]["execution_profile"] = "web"
+        self.write_report()
+        errors, warnings = validate_workspace(self.root)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("省略引文" in message for message in warnings))
+        output = self.root / "web-delivery"
+        self.run_script("export_ai_sources.py", self.root, "--output", output)
+        self.assertIn("非逐字摘录", (output / "04_原著名场面完整摘录.md").read_text())
+        saved = json.loads((output / "json/key_scenes.json").read_text())["scenes"][0]
+        self.assertEqual(saved["quote"], "")
+        self.assertEqual(saved["quote_omitted_reason"], "data_inspection_failed")
+        if importlib.util.find_spec("reportlab") and importlib.util.find_spec("pypdf"):
+            from pypdf import PdfReader
+            pdf = self.root / "web-report.pdf"
+            self.run_script("generate_pdf_report.py", self.root, "--output", pdf)
+            rendered = "".join("".join(page.extract_text().split()) for page in PdfReader(pdf).pages)
+            self.assertIn("原著名场面清单", rendered)
+            self.assertIn("引文因上游内容检查省略", rendered)
+        self.data["user_intent"].pop("execution_profile")
+        self.write_report()
+        self.assertTrue(validate_workspace(self.root)[0])
+
     def test_valid_reports_allow_real_quotes_and_all_target_formats(self):
         for target in ("movie", "series", "short_drama"):
             with self.subTest(target=target):

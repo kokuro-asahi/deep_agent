@@ -45,7 +45,9 @@ export function Artifact({ block }) {
   if (Number.isFinite(metadata.size_bytes) && metadata.size_bytes > 0) parts.push(`${Math.ceil(metadata.size_bytes / 1024)} KB`);
   if (metadata.theme_name) parts.push(metadata.theme_name);
   const parsed = metadata.parsed_document;
-  const documentLabel = /\.docx?$/i.test(metadata.file_name || '')
+  const isExcel = /\.xlsx?$/i.test(metadata.file_name || '') || ['xls', 'xlsx'].includes(parsed?.format)
+    || ['application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'].includes(metadata.mime_type);
+  const documentLabel = isExcel ? 'Excel' : /\.docx?$/i.test(metadata.file_name || '')
     || ['doc', 'docx'].includes(parsed?.format)
     || ['application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'].includes(metadata.mime_type)
     ? 'Word' : 'PDF';
@@ -144,8 +146,13 @@ const Message = memo(function Message({ message }) {
   </article>;
 });
 
-export function Messages({ messages, threadId, onInspectActivity }) {
+export function Messages({ messages, threadId, runId, onFirstTextRendered, onInspectActivity }) {
   const container = useRef(null), follow = useRef(true);
+  const hasRunText = !!runId && runId !== '-' && messages.some((message) =>
+    message.runId === runId && message.role === 'assistant' && message.text.trim());
+  useLayoutEffect(() => {
+    if (hasRunText) onFirstTextRendered?.(runId);
+  }, [hasRunText, onFirstTextRendered, runId]);
   useLayoutEffect(() => { follow.current = true; }, [threadId]);
   useLayoutEffect(() => {
     const element = container.current;

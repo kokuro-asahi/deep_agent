@@ -1437,7 +1437,10 @@ class EditorialPDFBuilder:
                     ChineseBodyParagraph(escape(str(s.get("chapter", ""))), td_b),
                     ChineseBodyParagraph(escape(str(s.get("emotion_type") or s.get("emotion") or "")), st_e),
                     ChineseBodyParagraph(escape(str(s.get("name", s.get("title", "")))), td_b),
-                    ChineseBodyParagraph(escape(str(s.get("description", s.get("summary", "")))), td_s),
+                    ChineseBodyParagraph(escape(str(s.get("description", s.get("summary", ""))) + (
+                        "（原文引文因上游内容检查省略，仅列中性事件梗概。）"
+                        if s.get("quote_omitted_reason") == "data_inspection_failed" else ""
+                    )), td_s),
                     ChineseBodyParagraph(escape(str(s.get("shoot_tip") or s.get("adaptation_tip") or "")), td_s),
                 ]
                 for s in featured

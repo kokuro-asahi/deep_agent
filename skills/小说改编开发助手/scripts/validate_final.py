@@ -36,9 +36,14 @@ def require_rows(value, fields, path, errors, minimum=1):
     return valid
 
 
-def validate_scenes(value, path, errors):
-    scenes = require_rows(value, SCENE_FIELDS, path, errors, minimum=0)
+def validate_scenes(value, path, errors, *, web=False):
+    scenes = require_rows(value, tuple(field for field in SCENE_FIELDS if field != "quote"), path, errors, minimum=0)
     for index, item in enumerate(scenes):
+        omitted = item.get("quote") == "" and item.get("quote_omitted_reason") == "data_inspection_failed"
+        if not (web and omitted):
+            require_text(item.get("quote"), f"{path}[{index}].quote", errors)
+        if item.get("quote_omitted_reason") is not None and not (web and omitted):
+            errors.append(f"{path}[{index}]: 引文省略标记仅适用于网页端风控降级的空 quote")
         if item.get("dimension") not in tuple(DIMENSIONS) or item.get("emotion_type") not in tuple(EMOTIONS):
             errors.append(f"{path}[{index}]: 场面维度或情感类型不在标准枚举中")
     return scenes
@@ -77,6 +82,7 @@ def validate_workspace(work_dir):
         return value
 
     intent, ov, ad, po, pp, ks = (data[name] for name in FILES)
+    web = intent.get("execution_profile") == "web"
     text(intent, "novel_file book_title", "user_intent")
     if intent.get("target_format") not in ("movie", "series", "short_drama"):
         errors.append("user_intent.target_format: 必须明确为 movie / series / short_drama")
@@ -153,7 +159,9 @@ def validate_workspace(work_dir):
     points = []
     for segment in rows(pp, "segments", "name chapter_range summary rating reason", "plot_points"):
         points.extend(rows(segment, "points", "source_id chapter text", "plot_points.segments"))
-    scenes = validate_scenes(ks.get("scenes"), "key_scenes.scenes", errors)
+    scenes = validate_scenes(ks.get("scenes"), "key_scenes.scenes", errors, web=web)
+    if any(scene.get("quote_omitted_reason") for scene in scenes):
+        warnings.append("部分名场面因上游内容检查省略引文，仅提供中性事件梗概；报告中应注明范围。")
     for scene in scenes:
         text(scene, "source_id shoot_tip", "key_scenes.scenes")
         if type(scene.get("must_keep")) is not bool:
@@ -168,7 +176,13 @@ def validate_workspace(work_dir):
     ):
         try:
             raw = load_object(work_dir / filename)
-            original = require_rows(raw.get(key), fields, filename, errors, minimum=0)
+            if key == "scenes":
+                original = validate_scenes(raw.get(key), filename, errors, web=web)
+                for item in original:
+                    require_text(item.get("source_id"), filename + ".source_id", errors)
+                fields += ("quote_omitted_reason",)
+            else:
+                original = require_rows(raw.get(key), fields, filename, errors, minimum=0)
             signature = lambda items: [tuple(json.dumps(item.get(field), ensure_ascii=False, sort_keys=True) for field in fields) for item in items]
             if signature(original) != signature(actual):
                 errors.append(f"{filename}: 终稿与全量提取不一致（漏条、重复、顺序或原文改变）")

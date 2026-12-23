@@ -3,7 +3,7 @@
 from functools import wraps
 import asyncio
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 import shlex
 
 from deepagents.backends.composite import CompositeBackend
@@ -64,49 +64,17 @@ class ReadOnlySkillBackend(FilesystemBackend):
     upload_files = EmptySkillsBackend.upload_files
 
 
-def selected_skills_backend(settings, active_skill_ids):
-    from app.skills import SkillRegistry
-    from app.skill_tools import SkillToolRegistry
+def skill_catalog(sources):
+    routes = {f"/{skill.id}/": ReadOnlySkillBackend(root_dir=path) for skill, path in sources}
+    return CompositeBackend(default=EmptySkillsBackend(), routes=routes)
 
-    root = Path(settings.agent_filesystem_root).expanduser().resolve()
-    definitions = {skill.id: skill for skill in SkillRegistry(settings).list()}
-    routes, files = {}, []
-    total = 0
-    max_bytes = getattr(settings, "sandbox_skills_max_bytes", 64 * 1024 * 1024)
-    for skill_id in active_skill_ids:
-        if PurePosixPath(skill_id).name != skill_id or skill_id in {".", "..", ""}:
-            raise ValueError("Skill name must be a safe directory name")
-        if skill_id not in definitions:
-            raise ValueError(f"Unknown active skill id: {skill_id}")
-        definition = definitions[skill_id]
-        source = (root / definition.path.strip("/")).resolve()
-        source.relative_to(root)
-        routes[f"/{skill_id}/"] = ReadOnlySkillBackend(root_dir=source)
-        for path in sorted(source.rglob("*")):
-            if path.is_symlink():
-                raise ValueError("Sandbox skill packages cannot contain symbolic links")
-            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
-                continue
-            total += path.stat().st_size
-            if total > max_bytes:
-                raise ValueError(
-                    f"Selected skill packages exceed SANDBOX_SKILLS_MAX_BYTES ({max_bytes} bytes)"
-                )
-            content = path.read_bytes()
-            files.append((f"/skills/{skill_id}/{path.relative_to(source).as_posix()}", content))
-        for relative, content in SkillToolRegistry(settings).runtime_files_for(definition).items():
-            path = PurePosixPath(relative)
-            if (path.is_absolute() or '..' in path.parts or str(path) != relative
-                    or not path.parts or '\\' in relative or not isinstance(content, bytes)):
-                raise ValueError("Runtime skill files must use safe relative paths and bytes")
-            target = f"/skills/{skill_id}/{relative}"
-            if any(name == target for name, _ in files):
-                raise ValueError(f"Runtime skill file conflicts with a packaged file: {relative}")
-            total += len(content)
-            if total > max_bytes:
-                raise ValueError(f"Selected skill packages exceed SANDBOX_SKILLS_MAX_BYTES ({max_bytes} bytes)")
-            files.append((target, content))
-    return CompositeBackend(default=EmptySkillsBackend(), routes=routes), tuple(files)
+
+def selected_skills_backend(settings, active_skill_ids):
+    """Explicit export for callers that require a materialized, indexable package."""
+    from app.sandbox.skill_packages import plan_upload, selected_sources
+
+    sources = list(selected_sources(settings, active_skill_ids))
+    return skill_catalog(sources), tuple(plan_upload(settings, sources))
 
 
 def session_operation(method):

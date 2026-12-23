@@ -228,6 +228,18 @@ def test_my_threads_and_history_use_session_identity(auth_client, monkeypatch):
     assert auth_client.client.get("/_ui/v1/threads/other-users-thread/messages").status_code == 404
 
 
+def test_my_threads_returns_saved_skill_ids_for_studio(auth_client, monkeypatch):
+    def list_threads(user_id, limit):
+        assert user_id == "user_alice"
+        return [{"thread_id": "saved", "title": "末班车", "agent_role": "director",
+                 "active_skill_ids": ["short-drama-production"], "updated_at": datetime.now(timezone.utc)}]
+
+    monkeypatch.setattr(business_store, "list_threads", list_threads)
+    login(auth_client)
+    response = auth_client.client.get("/_ui/v1/threads/mine")
+    assert response.json()["threads"][0]["active_skill_ids"] == ["short-drama-production"]
+
+
 def test_cross_origin_cookie_writes_rejected_bearer_clients_supported(auth_client):
     state = auth_client
     assert state.client.post("/_ui/v1/auth/login", json={"username": "alice", "password": "测试密码"},

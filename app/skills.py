@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 import logging
 from pathlib import Path
 
@@ -12,6 +13,10 @@ from app.config import Settings, get_settings
 
 
 logger = logging.getLogger(__name__)
+CAPABILITIES = frozenset({
+    "sandbox_enabled", "subagents_enabled", "image_generation_enabled",
+    "video_generation_enabled", "ppt_generation_enabled",
+})
 
 
 @dataclass(frozen=True)
@@ -21,10 +26,12 @@ class SkillDefinition:
     description: str
     path: str
     enabled_by_default: bool = False
+    requires: tuple[str, ...] = ()
 
     def public_dict(self) -> dict[str, str | bool]:
         result = asdict(self)
         result.pop("path")
+        result.pop("requires")
         return result
 
 
@@ -50,7 +57,8 @@ class SkillRegistry:
                 if skill_file.parent.name.startswith("."):
                     continue
                 try:
-                    definition = self._parse(skill_file, root)
+                    stat = skill_file.stat()
+                    definition = self._parse_cached(skill_file, root, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
                 except (OSError, ValueError, yaml.YAMLError) as exc:
                     logger.warning("Skipping invalid skill package %s: %s", skill_file, exc)
                     continue
@@ -70,6 +78,11 @@ class SkillRegistry:
         if missing:
             raise ValueError(f"Unknown active_skill_ids: {', '.join(missing)}")
         return [available[skill_id].path for skill_id in active_skill_ids]
+
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _parse_cached(skill_file, root, mtime_ns, ctime_ns, size):
+        return SkillRegistry._parse(skill_file, root)
 
     @staticmethod
     def _parse(skill_file: Path, root: Path) -> SkillDefinition:
@@ -92,6 +105,12 @@ class SkillRegistry:
         display_name = ui_metadata.get("display_name", name)
         if not isinstance(display_name, str) or not display_name.strip():
             raise ValueError(f"Skill display name must be a nonempty string: {skill_file}")
+        raw = ui_metadata.get("requires", "")
+        if not isinstance(raw, str):
+            raise ValueError("metadata.requires must be a comma-separated string")
+        requires = tuple(key.strip().lower() for key in raw.split(",") if key.strip())
+        if set(requires) - CAPABILITIES:
+            raise ValueError(f"Unknown capability in {skill_file}")
         directory = skill_file.parent.resolve()
         virtual_path = "/" + directory.relative_to(root).as_posix().strip("/") + "/"
         return SkillDefinition(
@@ -99,6 +118,7 @@ class SkillRegistry:
             name=display_name.strip(),
             description=description.strip(),
             path=virtual_path,
+            requires=requires,
         )
 
 

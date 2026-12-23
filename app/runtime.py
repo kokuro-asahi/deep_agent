@@ -49,7 +49,7 @@ class AgentRuntime:
     def deep_agent_kwargs(self, skill_paths: list[str] | None = None, active_skill_ids: tuple[str, ...] = (), *, child: bool = False, model_id: str | None = None, model_spec: ModelConnectionSpec | None = None, thinking_options: ThinkingOptions | None = None) -> dict[str, Any]:
         from langchain.agents.middleware import TodoListMiddleware, ToolErrorMiddleware
 
-        from app.agent_middleware import RolePromptMiddleware, RunCancellationMiddleware
+        from app.agent_middleware import BochaSearchErrorMiddleware, RolePromptMiddleware, RunCancellationMiddleware
 
         model_options = {}
         if model_spec is not None:
@@ -62,8 +62,11 @@ class AgentRuntime:
             "model": self.create_model(**model_options),
             "tools": get_agent_tools(() if child else active_skill_ids),
             "checkpointer": self.checkpointer,
-            "middleware": [RunCancellationMiddleware(), RolePromptMiddleware(), TodoListMiddleware()],
+            "middleware": [RunCancellationMiddleware(), RolePromptMiddleware(), TodoListMiddleware(),
+                           BochaSearchErrorMiddleware()],
         }
+        from app.agent_execution_guard import ExecutionMiddleware
+        kwargs["middleware"].append(ExecutionMiddleware())
         if getattr(self.settings, "subagents_enabled", False):
             from app.subagents import CONTROL_TOOLS, SubagentControlMiddleware, compiled_subagents
 
@@ -85,17 +88,18 @@ class AgentRuntime:
         if getattr(self.settings, "sandbox_enabled", False) and not child:
             from deepagents.backends.composite import CompositeBackend
             from deepagents.backends.state import StateBackend
-            from app.sandbox.backend import SANDBOX_PROMPT, TencentSandboxBackend, selected_skills_backend
+            from app.sandbox.backend import SANDBOX_PROMPT, TencentSandboxBackend, skill_catalog
+            from app.sandbox.skill_packages import selected_sources
             from app.sandbox.artifacts import ManifestValidationError, make_publish_sandbox_files
 
-            catalog, skill_files = selected_skills_backend(self.settings, active_skill_ids)
-            kwargs["tools"] = [*kwargs["tools"], make_publish_sandbox_files(self.get_sandbox_manager(), skill_files)]
+            catalog = skill_catalog(selected_sources(self.settings, active_skill_ids))
+            kwargs["tools"] = [*kwargs["tools"], make_publish_sandbox_files(self.get_sandbox_manager())]
             kwargs["middleware"].append(ToolErrorMiddleware(
                 lambda exc, request: exc.message if isinstance(exc, ManifestValidationError) else None,
                 tools=["publish_sandbox_files"],
             ))
             kwargs["backend"] = CompositeBackend(
-                default=TencentSandboxBackend(self.get_sandbox_manager(), skill_files),
+                default=TencentSandboxBackend(self.get_sandbox_manager()),
                 routes={"/skills/": catalog, "/state/": StateBackend()},
                 artifacts_root="/state",
             )
@@ -177,7 +181,8 @@ class AgentRuntime:
 
         if agent_name not in SUBAGENTS:
             raise ValueError(f"未知子 agent 类型：{agent_name}")
-        read_only = agent_name in {"researcher", "reviewer"}
+        reply_only = getattr(workspace, "reply_only", False)
+        read_only = reply_only or agent_name in {"researcher", "reviewer"}
         selected = tuple(sorted(set(active_skill_ids)))
         # All children may read the parent's selected skill instructions. Tool
         # permissions and workspace writes are restricted independently below.
@@ -190,13 +195,14 @@ class AgentRuntime:
             skills = kwargs.pop("skills", [])
             if workspace is not None:
                 from deepagents.backends.composite import CompositeBackend
-                from app.sandbox.backend import selected_skills_backend
+                from app.sandbox.backend import skill_catalog
+                from app.sandbox.skill_packages import selected_sources
                 from app.tools import make_workspace_generate_image
 
                 kwargs["tools"] = [make_workspace_generate_image(self.settings, workspace)
                     if getattr(item, "__name__", "") == "generate_image" else item for item in kwargs["tools"]]
 
-                catalog, _ = selected_skills_backend(self.settings, selected)
+                catalog = skill_catalog(selected_sources(self.settings, selected))
                 backend = CompositeBackend(default=workspace, routes={"/skills/": catalog},
                                            artifacts_root=workspace.directory + "/.internal")
                 skills = ["/skills/"] if selected else []
@@ -210,7 +216,7 @@ class AgentRuntime:
                 raise RuntimeError("Skill child tools conflict with built-in tools")
             kwargs["tools"].extend(child_tools)
             fs_kwargs = {}
-            if workspace is not None:
+            if workspace is not None and not reply_only:
                 fs_kwargs["tools"] = ["ls", "read_file", "write_file", "edit_file", "glob", "grep"]
             elif read_only:
                 fs_kwargs["tools"] = ["ls", "read_file", "glob", "grep"]

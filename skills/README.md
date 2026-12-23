@@ -102,3 +102,27 @@ export `get_subagent_tools(context, agent_name, workspace)` for child capabiliti
 for example, enterprise policy opts in to read-only search. Report submission
 packages provide no child tools. Application runtime code must not special-case
 skill IDs or tool names to enforce this rule.
+
+## Run admission and sandbox dependencies
+
+Declare hard requirements in the YAML metadata as a comma-separated string,
+for example `requires: sandbox_enabled, video_generation_enabled`. Supported
+keys are sandbox_enabled, image_generation_enabled, video_generation_enabled,
+ppt_generation_enabled and subagents_enabled. Omit requirements for optional
+features with a fallback. Unknown keys invalidate the package. Keep secrets
+and host-specific paths out of this metadata.
+
+Run admission checks the requested selection before creating a thread and the
+stored selection for subsequent runs. Disabled requirements and oversized
+packages return HTTP 422. The upload plan includes public runtime files and
+file sizes. Only a new sandbox reads the actual asset payloads. Live instances
+keep their original files until recreated. Deploy package changes with a
+backend restart and a new sandbox.
+
+Install the shared Python dependencies in the sandbox image using
+`python3 -m pip install -r sandbox/requirements.txt`, then run
+`python3 -m pip check` and `python3 sandbox/check_dependencies.py` in the image.
+Keep package-local requirements for standalone use compatible with this list.
+LibreOffice supports legacy Word import and PPT previews. FFmpeg enables
+video editing. The API preflight checks server capabilities and file budgets.
+Remote image dependencies are checked at image build time.

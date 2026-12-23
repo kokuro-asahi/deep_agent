@@ -76,6 +76,7 @@ class SubagentWorkspaceBackend(BackendProtocol):
         self.scope.update(run_id=row["parent_run_id"], worker_id=worker_id)
         self.directory = task_directory(row["task_id"])
         contract = parse_task_contract(row["instructions"])
+        self.reply_only = contract is not None and contract.delivery == "reply"
         self.inputs = (tuple(item.path for item in contract.inputs) if contract is not None
                        else material_paths(row["instructions"]))
 
@@ -105,6 +106,8 @@ class SubagentWorkspaceBackend(BackendProtocol):
             raise ValueError(failure)
 
     def _path(self, path, *, write=False):
+        if write and self.reply_only:
+            raise PermissionError("仅回复任务不能写入文件")
         p = PurePosixPath(path)
         if (not p.is_absolute() or ".." in p.parts or "\\" in path
                 or any(ord(c) < 32 for c in path) or not p.is_relative_to("/workspace")):
@@ -115,7 +118,8 @@ class SubagentWorkspaceBackend(BackendProtocol):
             for value in self.inputs
         ))
         if not allowed or (write and str(p) == self.directory):
-            raise PermissionError(f"只能读取分派描述中的材料，并在 {self.directory}/ 下写入成果")
+            hint = "请使用成果目录下的完整文件路径" if write else "请直接指定获准的输入文件完整路径，不能搜索其父目录"
+            raise PermissionError(f"只能读取分派描述中的材料，并在 {self.directory}/ 下写入成果。{hint}")
         return str(p)
 
     def _check_path(self, transport, path, recursive=False):

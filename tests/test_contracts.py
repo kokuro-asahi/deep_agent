@@ -14,7 +14,7 @@ from app.model_messages import model_messages
 from app.model_guard import ModelDisclosureGuard, _CLASSIFIER_SYSTEM_PROMPT, _is_block_decision
 from app.role_prompts import load_role_prompt
 from app.retry import retry_sync
-from app.schemas import RunRequest
+from app.schemas import RunRequest, Usage
 from app.sse import encode_sse
 from app.tool_sse import image_artifacts_from_tool_trace, tool_trace_sse_event
 from app import tools as agent_tools
@@ -543,12 +543,15 @@ def test_role_prompt_loads_from_markdown_file():
 def test_usage_sums_multiple_model_messages_in_one_run():
     usage = usage_from_messages(
         [
-            FakeMessage({"input_tokens": 10, "output_tokens": 4, "total_tokens": 14}),
-            FakeMessage({"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}),
+            FakeMessage({"input_tokens": 10, "output_tokens": 4, "total_tokens": 14,
+                         "input_token_details": {"cache_read": 6}}),
+            FakeMessage(),
+            FakeMessage({"input_tokens": 7, "output_tokens": 3, "total_tokens": 10,
+                         "input_token_details": {"priority_cache_read": 3}}),
         ]
     )
 
-    assert usage == {"input_tokens": 17, "output_tokens": 7, "total_tokens": 24}
+    assert usage == {"input_tokens": 17, "output_tokens": 7, "total_tokens": 24, "cached_input_tokens": 9}
 
 
 def test_usage_supports_response_metadata_token_usage_shape():
@@ -558,7 +561,40 @@ def test_usage_supports_response_metadata_token_usage_shape():
         ]
     )
 
-    assert usage == {"input_tokens": 11, "output_tokens": 5, "total_tokens": 16}
+    assert usage == {"input_tokens": 11, "output_tokens": 5, "total_tokens": 16, "cached_input_tokens": None}
+
+
+@pytest.mark.parametrize(("provider_usage", "detail_field"), [
+    ({"prompt_tokens": 2048, "completion_tokens": 10}, "prompt_tokens_details"),
+    ({"input_tokens": 2048, "output_tokens": 10}, "input_tokens_details"),
+])
+@pytest.mark.parametrize("cached_tokens", [1024, 0, None])
+def test_usage_preserves_cache_details_from_both_provider_formats(provider_usage, detail_field, cached_tokens):
+    raw_usage = {**provider_usage, "total_tokens": 2058}
+    if cached_tokens is not None:
+        raw_usage[detail_field] = {"cached_tokens": cached_tokens}
+    message = FakeMessage(
+        {"input_tokens": 2048, "output_tokens": 10, "total_tokens": 2058},
+        response_metadata={"usage": raw_usage},
+    )
+
+    assert Usage(**usage_from_messages([message])).model_dump() == {
+        "input_tokens": 2048, "output_tokens": 10, "total_tokens": 2058, "cached_input_tokens": cached_tokens,
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_usage_keeps_cache_total_unknown_when_a_model_call_omits_it(reverse):
+    messages = [
+        FakeMessage({"input_tokens": 10, "output_tokens": 4, "input_token_details": {"cache_read": 6}}),
+        FakeMessage({"input_tokens": 7, "output_tokens": 3}),
+    ]
+    if reverse:
+        messages.reverse()
+
+    assert usage_from_messages(messages) == {
+        "input_tokens": 17, "output_tokens": 7, "total_tokens": 24, "cached_input_tokens": None,
+    }
 
 
 def test_agent_tools_include_bocha_search():

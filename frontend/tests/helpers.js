@@ -23,6 +23,7 @@ export function makeWorkspace({ currentUser = user, routes = {} } = {}) {
   const fetchImpl = vi.fn(async (path, options = {}) => {
     if (eventResponses.has(path.split('?')[0])) return eventResponses.get(path.split('?')[0]);
     for (const [prefix, handler] of Object.entries(routes)) if (path.startsWith(prefix)) {
+      if (prefix === '/_ui/v1/runs' && path.endsWith('/timing')) continue;
       const response = await handler(path, options);
       // Rendering fixtures may describe an entire conversation as an SSE
       // response. Expose it through the separate submission/subscription calls.
@@ -34,6 +35,7 @@ export function makeWorkspace({ currentUser = user, routes = {} } = {}) {
       }
       return response;
     }
+    if (/^\/_ui\/v1\/runs\/[^/]+\/timing$/.test(path)) return new Response(null, { status: 204 });
     if (path === '/_ui/v1/auth/me') return currentUser ? jsonResponse(currentUser) : jsonResponse({}, 401);
     if (path === '/_ui/v1/auth/login') return jsonResponse({ user });
     if (path === '/_ui/v1/models') return jsonResponse({ default_model: 'qwen-plus',

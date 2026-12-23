@@ -11,7 +11,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
+from nicholl_fonts import register_font
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import Paragraph
 
@@ -140,9 +140,8 @@ def parse_tail(markdown):
 
 
 def load_fonts():
-    directory = Path(__file__).resolve().parent.parent / "assets" / "fonts"
     for name, weight in ((REGULAR, 400), (MEDIUM, 500), (BOLD, 700)):
-        pdfmetrics.registerFont(TTFont(name, str(directory / f"NotoSansSC-{weight}.ttf")))
+        register_font(name, weight)
     for name in (REGULAR, MEDIUM, BOLD):
         pdfmetrics.registerFontFamily(name, normal=name, bold=BOLD, italic=name, boldItalic=BOLD)
 

@@ -64,6 +64,10 @@ def make_workspace_generate_image(settings, workspace):
     return generate_image
 
 
+class BochaUnavailableError(RuntimeError):
+    """A temporary Bocha failure that persisted through retries."""
+
+
 def bocha_search(query: str, count: int = 5, freshness: str = "noLimit") -> dict[str, Any]:
     """Search the web with Bocha AI Search and return concise web results for current facts."""
     query = query.strip()
@@ -117,7 +121,9 @@ def bocha_search(query: str, count: int = 5, freshness: str = "noLimit") -> dict
             input_summary=input_summary,
             error=exc,
         )
-        raise RuntimeError(str(exc)) from exc
+        raise BochaUnavailableError(
+            "博查搜索在重试后仍不可用，本次查询未取得结果。请使用已取得的资料继续，并说明联网核实的限制。"
+        ) from exc
     except Exception as exc:
         log_agent_event(
             event_type="tool",

@@ -2,13 +2,17 @@ import json
 import asyncio
 from collections.abc import AsyncIterator
 from asyncio import to_thread
+from contextlib import closing
 from typing import Any
 
+from app.agent_execution_guard import DSML_CALLS, ExecutionGuard, current_guard
 from app.config import Settings
 from app.models import ModelConnectionSpec, ThinkingOptions
 from app.errors import AppError, ErrorCode
+from app.observability import run_id_var
+from app.run_timing import GraphTimings, timing_status
 from app.runtime import extract_text, normalize_todos, runtime
-from app.usage import add_usage, empty_usage, usage_from_message, usage_from_messages
+from app.usage import TokenUsage, add_usage, empty_usage, has_reported_usage, usage_from_message
 
 
 _STREAM_DONE = object()
@@ -21,6 +25,7 @@ class AgentClient:
         self.model_id: str | None = None
         self.model_spec: ModelConnectionSpec | None = None
         self.thinking_options: ThinkingOptions | None = None
+        self.invoke_usage = empty_usage()
 
     def _ensure_agent(self, active_skill_ids: list[str]) -> Any:
         if self.settings.agent_backend == "echo":
@@ -44,23 +49,33 @@ class AgentClient:
         context_version: int,
         active_skill_ids: list[str],
     ) -> dict[str, Any]:
+        usage = self.invoke_usage = empty_usage()
         if self.settings.agent_backend == "echo":
             text = _last_user_text(messages)
             return {
                 "message": f"Echo: {text}",
-                "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                "usage": usage,
             }
 
         agent = self._ensure_agent(active_skill_ids)
         config = _agent_config(messages, user_id, thread_id, context_version, active_skill_ids)
-        result = await join_thread(
-            agent.invoke,
-            {"messages": messages},
-            config,
-        )
-        normalized = _normalize_agent_result(result)
-        _enforce_tool_call_limit(normalized.get("trace_messages", []), self.settings.max_tool_calls)
-        return normalized
+        timings = GraphTimings()
+        config["callbacks"] = [*config.get("callbacks", []), timings]
+        status = "completed"
+        guard = ExecutionGuard(self.settings, run_id_var.get())
+        token = current_guard.set(guard)
+        try:
+            result = await join_thread(_invoke_agent, agent, messages, config, usage)
+            guard.check_delivery()
+            if not guard.active:
+                _enforce_tool_call_limit(result.get("trace_messages", []), self.settings.max_tool_calls)
+            return result
+        except BaseException as exc:
+            status = timing_status(exc)
+            raise
+        finally:
+            current_guard.reset(token)
+            await timings.save(status)
 
     async def astream_text(
         self,
@@ -89,16 +104,19 @@ class AgentClient:
             return
 
         agent = self._ensure_agent(active_skill_ids)
-        stream = agent.stream(
-            {"messages": messages},
-            _agent_config(messages, user_id, thread_id, context_version, active_skill_ids),
-            stream_mode=["messages", "updates"],
-        )
+        config = _agent_config(messages, user_id, thread_id, context_version, active_skill_ids)
+        timings = GraphTimings()
+        config["callbacks"] = [*config.get("callbacks", []), timings]
+        stream = agent.stream({"messages": messages}, config, stream_mode=["messages", "updates"])
+        status = "completed"
+        guard = ExecutionGuard(self.settings, run_id_var.get())
+        token = current_guard.set(guard)
         try:
             tool_call_chunks: dict[str, dict[str, Any]] = {}
             emitted_tool_calls: set[str] = set()
             tool_callbacks = 0
             total_usage = empty_usage()
+            text_filter = _StreamTextFilter()
             while True:
                 event = await join_thread(_next_stream_item, stream)
                 if event is _STREAM_DONE:
@@ -111,10 +129,10 @@ class AgentClient:
                     continue
                 candidate = _candidate_message(event)
                 usage = usage_from_message(candidate)
-                if any(usage.values()):
+                if has_reported_usage(usage):
                     add_usage(total_usage, usage)
                     yield {"type": "usage", "usage": usage}
-                text = _extract_stream_text(candidate)
+                text = text_filter.feed(candidate)
                 if text:
                     yield {"type": "text", "text": text}
                 for record in _extract_stream_tool_calls(candidate, tool_call_chunks):
@@ -125,8 +143,9 @@ class AgentClient:
                     yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
                 callback = _tool_callback_record(candidate)
                 if callback:
-                    tool_callbacks += 1
-                    _raise_if_tool_call_limit_exceeded(tool_callbacks, self.settings.max_tool_calls)
+                    if not guard.active:
+                        tool_callbacks += 1
+                        _raise_if_tool_call_limit_exceeded(tool_callbacks, self.settings.max_tool_calls)
                     tool_call_id = callback.get("tool_call_id")
                     if tool_call_id:
                         record = _tool_call_record_from_chunks(tool_call_chunks, tool_call_id)
@@ -136,26 +155,34 @@ class AgentClient:
                             yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
                     yield {"type": "trace", "message": {"role": "tool_callback", "content": [callback]}}
 
+            guard.check_delivery()
+            if text_filter.pending:
+                yield {"type": "text", "text": text_filter.pending}
             for record in _flush_tool_call_chunks(tool_call_chunks):
                 key = _trace_key(record)
                 if key in emitted_tool_calls:
                     continue
                 emitted_tool_calls.add(key)
                 yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
-            if any(total_usage.values()):
+            if has_reported_usage(total_usage):
                 yield {"type": "usage_total", "usage": total_usage}
+        except BaseException as exc:
+            status = timing_status(exc)
+            raise
         finally:
-            await join_thread(stream.close)
+            try:
+                await join_thread(stream.close)
+            finally:
+                current_guard.reset(token)
+                await timings.save(status)
 
 
 def _agent_config(messages, user_id, thread_id, context_version, active_skill_ids):
-    from app.observability import run_id_var
     from uuid import uuid4
 
     config = runtime.config(user_id, thread_id, context_version)
-    if getattr(runtime.settings, "subagents_enabled", False):
-        tool_limit = getattr(runtime.settings, "max_tool_calls", 10)
-        config["recursion_limit"] = max(50, tool_limit * 6) if tool_limit > 0 else 1000
+    tool_limit = getattr(runtime.settings, "max_tool_calls", 10)
+    config["recursion_limit"] = max(50, tool_limit * 8 + 16) if tool_limit > 0 else 1000
     config["configurable"]["subagent_scope"] = {
         "user_id": user_id, "thread_id": thread_id, "context_version": context_version,
         "run_id": run_id_var.get() or f"invoke_{uuid4().hex}", "active_skill_ids": list(active_skill_ids),
@@ -205,22 +232,67 @@ def _chunk_text(text: str, size: int = 24) -> list[str]:
     return [text[index : index + size] for index in range(0, len(text), size)] or [""]
 
 
-def _normalize_agent_result(result: Any) -> dict[str, Any]:
+def _invoke_agent(agent, messages, config, usage: TokenUsage):
+    result = None
+    # Values include checkpoint history. Model updates only include calls from this run.
+    with closing(agent.stream({"messages": messages}, config, stream_mode=["updates", "values"])) as stream:
+        for mode, payload in stream:
+            if mode == "values":
+                result = payload
+            elif isinstance(update := payload.get("model"), dict):
+                for message in update.get("messages") or []:
+                    add_usage(usage, usage_from_message(message))
+    return _normalize_agent_result(result, usage)
+
+
+def _normalize_agent_result(result: Any, usage: TokenUsage) -> dict[str, Any]:
     messages = result.get("messages", []) if isinstance(result, dict) else []
     if messages:
         last = messages[-1]
         return {
             "message": extract_text(last),
-            "usage": usage_from_messages(messages),
+            "usage": usage,
             "trace_messages": _extract_trace_messages(messages),
             "todos": normalize_todos(result.get("todos")),
         }
     return {
         "message": "",
-        "usage": empty_usage(),
+        "usage": usage,
         "trace_messages": [],
         "todos": normalize_todos(result.get("todos")) if isinstance(result, dict) else [],
     }
+
+
+class _StreamTextFilter:
+    """Hold a partial marker across chunks, then suppress markup until the next model response."""
+
+    def __init__(self):
+        self.pending = ""
+        self.suppressed = False
+        self.message_id = None
+
+    def feed(self, candidate):
+        text = _extract_stream_text(candidate)
+        message_id = getattr(candidate, "id", None)
+        if self.suppressed:
+            if message_id == self.message_id:
+                if getattr(candidate, "chunk_position", None) == "last":
+                    self.suppressed = False
+                return ""
+            self.suppressed = False
+        if not text:
+            return ""
+        text = self.pending + text
+        self.pending = ""
+        if DSML_CALLS in text:
+            self.message_id = message_id
+            self.suppressed = getattr(candidate, "chunk_position", None) != "last"
+            return text.split(DSML_CALLS, 1)[0]
+        start = text.rfind("<")
+        if start >= 0 and DSML_CALLS.startswith(text[start:]):
+            self.pending = text[start:]
+            return text[:start]
+        return text
 
 
 def _extract_stream_text(event: Any) -> str:

@@ -2,3 +2,19 @@
 pypdf==6.21.4
 # DOCX extraction uses only Python's standard library.
 # For legacy .doc files, also install the OS package libreoffice-writer.
+# Excel extraction (XLSX and legacy XLS)
+openpyxl==3.1.5
+defusedxml==0.7.1
+xlrd==2.0.2
+
+# Shared PDF, Word and presentation renderers (sandbox only).
+reportlab>=4.4,<5
+Pillow>=10,<14
+pdfrw>=0.4,<0.5
+python-docx>=1.2,<2
+markdown-it-py>=3,<5
+python-pptx==1.0.2
+pydantic==2.13.4
+httpx==0.28.1
+# Python must include lzma. Install libreoffice-impress for PPT previews
+# and ffmpeg for final video editing when those features are needed.

@@ -62,12 +62,34 @@ def test_event_sql_is_owned_ordered_and_restart_does_not_stop_live_runs(run_data
         assert [row["sequence"] for row in reader.read("admin", guard.run_id, 1)] == [2]
         assert reader.read("other", guard.run_id, 0) == []
         assert reader.get_run("other", guard.run_id) is None
+        store.record_browser_timing(None, guard.run_id, "other", "browser.first_text_rendered", 1)
+        store.record_browser_timing(None, guard.run_id, "admin", "browser.first_text_rendered", 210)
+        store.record_browser_timing(None, guard.run_id, "admin", "browser.first_text_rendered", 220)
+        store.record_browser_timing(None, guard.run_id, "admin", "browser.terminal_received", 80)
+        store.record_run_timings(None, guard.run_id, "admin", thread["thread_id"], [
+            ("model", "model.call", "completed", 100, {"model_call_id": "model-id"}, {"first_chunk_ms": 50}),
+        ])
+        with store.connection() as conn:
+            rows = conn.execute("""
+                SELECT event_name, duration_ms FROM agent_event_logs WHERE run_id = %s ORDER BY id
+            """, (guard.run_id,)).fetchall()
+        assert rows == [
+            {"event_name": "browser.first_text_rendered", "duration_ms": 210},
+            {"event_name": "model.call", "duration_ms": 100},
+        ]
         reader.recover_interrupted()
         assert reader.get_run("admin", guard.run_id)["status"] == "running"
     finally:
         guard.close(False)  # Simulate process loss: leave the unfinished durable row.
     run_event_store.recover_interrupted()
     assert run_event_store.get_run("admin", guard.run_id)["status"] == "failed"
+    store.record_browser_timing(None, guard.run_id, "admin", "browser.terminal_received", 310)
+    with store.connection() as conn:
+        row = conn.execute("""
+            SELECT duration_ms, status FROM agent_event_logs
+            WHERE run_id = %s AND event_name = 'browser.terminal_received'
+        """, (guard.run_id,)).fetchone()
+    assert row == {"duration_ms": 310, "status": "failed"}
 
 
 def test_real_http_disconnect_then_reconnect_completes_without_resubmission(run_database, monkeypatch):
@@ -278,3 +300,24 @@ def test_synchronous_json_run_can_be_cancelled_from_another_request(run_database
         assert result.status == "cancelled" and result.error is None
         assert service._run_guard.closed
     asyncio.run(run())
+
+
+def test_shared_budget_serializes_parallel_agents(run_database):
+    from concurrent.futures import ThreadPoolExecutor
+    from app.agent_execution_guard import ExecutionGuard
+
+    store, _ = run_database
+    store.create_run("shared", "admin", "thread", {})
+    config = get_settings().__class__()
+    with store.connection() as conn:
+        conn.execute("UPDATE agent_runs SET budget_tools=500, budget_tokens=10000000 WHERE run_id='shared'")
+    guards = [ExecutionGuard(config, "shared", child=i > 0) for i in range(6)]
+    with ThreadPoolExecutor(6) as pool:
+        admitted = list(pool.map(lambda guard: guard.admit({"name": "read_file", "args": {}}), guards))
+    assert admitted == [None] * 6
+    assert all(not guard.closing() for guard in guards)
+    guards[0].account(tokens=95)
+    guards[1].account(tokens=5)
+    latest = ExecutionGuard(config, "shared")
+    latest.account()
+    assert (latest.total, latest.tokens) == (506, 10000100)

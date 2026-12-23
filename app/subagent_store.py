@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -12,12 +13,18 @@ TERMINAL = {"completed", "failed", "cancelled"}
 PUBLIC_FIELDS = (
     "task_id", "thread_id", "parent_run_id", "tool_call_id", "context_version", "agent_name", "instructions",
     "status", "progress", "result", "error", "todos", "usage", "artifacts", "files",
-    "created_at", "updated_at", "completed_at",
+    "created_at", "started_at", "updated_at", "completed_at",
 )
 
 
 def public_task(row: dict[str, Any]) -> dict[str, Any]:
-    return {key: row[key] for key in PUBLIC_FIELDS if key in row}
+    task = {key: row[key] for key in PUBLIC_FIELDS if key in row}
+    if row.get("monitor"):
+        now = datetime.now(timezone.utc)
+        task["monitor"] = {**row["monitor"], "observed_at_ms": int(now.timestamp() * 1000)}
+        if row["status"] == "running" and row.get("lease_until"):
+            task["monitor"]["lease_valid"] = row["lease_until"] > now
+    return task
 
 
 def setup_subagents(conn) -> None:
@@ -49,8 +56,10 @@ def setup_subagents(conn) -> None:
         )
     """)
     conn.execute("ALTER TABLE agent_subtasks ADD COLUMN IF NOT EXISTS tool_call_id TEXT")
+    conn.execute("ALTER TABLE agent_subtasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ")
     conn.execute("ALTER TABLE agent_subtasks ADD COLUMN IF NOT EXISTS sandbox_worker_id TEXT")
     conn.execute("ALTER TABLE agent_subtasks ADD COLUMN IF NOT EXISTS files JSONB NOT NULL DEFAULT '[]'::jsonb")
+    conn.execute("ALTER TABLE agent_subtasks ADD COLUMN IF NOT EXISTS monitor JSONB NOT NULL DEFAULT '{}'::jsonb")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_subtasks_call ON agent_subtasks (user_id, thread_id, context_version, parent_run_id, tool_call_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_subtasks_thread ON agent_subtasks (user_id, thread_id, context_version, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_subtasks_queue ON agent_subtasks (status, created_at)")
@@ -141,7 +150,7 @@ class SubagentStore:
             """)
             row = conn.execute("""
                 UPDATE agent_subtasks SET status='running', progress='正在执行', worker_id=%s,
-                    lease_until=now()+interval '30 seconds', updated_at=now()
+                    lease_until=now()+interval '30 seconds', started_at=clock_timestamp(), updated_at=now()
                 WHERE task_id=(SELECT task_id FROM agent_subtasks WHERE status='pending'
                     AND (sandbox_worker_id IS NULL OR sandbox_worker_id=%s)
                     ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *
@@ -177,8 +186,17 @@ class SubagentStore:
             """, (progress, Jsonb(todos), Jsonb(usage), task_id, worker_id))
             conn.commit()
 
+    def save_monitor(self, task_id: str, worker_id: str, snapshot: dict) -> None:
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_subtasks SET monitor=%s
+                WHERE task_id=%s AND worker_id=%s AND status='running' AND lease_until > now()
+            """, (Jsonb(snapshot), task_id, worker_id))
+            conn.commit()
+
     def finish(self, task_id: str, worker_id: str, status: str, result: str = "", error: str = "",
-               usage: dict | None = None, artifacts: list | None = None, files: list | None = None) -> None:
+               usage: dict | None = None, artifacts: list | None = None, files: list | None = None,
+               monitor: dict | None = None) -> None:
         with self.connection() as conn:
             conn.execute("""
                 UPDATE agent_subtasks SET status=CASE WHEN status='cancelling' THEN 'cancelled' ELSE %s END,
@@ -186,10 +204,12 @@ class SubagentStore:
                     result=CASE WHEN status='cancelling' THEN '' ELSE %s END,
                     error=CASE WHEN status='cancelling' THEN '' ELSE %s END,
                     usage=%s, artifacts=%s, files=CASE WHEN status='cancelling' THEN '[]'::jsonb ELSE %s END,
+                    monitor=COALESCE(%s, monitor),
                     completed_at=now(), updated_at=now()
                 WHERE task_id=%s AND worker_id=%s AND status IN ('running','cancelling')
             """, (status, {"completed": "已完成", "failed": "执行失败", "cancelled": "已取消"}[status],
-                  result, error, Jsonb(usage or {}), Jsonb(artifacts or []), Jsonb(files or []), task_id, worker_id))
+                  result, error, Jsonb(usage or {}), Jsonb(artifacts or []), Jsonb(files or []),
+                  Jsonb(monitor) if monitor is not None else None, task_id, worker_id))
             conn.commit()
 
     def check_workspace_access(self, scope: dict) -> None:

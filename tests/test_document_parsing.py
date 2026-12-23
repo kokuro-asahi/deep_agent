@@ -369,13 +369,19 @@ def test_prepare_documents_persists_status_and_never_dispatches_raw_pdf(parser, 
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("failure", [False, True])
-@pytest.mark.parametrize("kind", ["pdf", "docx"])
+@pytest.mark.parametrize("kind", ["pdf", "docx", "xlsx"])
 def test_run_waits_for_parsing_and_does_not_call_model_on_failure(parser, monkeypatch, stream, failure, kind):
     if kind == "docx":
         parser.set_pdf(make_docx("WORDCHECK"), "材料.docx")
     import app.services as services
     from app.schemas import RunRequest
 
+    if kind == "xlsx":
+        book = pytest.importorskip("openpyxl").Workbook()
+        book.active["A1"] = "销售"
+        data = BytesIO()
+        book.save(data)
+        parser.set_pdf(data.getvalue(), "销售.xlsx")
     models, saved = [], []
     service = object.__new__(services.RunService)
     service._run_guard = SimpleNamespace(run_id="run_test", scope=SCOPE,
@@ -386,6 +392,8 @@ def test_run_waits_for_parsing_and_does_not_call_model_on_failure(parser, monkey
         pass
 
     async def db_event(name, operation, *args, **kwargs):
+        if name == "fail_run":
+            return dict(code=args[1], message=args[2], retryable=args[3])
         if name == "next_sequence":
             return 1
         if name == "save_user_message":
@@ -552,3 +560,42 @@ def test_legacy_doc_conversion_and_text_extraction(parser, tmp_path):
     assert parsed["format"] == "doc" and "total_pages" not in parsed
     text = local_path(parser, parsed["markdown_paths"][0]).read_text()
     assert "LEGACYWORDCHECK" in text and "32000" in text
+
+
+@pytest.mark.parametrize("kind", ["xlsx", "xls"])
+def test_excel_workbook(parser, kind):
+    data = BytesIO()
+    if kind == "xlsx":
+        book = pytest.importorskip("openpyxl").Workbook()
+        sheet = book.active
+        sheet.title = "销售"
+        sheet["A1"], sheet["C3"], sheet["D3"] = "金额", 0, "=C3+1"
+        book.create_sheet("备注")["B2"] = False
+    else:
+        pytest.importorskip("xlrd")
+        book = pytest.importorskip("xlwt").Workbook()
+        sheet = book.add_sheet("销售")
+        sheet.write(0, 0, "金额")
+        sheet.write(2, 2, 0)
+        book.add_sheet("备注").write(1, 1, False)
+    book.save(data)
+    parser.set_pdf(data.getvalue(), "销售." + kind)
+    result = run(parser)
+    parsed = result[0]["parsed_document"]
+    assert parsed["sheet_count"] == 2
+    assert parsed["cell_count"] == (4 if kind == "xlsx" else 3)
+    path = parser.workspace / Path(parsed["json_paths"][0]).relative_to("/workspace")
+    first, second = json.loads(path.read_text())["sheets"]
+    assert first["name"] == "销售" and first["cells"]["C3"] == 0
+    assert second["cells"]["B2"] is False
+    if kind == "xlsx":
+        assert first["cells"]["D3"] == {"formula": "=C3+1"}
+    assert "单元格坐标" in to_model_message("user", result)["content"][0]["text"]
+    assert run(parser) == result and parser.extracts == 1
+
+
+def test_excel_invalid(parser):
+    pytest.importorskip("openpyxl")
+    parser.set_pdf(b"broken", "bad.xlsx")
+    with pytest.raises(AppError, match="Excel 无法读取"):
+        run(parser)

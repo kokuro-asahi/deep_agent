@@ -149,3 +149,21 @@ def test_pending_sandbox_task_expires_with_owner_and_parent_shutdown_cancels(que
     assert queue.get("alice", "chat", 1, active["task_id"])["status"] == "cancelled"
     queue.finish(active["task_id"], "owner", "completed", "迟到", files=[{"path": "late"}])
     assert queue.get("alice", "chat", 1, active["task_id"])["files"] == []
+
+
+def test_monitor_is_scoped_and_terminal_snapshot_wins(queue_database):
+    from app.subagent_store import public_task
+
+    queue, _ = queue_database
+    row = queue.enqueue(SCOPE, "writer", "写作任务", 32)
+    task_id = row["task_id"]
+    queue.claim("worker")
+    queue.save_monitor(task_id, "other", {"phase": "tools"})
+    assert not queue.get("alice", "chat", 1, task_id)["monitor"]
+    queue.save_monitor(task_id, "worker", {"phase": "waiting"})
+    task = public_task(queue.list("alice", "chat", 1)[0])
+    assert task["monitor"]["lease_valid"] and task["monitor"]["phase"] == "waiting"
+    assert "worker_id" not in task and "lease_until" not in task
+    queue.finish(task_id, "worker", "failed", error="子任务执行超时", monitor={"phase": "streaming", "chunks": 42})
+    queue.save_monitor(task_id, "worker", {"phase": "waiting"})
+    assert queue.get("alice", "chat", 1, task_id)["monitor"] == {"phase": "streaming", "chunks": 42}

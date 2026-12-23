@@ -122,6 +122,9 @@ class Usage(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    cached_input_tokens: int | None = Field(
+        default=None, ge=0, description="Cached input tokens reported by the model provider, or null when unavailable."
+    )
 
 
 class RunCreateRequest(RunRequest):
@@ -269,6 +272,7 @@ class ThreadSummary(BaseModel):
     thread_id: str
     title: str
     agent_role: str | None = None
+    active_skill_ids: list[str] = Field(default_factory=list)
     updated_at: datetime
 
 

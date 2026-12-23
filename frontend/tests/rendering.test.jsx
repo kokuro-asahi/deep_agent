@@ -101,6 +101,10 @@ describe('React workspace interactions', () => {
     await screen.findByRole('heading', { name: '最终回答' });
     const [, options] = app.fetchImpl.mock.calls.find(([path]) => path === '/_ui/v1/runs');
     expect(JSON.parse(options.body)).toMatchObject({ agent_role: null, agent_prompt: 'helpful', active_skill_ids: ['ppt-generation'] });
+    const timings = app.fetchImpl.mock.calls.filter(([path]) => path.endsWith('/timing'))
+      .map(([, request]) => JSON.parse(request.body).event_name);
+    expect(timings).toContain('browser.first_text_rendered');
+    expect(timings).toContain('browser.terminal_received');
     expect(container.querySelector('.tool-result img')).toBeNull(); expect(container.querySelector('.tool-result a')).toBeNull();
     expect(screen.getByLabelText('选择 Agent 角色').disabled).toBe(true);
   });

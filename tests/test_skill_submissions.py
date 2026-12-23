@@ -171,3 +171,18 @@ def test_agent_can_correct_invalid_arguments_and_continue(submissions, monkeypat
     callbacks = [m for m in result["messages"] if m.type == "tool"]
     assert callbacks[0].status == "error"
     assert json.loads(callbacks[1].content)["status"] == "succeeded"
+
+
+def test_first_presentation_uploads_entire_session_selection(submissions):
+    from app.sandbox.skill_packages import preflight_skills
+
+    submissions.config.ppt_generation_enabled = True
+    submissions.guard(SCOPE).skill_upload = preflight_skills(
+        submissions.config, ["ppt-generation", "input-lab-nicholl"]
+    )
+    result = StructuredTool.from_function(submit_presentation).invoke({"presentation": payload("ppt")})
+    assert result["status"] == "succeeded", result
+    with submissions.manager.operation(SCOPE) as handle:
+        assert (handle.skills_directory / "input-lab-nicholl/scripts/render_report.py").is_file()
+        assert (handle.skills_directory / "ppt-generation/runtime.json").is_file()
+        assert not (handle.skills_directory / "input-lab-audit").exists()

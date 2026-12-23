@@ -3,11 +3,10 @@
 技能 ID 为 `input-lab-novel-adaptation`，界面仍显示「小说影视化分析报告」。
 原导入包使用中文 `name`；接入时改为与目录一致的 ASCII ID，避免技能命名兼容问题。
 若旧会话已保存中文 ID，应新建对话选择本技能。资源在只读的
-`/skills/input-lab-novel-adaptation/`，工作文件在 `/workspace/novel-adaptation/`。
+`/skills/input-lab-novel-adaptation/`，工作文件在 `/workspace/input-lab-novel-adaptation/project-001/`。
 
-`AGENT_SKILLS_PATHS=skills` 自动发现；需要 `SANDBOX_ENABLED=true` 和
-`SUBAGENTS_ENABLED=true`。独立诊断与撰写由系统已有的 `reviewer`、`writer` 完成。
-子任务不可用时说明具体阻塞，不宣称已经完成独立诊断。
+`AGENT_SKILLS_PATHS=skills` 自动发现；生成文件需要 `SANDBOX_ENABLED=true`。
+`SUBAGENTS_ENABLED=true` 且角色可用时优先使用 `reviewer`、`writer`。否则按 SKILL.md 第四步由主 Agent 补齐，披露实际评审方式。示例中的 `project-001` 代表当前项目 ID。
 
 ## 子任务交接
 
@@ -22,8 +21,8 @@
   "version": 1,
   "objective": "依据原作与赛道分型库，独立核查影视改编潜力、证据和材料覆盖范围",
   "inputs": [
-    {"path": "/workspace/novel-adaptation/material.md", "purpose": "原作正文及章节索引"},
-    {"path": "/workspace/novel-adaptation/research.md", "purpose": "公开数据、链接及初步分型结论"}
+    {"path": "/workspace/input-lab-novel-adaptation/project-001/material.md", "purpose": "原作正文及章节索引"},
+    {"path": "/workspace/input-lab-novel-adaptation/project-001/research.md", "purpose": "公开数据、链接及初步分型结论"}
   ],
   "outputs": [
     {"id": "diagnosis", "path": "diagnosis.md", "acceptance": ["核对主次分型及反面定义", "给出定位证据、阅读缺口和改编判断"]}
@@ -37,7 +36,7 @@
 验收标准写明按 `references/report-format.md` 完成一至十板块、引用定位及来源、标记未知数据。
 输入不能只在说明文字中提及；结构化任务只有 `inputs` 授予工作区文件读取权限。
 所有子任务成果写在各自 `/workspace/subtasks/<task_id>/`，完成时更新系统 `progress.json`。
-主 Agent 读取、核验后将正式 Markdown 保存到 `/workspace/novel-adaptation/评估报告/`。
+主 Agent 读取、核验后将正式 Markdown 保存到 `/workspace/input-lab-novel-adaptation/project-001/评估报告/`。
 
 ## 依赖与 Word 交付
 

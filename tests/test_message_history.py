@@ -1,3 +1,4 @@
+from base64 import b64encode
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -13,8 +14,24 @@ from app.schemas import ConversationMessage, CurrentUser
 from app.services import runtime
 
 
+@pytest.fixture
+def history_client(monkeypatch):
+    monkeypatch.setattr(business_store, "get_thread", lambda *args: {"context_version": 1})
+    monkeypatch.setattr(business_store, "start_api_request_log", lambda **kwargs: None)
+    monkeypatch.setattr(runtime, "get_todos", lambda *args: [])
+    monkeypatch.setattr(run_event_store, "latest_run", lambda *args: {"run_id": "run-2", "status": "completed"})
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+        user_id="alice", username="alice", access_level=1, is_admin=False)
+    client = TestClient(app)  # Avoid starting production services through lifespan.
+    try:
+        yield client
+    finally:
+        client.close()
+
+
 @pytest.mark.parametrize("prefix", ["/v1", "/_ui/v1"])
-def test_history_returns_ordered_tools_without_changing_qa_pagination(monkeypatch, prefix):
+def test_history_returns_ordered_tools_without_changing_qa_pagination(monkeypatch, history_client, prefix):
     created_at = datetime(2026, 12, 9, tzinfo=timezone.utc)
     traces = [
         {"role": "tool_call", "content": [{"type": "tool_call", "tool_call_id": "search-1",
@@ -49,18 +66,8 @@ def test_history_returns_ordered_tools_without_changing_qa_pagination(monkeypatc
         yield SimpleNamespace(execute=execute)
 
     monkeypatch.setattr(business_store, "connection", connection)
-    monkeypatch.setattr(business_store, "get_thread", lambda *args: {"context_version": 1})
-    monkeypatch.setattr(business_store, "start_api_request_log", lambda **kwargs: None)
-    monkeypatch.setattr(runtime, "get_todos", lambda *args: [])
-    monkeypatch.setattr(run_event_store, "latest_run", lambda *args: {"run_id": "run-2", "status": "completed"})
-    app = create_app()
-    app.dependency_overrides[get_current_user] = lambda: CurrentUser(
-        user_id="alice", username="alice", access_level=1, is_admin=False)
-    client = TestClient(app)  # Avoid starting production services through lifespan.
-    try:
-        response = client.get(f"{prefix}/threads/chat/messages", params={"user_id": "alice", "page": 2, "page_size": 1})
-    finally:
-        client.close()
+    response = history_client.get(
+        f"{prefix}/threads/chat/messages", params={"user_id": "alice", "page": 2, "page_size": 1})
     assert response.status_code == 200, response.text
     data = response.json()
     assert (data["total_messages"], data["total_pages"], data["has_more"]) == (3, 3, True)
@@ -73,6 +80,59 @@ def test_history_returns_ordered_tools_without_changing_qa_pagination(monkeypatc
         {**trace, "created_at": "2026-12-09T00:00:00Z"} for trace in traces
     ]
     assert len(queries) == 3
+
+
+@pytest.mark.parametrize("prefix", ["/v1", "/_ui/v1"])
+def test_history_omits_inline_base64_from_stored_messages(monkeypatch, history_client, prefix):
+    encoded = b64encode(bytes(800 * 1024)).decode("ascii")
+    inline_url = f"data:image/png;BASE64,{encoded}"
+    attachment_url = "/v1/threads/chat/files/content?user_id=alice&path=/workspace/uploads/input.png"
+    generated_url = "https://example.com/generated.png?signature=example"
+    image_path = "/workspace/generated.png"
+    read_result = {"type": "image", "mime_type": "image/png", "base64": encoded}
+    user_images = [
+        {"type": "image", "url": inline_url, "file_name": "inline.png"},
+        {"type": "image", "url": attachment_url},
+    ]
+    row = {
+        "message_id": "conversation_002", "run_id": "run-2", "sequence": 2,
+        "user": {"content": user_images},
+        "assistant": {"content": [
+            {"type": "text", "text": f"预览 <{inline_url}> 完成"},
+            {"type": "image", "metadata": {"url": generated_url}},
+        ]},
+        "tool_messages": [
+            {"role": "tool_call", "content": [{
+                "type": "tool_call", "tool_name": "read_file", "tool_call_id": "read-1",
+                "arguments": {"file_path": image_path},
+            }]},
+            {"role": "tool_callback", "content": [{
+                "type": "tool_callback", "tool_name": "read_file", "tool_call_id": "read-1", "status": "success",
+                "result": {"type": "json", "content": [read_result]},
+            }]},
+        ],
+    }
+    monkeypatch.setattr(business_store, "paged_conversations", lambda *args: ([row], 1))
+
+    response = history_client.get(f"{prefix}/threads/chat/messages", params={"user_id": "alice"})
+
+    assert response.status_code == 200
+    assert len(encoded) > 1_000_000
+    assert len(response.content) < 4096
+    conversation = response.json()["messages"][0]
+    assert conversation["user"]["content"] == [
+        {"type": "image", "file_name": "inline.png"},
+        {"type": "image", "url": attachment_url},
+    ]
+    assert conversation["assistant"]["content"] == [
+        {"type": "text", "text": "预览 <[内联数据已省略]> 完成"},
+        {"type": "image", "metadata": {"url": generated_url}},
+    ]
+    call, callback = [message["content"][0] for message in conversation["tool_messages"]]
+    assert call["arguments"]["file_path"] == image_path
+    assert callback["result"]["content"] == [{"type": "image", "mime_type": "image/png"}]
+    assert read_result["base64"] == encoded
+    assert user_images[0]["url"] == inline_url
 
 
 def test_history_without_tools_is_backwards_compatible():

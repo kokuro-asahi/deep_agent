@@ -293,6 +293,10 @@ button.workspace-file-row:disabled { opacity: .55; cursor: default; }
 .workspace-preview-source { margin: 0; color: #415c70; font: 12px/1.9 'DM Mono', monospace; tab-size: 4; white-space: pre-wrap; overflow-wrap: anywhere; }
 .workspace-preview-markdown { color: #334d60; font-size: 14px !important; line-height: 1.9; overflow-wrap: anywhere; }
 .workspace-preview-image { display: block; max-width: 100%; height: auto; margin: auto; }
+.workspace-preview-docx { color: #334d60; font-size: 14px; line-height: 1.9; overflow-wrap: anywhere; }
+.workspace-preview-docx img { max-width: 100%; height: auto; }
+.workspace-preview-docx table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.workspace-preview-docx th, .workspace-preview-docx td { padding: 8px 12px; border: 1px solid #dbe6ed; vertical-align: top; }
 .workspace-preview-pdf { width: 100%; height: calc(100% - 40px); min-height: 300px; border: 1px solid #e2e9ee; border-radius: 7px; background: #f2f5f8; }
 .workspace-preview-notice { margin: 0 0 14px; padding: 9px; border-radius: 6px; background: #f3f7fa; color: #8799a6; font-size: 11px; line-height: 1.8; }
 .workspace-preview-unavailable { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; min-height: 220px; padding: 20px; text-align: center; color: #8297a6; }
@@ -525,3 +529,25 @@ button.workspace-file-row:disabled { opacity: .55; cursor: default; }
 }
 
 .composer .stop-run{display:grid;place-items:center;flex-shrink:0;width:34px;height:34px;border:0;border-radius:10px;background:#253033;color:#fff;font-size:15px;line-height:1}.composer .stop-run:hover{background:#3b4a4e}.composer .stop-run:disabled{opacity:.45;cursor:wait}.composer .stop-run:focus-visible{outline:2px solid var(--brand);outline-offset:3px}
+
+.subtask-monitor { margin-bottom: 12px; padding: 10px 12px; background: #f4f8fa; border-radius: 8px; color: #556e80; font-size: 11px; font-variant-numeric: tabular-nums; }
+.subtask-monitor header { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
+.subtask-monitor strong { color: #334f62; font-size: 12px; }
+.subtask-card.running .subtask-monitor strong { color: #21725e; }
+.subtask-monitor dl { display: grid; grid-template-columns: 1fr auto; gap: 3px 8px; margin: 8px 0 0; padding-top: 7px; border-top: 1px solid #dce7ec; }
+.subtask-monitor dd { margin: 0; text-align: right; color: #344f60; }
+.subtask-monitor p { margin: 5px 0 0; overflow-wrap: anywhere; }
+.subtask-monitor .monitor-warning { color: #92520b; }
+
+.excel-preview { display: flex; flex-direction: column; height: 100%; gap: 10px; }
+.excel-sheets { display: flex; overflow-x: auto; flex-shrink: 0; gap: 5px; }
+.excel-sheets button { flex: none; border: 1px solid #dbe6ed; border-radius: 6px; padding: 6px 10px; background: white; color: #405c71; font-size: 12px; }
+.excel-sheets button[aria-pressed=true] { color: #13654e; background: #e2f6ed; border-color: #9adac3; }
+.excel-grid { overflow: auto; min-height: 110px; }
+.excel-grid table { border-spacing: 0; font: 12px/1.5 system-ui; color: #263f51; }
+.excel-grid :is(th, td) { border-right: 1px solid #dee7ed; border-bottom: 1px solid #dee7ed; padding: 5px 9px; }
+.excel-grid td { min-width: 80px; max-width: 320px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.excel-grid td.numeric { text-align: right; font-variant-numeric: tabular-nums; }
+.excel-grid th { position: sticky; left: 0; background: #eef4f7; color: #536e82; font-weight: 500; }
+.excel-grid thead th { top: 0; left: auto; z-index: 1; }
+.excel-grid thead th:first-child { left: 0; z-index: 2; }

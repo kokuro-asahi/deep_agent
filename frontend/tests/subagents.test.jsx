@@ -153,3 +153,50 @@ it('keeps the automatic parent summary after a child returns image artifacts', a
   await app.workspace.send();
   expect(app.state().messages.some((message) => message.text === '这是所有子任务完成后的汇总。')).toBe(true);
 });
+
+const monitor = { phase: 'waiting', started_at_ms: 1000, observed_at_ms: 51000, model_calls: 2,
+  model_started_at_ms: 11000, tool_calls: 3, tool_limit: 10, lease_valid: true, chunks: 0 };
+function monitoredTask(overrides) {
+  return <Subagents workspace={{ refreshSubtasks: vi.fn() }} state={{
+    user, threadId: 'chat', subagentsEnabled: true, subagentTypes: [],
+    subtasks: [{ ...task, instructions: '{"objective":"提取情节点"}', monitor, ...overrides }],
+  }} />;
+}
+
+it('distinguishes a live worker waiting for output from streamed chunks and settled usage', () => {
+  const { rerender } = render(monitoredTask());
+  expect(screen.getByText('提取情节点')).toBeTruthy();
+  const panel = within(screen.getByLabelText('运行监控'));
+  expect(panel.getByText('仍在等待首个片段')).toBeTruthy();
+  expect(panel.getByText('已连续 40 秒 未收到模型输出片段')).toBeTruthy();
+  expect(panel.getByText('正常')).toBeTruthy();
+  expect(panel.getByText('3 / 10')).toBeTruthy();
+  rerender(monitoredTask({ usage: { output_tokens: 735 }, monitor: { ...monitor, phase: 'streaming',
+    first_chunk_at_ms: 15000, last_chunk_at_ms: 49000, chunks: 38, last_tokens_per_second: 12.1 } }));
+  expect(panel.getByText('接收模型输出')).toBeTruthy();
+  expect(panel.getByText('2 秒前')).toBeTruthy();
+  expect(panel.getByText('38')).toBeTruthy();
+  expect(panel.getByText('735 tokens')).toBeTruthy();
+  expect(panel.getByText('12.1 tokens/s')).toBeTruthy();
+  expect(panel.queryByText(/未收到/)).toBeNull();
+});
+
+it('shows pending parallel tools and warns about a lost lease independently of model activity', () => {
+  const tools = { ...monitor, phase: 'tools', tools: ['read_file', 'grep'], tools_started_at_ms: 48000, model_ended_at_ms: 47000 };
+  const { rerender } = render(monitoredTask({ monitor: tools }));
+  expect(screen.getByText('read_file、grep · 3 秒')).toBeTruthy();
+  expect(screen.queryByText(/未收到/)).toBeNull();
+  rerender(monitoredTask({ monitor: { ...tools, lease_valid: false } }));
+  expect(screen.getByText('已过期')).toBeTruthy();
+});
+
+it('freezes the last snapshot on timeout and does not invent stream metrics for older tasks', () => {
+  const failed = { status: 'failed', created_at: new Date(1000).toISOString(), completed_at: new Date(91000).toISOString() };
+  const { rerender } = render(monitoredTask({ ...failed, monitor: { ...monitor, observed_at_ms: 9999999,
+    phase: 'streaming', first_chunk_at_ms: 13000, last_chunk_at_ms: 31000, chunks: 124 } }));
+  expect(screen.getByText('结束前连续 1 分 0 秒 未收到模型输出片段')).toBeTruthy();
+  expect(screen.queryByText('进程心跳')).toBeNull();
+  rerender(monitoredTask({ ...failed, monitor: undefined }));
+  expect(screen.getByText('1 分 30 秒')).toBeTruthy();
+  expect(screen.queryByLabelText('运行监控')).toBeNull();
+});

@@ -89,11 +89,13 @@ def test_disconnect_and_slow_subscribers_do_not_stop_parent_or_child(monkeypatch
 def test_failed_producer_persists_error_and_releases_service(monkeypatch):
     from app.business_store import business_store
     failures, cleanup = [], []
+    usage = {"input_tokens": 15, "output_tokens": 3, "total_tokens": 18, "cached_input_tokens": 4}
     monkeypatch.setattr(business_store, "fail_run", lambda *args: failures.append(args))
 
     async def run():
         class Service:
             _run_guard = SimpleNamespace(run_id="run", thread_id="chat")
+            _stream_usage = usage
 
             async def prepare_run(self, request): pass
             async def initialize_stream(self, request): pass
@@ -110,6 +112,8 @@ def test_failed_producer_persists_error_and_releases_service(monkeypatch):
         assert cleanup and failures
         assert store.events[-1]["event"] == "run.failed"
         assert store.events[-1]["data"]["error"]["message"] == "execution failed"
+        assert store.events[-1]["data"]["usage"] == usage
+        assert failures[0][-1] == usage
 
     asyncio.run(run())
 

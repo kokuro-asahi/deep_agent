@@ -2,8 +2,11 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from asyncio import to_thread
 import asyncio
+import re
 from time import perf_counter
 from typing import Any
+
+from fastapi import HTTPException
 
 from app.agent import AgentClient
 from app.attachments import import_attachments, needs_import, stored_content
@@ -15,7 +18,9 @@ from app.model_messages import model_messages
 from app.model_guard import ModelDisclosureGuard
 from app.models import request_model_spec, request_thinking_options
 from app.observability import current_request_id, duration_ms, log_agent_event, run_context
+from app.run_timing import PlanTimings, Timing, save_timings, timed_step, timing_status
 from app.runtime import runtime
+from app.sandbox.skill_packages import preflight_skills
 from app.schemas import (
     RunRequest,
     RunResponse,
@@ -30,6 +35,10 @@ import logging
 
 
 logger = logging.getLogger(__name__)
+_INLINE_BASE64_DATA_URL = re.compile(
+    r"data:[\w.+/-]*(?:;[\w.+-]+=[^,;\s\"'<>()]*)*;base64,[\w+/%=-]*",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 class RunService:
@@ -39,6 +48,7 @@ class RunService:
         self.model_guard = ModelDisclosureGuard(settings)
         self._run_guard = None
         self._stream_initial = None
+        self._stream_usage = None
 
     async def prepare_run(self, request: RunRequest):
         """Reserve the Session before an SSE response sends its headers."""
@@ -53,12 +63,23 @@ class RunService:
         from app.run_guard import RunGuard
         from app.agent import join_thread
 
+        async def check_selection(ids):
+            try:
+                return await to_thread(preflight_skills, get_settings(), ids)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        # Reject invalid selections before persisting a new conversation.
+        plan = None if request.thread_id else await check_selection(request.active_skill_ids)
         thread = await to_thread(business_store.get_or_create_thread, request.user_id,
                                  request.thread_id, request.agent_role, request.agent_prompt,
                                  request.active_skill_ids)
         if not thread:
             raise_thread_not_found()
+        if plan is None:
+            plan = await check_selection(thread.get("active_skill_ids") or [])
         guard = RunGuard(business_store, request.user_id, thread["thread_id"])
+        guard.skill_upload = plan
         try:
             await join_thread(guard.open)
             guard.thread = thread
@@ -95,18 +116,18 @@ class RunService:
             manager = runtime.get_sandbox_manager()
             if manager and guard.used_sandbox:
                 from app.agent import join_thread
-                await join_thread(manager.finish_run, guard)
+                async with timed_step("stage", "sandbox.sync"):
+                    await join_thread(manager.finish_run, guard)
 
     async def prepare_attachments(self, content, request, thread_id, sequence, active_skill_ids):
         settings = get_settings()
         if not any(needs_import(block, settings) for block in content):
             return content
         from app.agent import join_thread
-        from app.sandbox.backend import selected_skills_backend
 
-        _, skill_files = selected_skills_backend(settings, tuple(active_skill_ids))
-        content = await join_thread(import_attachments, settings, runtime.get_sandbox_manager(),
-                                    self._run_guard.scope, content, skill_files)
+        async with timed_step("stage", "attachments.import"):
+            content = await join_thread(import_attachments, settings, runtime.get_sandbox_manager(),
+                                        self._run_guard.scope, content, ())
         # Replace the initial source descriptors with durable, owned workspace links.
         await _db_event("save_user_message", business_store.save_message,
                         self._run_guard.run_id, request.user_id, thread_id, sequence,
@@ -125,7 +146,6 @@ class RunService:
         if not parsing_enabled(settings) or not any(is_document(block) for block in content):
             return content
         from app.agent import join_thread
-        from app.sandbox.backend import selected_skills_backend
 
         async def save(value):
             await _db_event("save_user_message", business_store.save_message,
@@ -133,10 +153,10 @@ class RunService:
                             "user", stored_content(value), 0, input_summary=_content_summary(value))
 
         await save(_document_status(content, "processing"))
-        _, skill_files = selected_skills_backend(settings, tuple(active_skill_ids))
         try:
-            content = await join_thread(parse_document_attachments, settings, runtime.get_sandbox_manager(),
-                                        self._run_guard.scope, content, skill_files)
+            async with timed_step("stage", "attachments.parse"):
+                content = await join_thread(parse_document_attachments, settings, runtime.get_sandbox_manager(),
+                                            self._run_guard.scope, content, ())
         except Exception as exc:
             from app.errors import AppError
             message = exc.message if isinstance(exc, AppError) else "文档解析失败，请重试"
@@ -159,6 +179,8 @@ class RunService:
         from app.run_events import run_event_store
 
         with cancellation_scope() as signal:
+            clock = Timing()
+            status = "failed"
             execution = asyncio.create_task(self._run_json(request))
 
             async def watch_cancel():
@@ -179,8 +201,11 @@ class RunService:
 
             watcher = asyncio.create_task(watch_cancel())
             try:
-                return await execution
+                response = await execution
+                status = response.status
+                return response
             except asyncio.CancelledError:
+                status = "cancelled"
                 signal.set()
                 row = (await to_thread(run_event_store.get_run, request.user_id, self._run_guard.run_id)
                        if getattr(self, "_json_initialized", False) else None)
@@ -193,7 +218,12 @@ class RunService:
             finally:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
-                await self.finish_run()
+                try:
+                    await self.finish_run()
+                finally:
+                    with run_context(run_id=self._run_guard.run_id, user_id=request.user_id,
+                                     thread_id=self._run_guard.thread["thread_id"]):
+                        await save_timings([clock.record("run", "run.execution", status, input_summary={"mode": "json"})])
 
     async def _run_json(self, request: RunRequest) -> RunResponse:
         thread = self._run_guard.thread
@@ -239,6 +269,7 @@ class RunService:
                 input_summary=_content_summary(content),
             )
         self._json_initialized = True
+        usage = None
         try:
             with run_context(
                 run_id=run_id,
@@ -247,7 +278,7 @@ class RunService:
             ):
                 content = await self.prepare_attachments(content, request, thread_id, sequence, active_skill_ids)
                 content = await self.prepare_documents(content, request, thread_id, sequence, active_skill_ids)
-                await to_thread(preflight_image_downloads, content)
+                await _preflight_images(content)
                 guard_result = await _model_guard_event(
                     self.model_guard.check,
                     content,
@@ -321,6 +352,7 @@ class RunService:
                         **_content_summary(content),
                     },
                 )
+                usage = Usage(**result.get("usage", {})).model_dump()
                 trace_messages = result.get("trace_messages", [])
                 await _db_event(
                     "save_trace_messages",
@@ -352,8 +384,8 @@ class RunService:
                     business_store.complete_run,
                     run_id,
                     result["message"],
-                    result.get("usage"),
-                    input_summary={"usage": result.get("usage", {})},
+                    usage,
+                    input_summary={"usage": usage},
                 )
                 log_agent_event(
                     event_type="run",
@@ -361,7 +393,7 @@ class RunService:
                     status="completed",
                     output_summary={
                         "text_length": len(result["message"]),
-                        "usage": result.get("usage", {}),
+                        "usage": usage,
                     },
                 )
             return RunResponse(
@@ -370,17 +402,20 @@ class RunService:
                 thread_id=thread_id,
                 status="completed",
                 message=result["message"],
-                usage=Usage(**result.get("usage", {})),
+                usage=Usage(**usage),
                 todos=result.get("todos", []),
                 artifacts=artifacts,
             )
         except Exception as exc:
+            if usage is None:
+                usage = getattr(self.agent, "invoke_usage", None) or empty_usage()
             with run_context(
                 run_id=run_id,
                 user_id=request.user_id,
                 thread_id=thread_id,
             ):
-                log_agent_event(event_type="run", event_name="run_json", status="failed", error=exc)
+                log_agent_event(event_type="run", event_name="run_json", status="failed", error=exc,
+                                output_summary={"usage": usage})
                 error_info = classify_run_error(exc)
                 error = await _db_event(
                     "fail_run",
@@ -389,6 +424,7 @@ class RunService:
                     error_info["code"],
                     error_info["message"],
                     error_info["retryable"],
+                    usage,
                     input_summary={"code": error_info["code"]},
                 )
             if error is None:
@@ -398,17 +434,39 @@ class RunService:
                 user_id=request.user_id,
                 thread_id=thread_id,
                 status="failed",
+                usage=Usage(**usage),
                 error=error,
             )
 
     async def run_stream(self, request: RunRequest) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         await self.prepare_run(request)
+        clock = Timing()
+        milestones = []
+        plan = PlanTimings()
+        status = "interrupted"
+        terminal = None
         try:
             async with aclosing(self._run_stream(request)) as stream:
-                async for event in stream:
-                    yield event
+                async for event, data in stream:
+                    if event == "message.delta" and not milestones and data["text"].strip():
+                        milestones.append(clock.record("run", "run.first_text", "completed"))
+                    elif event == "plan.updated":
+                        plan.update(data["todos"])
+                    elif event in {"run.completed", "run.failed", "run.cancelled"}:
+                        status = data["status"]
+                        terminal = clock.record("run", "run.execution", status, input_summary={"mode": "stream"})
+                    yield event, data
+        except BaseException as exc:
+            status = timing_status(exc)
+            raise
         finally:
-            await self.finish_run()
+            try:
+                await self.finish_run()
+            finally:
+                terminal = terminal or clock.record("run", "run.execution", status, input_summary={"mode": "stream"})
+                with run_context(run_id=self._run_guard.run_id, user_id=request.user_id,
+                                 thread_id=self._run_guard.thread["thread_id"]):
+                    await save_timings([*milestones, *plan.finish(status), terminal])
 
     async def initialize_stream(self, request: RunRequest):
         if self._stream_initial is not None:
@@ -464,13 +522,13 @@ class RunService:
         agent_prompt = thread.get("agent_prompt")
         active_skill_ids = list(thread.get("active_skill_ids") or [])
 
+        usage = self._stream_usage = empty_usage()
         yield "run.started", {"run_id": run_id, "user_id": request.user_id, "thread_id": thread_id, "status": "running"}
 
         chunks: list[str] = []
         trace_messages: list[dict[str, Any]] = []
         artifacts: list[dict[str, Any]] = []
         todos: list[dict[str, str]] = []
-        usage = empty_usage()
         try:
             with run_context(
                 run_id=run_id,
@@ -495,7 +553,7 @@ class RunService:
                         raise
                     yield "attachments.parsed", {"run_id": run_id, "thread_id": thread_id,
                         "attachments": [b for b in stored_content(content) if is_document(b)]}
-                await to_thread(preflight_image_downloads, content)
+                await _preflight_images(content)
                 guard_result = await _model_guard_event(
                     self.model_guard.check,
                     content,
@@ -601,7 +659,7 @@ class RunService:
                             elif event["type"] == "usage":
                                 add_usage(usage, event["usage"])
                             elif event["type"] == "usage_total":
-                                usage = event["usage"]
+                                usage.update(event["usage"])
                 except Exception as exc:
                     log_agent_event(
                         event_type="model",
@@ -688,7 +746,8 @@ class RunService:
                 user_id=request.user_id,
                 thread_id=thread_id,
             ):
-                log_agent_event(event_type="run", event_name="run_stream", status="failed", error=exc)
+                log_agent_event(event_type="run", event_name="run_stream", status="failed", error=exc,
+                                output_summary={"usage": usage})
                 error_info = classify_run_error(exc)
                 error = await _db_event(
                     "fail_run",
@@ -697,6 +756,7 @@ class RunService:
                     error_info["code"],
                     error_info["message"],
                     error_info["retryable"],
+                    usage,
                     input_summary={"code": error_info["code"]},
                 )
             if error is None:
@@ -707,6 +767,7 @@ class RunService:
                 "status": "failed",
                 "error": error,
                 "todos": todos,
+                "usage": usage,
             }
 
     async def _save_interrupted_stream(self, request, thread_id, sequence, chunks, trace_messages, artifacts, todos, usage):
@@ -738,11 +799,32 @@ class RunService:
             total_pages=pages,
             total_messages=total,
             has_more=page < pages,
-            messages=rows,
+            messages=_omit_inline_base64(rows),
             todos=todos,
             run_status=run_status,
             active_run_id=latest["run_id"] if latest and run_status in {"running", "cancelling"} else None,
         )
+
+
+def _omit_inline_base64(value: Any) -> Any:
+    """Remove inline binary payloads from a copy of the message history."""
+    if isinstance(value, list):
+        return [_omit_inline_base64(item) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if isinstance(item, str):
+                if key in {"base64", "b64_json"} or (key == "data" and value.get("type") == "base64"):
+                    continue
+                if key in {"url", "preview_url", "image_url", "uri"}:
+                    if not _INLINE_BASE64_DATA_URL.match(item.lstrip()):
+                        result[key] = item
+                    continue
+            result[key] = _omit_inline_base64(item)
+        return result
+    if isinstance(value, str):
+        return _INLINE_BASE64_DATA_URL.sub("[内联数据已省略]", value)
+    return value
 
 
 def _document_status(content, status, error=None):
@@ -865,36 +947,36 @@ async def _agent_invoke_event(operation, messages, user_id: str, thread_id: str,
 
 
 async def _model_guard_event(operation, content: list[dict[str, Any]], input_summary):
-    start_time = perf_counter()
+    clock = Timing()
     log_agent_event(
         event_type="model",
         event_name="model_guard.check",
         status="started",
-        input_summary=input_summary,
+        input_summary={**input_summary, "started_at": clock.started_at.isoformat()},
     )
+    status = "completed"
+    output = None
+    error = None
     try:
         result = await operation(content)
-    except Exception as exc:
-        log_agent_event(
-            event_type="model",
-            event_name="model_guard.check",
-            status="failed",
-            duration_ms=duration_ms(start_time),
-            input_summary=input_summary,
-            error=exc,
-        )
+        output = {"blocked": result.get("blocked", False), "action": result.get("action", "allow")}
+        return result
+    except BaseException as exc:
+        status = timing_status(exc)
+        error = exc
         raise
-    log_agent_event(
-        event_type="model",
-        event_name="model_guard.check",
-        status="completed",
-        duration_ms=duration_ms(start_time),
-        output_summary={
-            "blocked": result.get("blocked", False),
-            "action": result.get("action", "allow"),
-        },
-    )
-    return result
+    finally:
+        _, _, _, elapsed, details, _ = clock.record("model", "model_guard.check", status, input_summary=input_summary)
+        await to_thread(log_agent_event, event_type="model", event_name="model_guard.check",
+                        status=status, duration_ms=elapsed, input_summary=details, output_summary=output, error=error)
+
+
+async def _preflight_images(content):
+    if any(block.get("type") == "image" for block in content):
+        async with timed_step("stage", "images.preflight"):
+            await to_thread(preflight_image_downloads, content)
+    else:
+        await to_thread(preflight_image_downloads, content)
 
 
 def _content_summary(content: list[dict[str, Any]]) -> dict[str, Any]:

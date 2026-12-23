@@ -11,7 +11,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
+from nicholl_fonts import register_font
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import Paragraph
 from pypdf import PdfReader
@@ -108,9 +108,8 @@ def inline(text, anchors):
     spans.append(escape(text[end:]))
     return "".join(spans)
 
-fonts = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 for name, weight in (("Noto-Regular", 400), ("Noto-Medium", 500), ("Noto-Bold", 700)):
-    pdfmetrics.registerFont(TTFont(name, str(fonts / f"NotoSansSC-{weight}.ttf")))
+    register_font(name, weight)
 pdfmetrics.registerFontFamily("Noto-Regular", normal="Noto-Regular", bold="Noto-Bold",
                               italic="Noto-Regular", boldItalic="Noto-Bold")
 

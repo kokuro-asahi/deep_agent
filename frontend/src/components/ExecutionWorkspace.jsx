@@ -62,7 +62,8 @@ export default function ExecutionWorkspace({ state, workspace, children }) {
     <div className={`conversation-stage${open ? ' execution-open' : ''}${resize.resizing ? ' execution-resizing' : ''}`}
       ref={resize.stageRef} style={{ '--execution-panel-width': `${resize.width}px` }}>
       <div className="conversation-main">
-        <Messages messages={state.messages} threadId={state.threadId} onInspectActivity={inspectActivity} />
+        <Messages messages={state.messages} threadId={state.threadId} onInspectActivity={inspectActivity}
+          runId={state.runId} onFirstTextRendered={workspace.markFirstTextRendered} />
         {children}
       </div>
       {open && <button className="execution-backdrop" type="button" aria-label="关闭执行详情遮罩" onClick={close} />}

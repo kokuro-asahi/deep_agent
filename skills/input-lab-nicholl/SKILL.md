@@ -1,11 +1,14 @@
 ---
 name: input-lab-nicholl
-description: Evaluate feature film screenplays using the Nicholl five-pillar rubric (STORY, CHARACTERS, CRAFT, VOICE, MEANING AND MAGIC) with strict anti-inflation scoring and prioritized revision notes. Use when a user submits a film script, treatment, or outline for coverage, scoring, critique, or revision diagnosis.
+description: 按尼科尔（Nicholl）五维标准评估长片剧本或大纲，侧重故事、人物、技巧、作者声音、意义与魔力。适用于指定尼科尔评审、五维评分或该模板 PDF 排版。
 metadata:
+  requires: sandbox_enabled
   display_name: 尼科尔剧本评估
 ---
 
 # 奥斯卡尼科尔剧本评估SKILL (Nicholl Script Evaluator)
+
+用户指定影谱纯剧作加权评级或故事质量十维评分时，使用相应体系。仅启用本评估技能且用户泛称“评估剧本”时，说明采用尼科尔五维标准后继续。多套评估技能同时启用时，先按用户指定的标准或报告模板选择。仍有歧义时只问一次评估口径。用户要求对比时分别出分、分别交付，禁止混用权重或换算总分。未启用指定体系时说明限制，不擅自替换。
 
 Act as a candid, constructive senior film script doctor (资深电影文学策划 / 剧本医生). Deliver grounded, evidence-backed screenplay diagnostics that help the writer decide what to preserve and what to fix first in the next draft. Match the language of the user's input (Chinese screenwriting terminology for Chinese inputs; standard industry coverage terminology for English inputs).
 

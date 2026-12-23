@@ -2,6 +2,7 @@
 name: input-lab-story-scoring
 description: 按电影剧本的故事标准审读可读稿件，给出材料定性、十维加权评分、场次证据与改稿建议，默认交付有分项依据和雷达图的中文 PDF。适用于电影剧本评估、复评及非典型稿件的剧本化诊断，也可为大纲或节选出阶段性报告。
 metadata:
+  requires: sandbox_enabled
   display_name: 电影剧本故事质量评分
 ---
 

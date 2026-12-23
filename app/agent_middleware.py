@@ -2,11 +2,18 @@ from collections.abc import Awaitable, Callable
 from typing import Any, NotRequired
 
 from langchain.agents import AgentState
-from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
+from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse, ToolErrorMiddleware
 from langchain_core.messages import RemoveMessage, SystemMessage
 from langgraph.runtime import Runtime
 import asyncio
 from app.run_cancellation import check_cancelled, signal_cancellation
+from app.tools import BochaUnavailableError
+
+
+class BochaSearchErrorMiddleware(ToolErrorMiddleware):
+    def __init__(self):
+        super().__init__(lambda exc, _: str(exc) if isinstance(exc, BochaUnavailableError) else None,
+                         tools=["bocha_search"])
 
 
 class RunCancellationMiddleware(AgentMiddleware):

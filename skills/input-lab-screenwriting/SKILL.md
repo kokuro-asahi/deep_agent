@@ -2,6 +2,7 @@
 name: input-lab-screenwriting
 description: 影谱电影剧本共创。用于把电影点子逐步写成故事设置、梗概、人物小传、剧本大纲、分场大纲和电影剧本正文，也支持从已有素材切入、定点改写、续写、联动修订和国内或好莱坞格式成稿。面向电影创作交付。
 metadata:
+  requires: sandbox_enabled
   display_name: 影谱 · 电影剧本创作
 ---
 

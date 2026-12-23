@@ -1,7 +1,10 @@
 """Read a session's saved workspace without creating or waking its sandbox."""
 
+from io import BytesIO
+import re
 from pathlib import PurePosixPath
 from urllib.parse import quote
+from zipfile import BadZipFile, ZipFile
 
 from fastapi import HTTPException
 from fastapi.responses import RedirectResponse, Response
@@ -12,6 +15,8 @@ from app.sandbox.store import SandboxStore
 
 MAX_TEXT_PREVIEW_BYTES = 256 * 1024
 MAX_MEDIA_PREVIEW_BYTES = 50 * 1024 * 1024
+MAX_DOCX_EXPANDED_BYTES = 100 * 1024 * 1024
+MAX_DOCX_ENTRIES = 4096
 TEXT_EXTENSIONS = {'.txt', '.md', '.markdown', '.json', '.jsonl', '.csv', '.tsv', '.log', '.py',
                    '.js', '.jsx', '.ts', '.tsx', '.css', '.html', '.htm', '.xml', '.svg', '.yaml',
                    '.yml', '.toml', '.ini', '.sql', '.sh', '.bash', '.r', '.c', '.cpp', '.h', '.go', '.rs'}
@@ -112,6 +117,12 @@ def _file_kind(path):
         return 'text', 'text/plain'
     if suffix == '.pdf':
         return 'pdf', 'application/pdf'
+    if suffix == '.xlsx':
+        return 'excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    if suffix == '.xls':
+        return 'excel', 'application/vnd.ms-excel'
+    if suffix == '.docx':
+        return 'docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
     if suffix in IMAGE_TYPES:
         return 'image', IMAGE_TYPES[suffix]
     if suffix == '.mp4':
@@ -160,9 +171,26 @@ def preview_workspace_file(settings, user_id, thread_id, path):
             return dict(data, kind='unsupported', reason='该文件为二进制内容，请下载后查看')
         return dict(data, text=content.decode('utf-8-sig', errors='replace'),
                     truncated=size > MAX_TEXT_PREVIEW_BYTES)
-    if kind in {'image', 'pdf'} and size > MAX_MEDIA_PREVIEW_BYTES:
+    if kind in {'image', 'pdf', 'docx', 'excel'} and size > MAX_MEDIA_PREVIEW_BYTES:
         return dict(data, kind='unsupported', reason='文件超过 50 MB，请下载后查看')
     return data
+
+
+def _legacy_excel(content):
+    # Early BIFF worksheets can start directly with a BOF record.
+    if len(content) >= 8 and content[:4] in {
+        b'\x09\x00\x04\x00', b'\x09\x02\x06\x00', b'\x09\x04\x06\x00',
+        b'\x09\x08\x08\x00', b'\x09\x08\x10\x00',
+    }:
+        return content[6:8] in (b'\x10\x00', b'\x05\x00')
+    # Excel-compatible exports may contain SpreadsheetML or an HTML table.
+    encoding = 'utf-16' if content.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+    start = content[:65536].decode(encoding, errors='replace').lstrip().lower()
+    if re.match(r'<(?:\?xml\b|(?:\w+:)?workbook\b)', start):
+        if 'urn:schemas-microsoft-com:office:spreadsheet' in start and re.search(r'<(?:\w+:)?workbook\b', start):
+            return True
+    return bool(re.match(r'<(?:!doctype\s+html\b|html\b|table\b|head\b|body\b)', start)
+                and re.search(r'<table[\s>]', start) and re.search(r'<tr[\s>]', start))
 
 
 def workspace_file_content(settings, user_id, thread_id, path, *, download=False):
@@ -180,15 +208,41 @@ def workspace_file_content(settings, user_id, thread_id, path, *, download=False
             })
         except Exception as exc:
             raise _file_error(exc) from exc
-    if kind not in {'image', 'pdf'}:
+    if kind not in {'image', 'pdf', 'docx', 'excel'}:
         raise HTTPException(status_code=415, detail='该格式请使用文本预览或下载查看')
     content = _read_file(client, bucket, key, metadata, MAX_MEDIA_PREVIEW_BYTES)
+    # Some exporters use the .xls suffix for an OOXML workbook.
+    archive_format = kind == 'docx' or (kind == 'excel' and (
+        path.lower().endswith('.xlsx') or content.startswith(b'PK\x03\x04')))
+    if archive_format:
+        required = 'word/document.xml' if kind == 'docx' else 'xl/workbook.xml'
+        # Bound the archive before a browser expands it. Downloads remain available
+        # for files that are too large or cannot be rendered.
+        try:
+            with ZipFile(BytesIO(content)) as archive:
+                entries = archive.infolist()
+                if len(entries) > MAX_DOCX_ENTRIES or sum(item.file_size for item in entries) > MAX_DOCX_EXPANDED_BYTES:
+                    raise HTTPException(status_code=413, detail='文档展开后过大，请下载后查看')
+                names = [item.filename for item in entries]
+                if (len(set(names)) != len(names) or required not in names
+                        or '[Content_Types].xml' not in names or any(item.flag_bits & 1 for item in entries)):
+                    raise BadZipFile()
+        except (BadZipFile, ValueError):
+            raise HTTPException(status_code=415, detail=('Word ' if kind == 'docx' else 'Excel ') + '文档无法读取，请检查文件是否损坏或加密，或下载后查看') from None
+    if kind == 'excel' and not archive_format and not content.startswith(bytes.fromhex('D0CF11E0A1B11AE1')):
+        if not _legacy_excel(content):
+            raise HTTPException(status_code=415, detail='无法识别 Excel 格式，请另存为 XLSX 后重试或下载原文件')
+        # Only hand bytes to the preview worker. Never render an HTML export inline.
+        return Response(content, media_type='application/octet-stream', headers={
+            'Content-Disposition': f"attachment; filename*=UTF-8''{name}",
+            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+        })
     signatures = {'image/png': content.startswith(b'\x89PNG\r\n\x1a\n'),
                   'image/jpeg': content.startswith(b'\xff\xd8\xff'),
                   'image/gif': content.startswith((b'GIF87a', b'GIF89a')),
                   'image/webp': content.startswith(b'RIFF') and content[8:12] == b'WEBP',
                   'application/pdf': content.startswith(b'%PDF-')}
-    if not signatures.get(mime):
+    if kind != 'excel' and not archive_format and not signatures.get(mime):
         raise HTTPException(status_code=415, detail='文件内容与格式不符，请下载后查看')
     return Response(content, media_type=mime, headers={
         'Content-Disposition': f"inline; filename*=UTF-8''{name}",

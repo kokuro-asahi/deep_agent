@@ -45,9 +45,13 @@ class MemoryQueue:
     def progress(self, task_id, worker_id, progress, todos, usage):
         self.rows[task_id].update(progress=progress, todos=deepcopy(todos), usage=deepcopy(usage))
 
-    def finish(self, task_id, worker_id, status, result="", error="", usage=None, artifacts=None, files=None):
+    def save_monitor(self, task_id, worker_id, snapshot):
+        if self.rows[task_id]["status"] == "running":
+            self.rows[task_id]["monitor"] = snapshot
+
+    def finish(self, task_id, worker_id, status, result="", error="", usage=None, artifacts=None, files=None, monitor=None):
         row = self.rows[task_id]
-        row.update(status="cancelled" if row["status"] == "cancelling" else status,
+        row.update(monitor=monitor, status="cancelled" if row["status"] == "cancelling" else status,
                    result=result, error=error, usage=deepcopy(usage), artifacts=deepcopy(artifacts), files=deepcopy(files or []))
 
     def check_workspace_access(self, scope):
@@ -411,3 +415,106 @@ def test_task_api_is_read_only_and_cancellation_tool_is_not_exposed(api_client, 
     assert queue.get("alice", "chat", 1, task["task_id"])["status"] == "pending"
     assert api_client.post("/_ui/v1/threads/chat/subtasks/missing/cancel").status_code == 404
     assert "cancel_subagent_task" not in {tool.name for tool in CONTROL_TOOLS}
+
+
+def test_stream_monitor_tracks_real_child_callbacks_and_keeps_content_private(monkeypatch):
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    class StreamingModel(FakeListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    queue = MemoryQueue()
+    queue.enqueue(SCOPE, "writer", "写作任务", 32)
+    row = queue.claim("worker")
+    model = StreamingModel(responses=["隐私正文内容"])
+    runtime = AgentRuntime(settings())
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    worker = SubagentWorker(settings(), queue, runtime)
+    worker.worker_id = "worker"
+    timings = []
+
+    async def save_timings(rows):
+        timings.extend(rows)
+
+    monkeypatch.setattr("app.run_timing.save_timings", save_timings)
+    asyncio.run(worker.execute(row))
+    saved = queue.rows[row["task_id"]]
+    monitor = saved["monitor"]
+    assert saved["status"] == "completed", saved["error"]
+    assert monitor["phase"] == "finalizing"
+    assert monitor["model_calls"] == 1
+    assert monitor["chunks"] == len(saved["result"]) > 0
+    assert monitor["model_started_at_ms"] <= monitor["first_chunk_at_ms"] <= monitor["last_chunk_at_ms"] <= monitor["model_ended_at_ms"]
+    assert saved["result"] not in str(monitor)
+    event, = [entry for entry in timings if entry[1] == "model.call"]
+    assert event[2] == "completed"
+    assert event[4]["task_id"] == row["task_id"]
+    assert 0 <= event[5]["first_chunk_ms"] <= event[3]
+    assert saved["result"] not in str(timings)
+
+
+def test_live_monitor_shows_wait_then_stream_and_preserves_timeout():
+    queue = MemoryQueue()
+    queue.enqueue(SCOPE, "writer", "慢任务", 32)
+    row = queue.claim("worker")
+    observed = []
+
+    class SlowGraph:
+        async def astream(self, inputs, config, **kwargs):
+            monitor = config["callbacks"][0]
+            await monitor.on_chat_model_start({}, [], run_id="first")
+            await monitor.on_llm_new_token("", run_id="first")
+            while queue.rows[row["task_id"]].get("monitor", {}).get("phase") != "waiting":
+                await asyncio.sleep(0.01)
+            observed.append("waiting")
+            for _ in range(100):
+                await monitor.on_llm_new_token("private", run_id="first")
+            while queue.rows[row["task_id"]]["monitor"]["phase"] != "streaming":
+                await asyncio.sleep(0.01)
+            observed.append("streaming")
+            await asyncio.sleep(10)
+            yield "updates", {}
+
+    worker = SubagentWorker(settings(subagent_timeout_seconds=2.6), queue,
+                            SimpleNamespace(get_subagent=lambda skills, name: SlowGraph()))
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    saved = queue.rows[row["task_id"]]
+    assert observed == ["waiting", "streaming"]
+    assert saved["status"] == "failed" and saved["error"] == "子任务执行超时"
+    assert saved["monitor"]["chunks"] == 100 and "private" not in str(saved["monitor"])
+
+
+def test_monitor_counts_tool_chunks_and_parallel_tools_without_exposing_parameters(monkeypatch):
+    from app.subagent_monitor import SubagentMonitor
+
+    clock = iter([1000, 2000, 3000, 6000, 7000, 8000])
+    monkeypatch.setattr("app.subagent_monitor.now_ms", lambda: next(clock))
+    monitor = SubagentMonitor(4)
+
+    async def model():
+        await monitor.on_chat_model_start({}, [], run_id="first")
+        chunk = SimpleNamespace(message=SimpleNamespace(tool_call_chunks=[{"args": "private"}]))
+        await monitor.on_llm_new_token("", chunk=chunk, run_id="first")
+        await monitor.on_retry(None, run_id="first")
+        output = AIMessage(content="", usage_metadata={"input_tokens": 50, "output_tokens": 100, "total_tokens": 150})
+        await monitor.on_llm_end(SimpleNamespace(generations=[[SimpleNamespace(message=output)]]), run_id="first")
+        assert monitor.snapshot()["chunks"] == 1
+        monitor.tool_started({"name": "read_file", "id": "a", "args": {"path": "private"}})
+        monitor.tool_started({"name": "grep", "id": "b"})
+        monitor.tool_returned("b", 1)
+        snapshot = monitor.snapshot()
+        assert snapshot["phase"] == "tools" and snapshot["tools"] == ["read_file"]
+        assert snapshot["last_tokens_per_second"] == 25 and snapshot["retries"] == 1
+        assert "private" not in str(snapshot)
+        monitor.tool_returned("a", 2)
+        await monitor.on_chat_model_start({}, [], run_id="second")
+        await monitor.on_llm_new_token("late", run_id="first")
+        waiting = monitor.snapshot()
+        assert waiting["phase"] == "waiting" and waiting["chunks"] == 0
+        assert waiting["model_calls"] == waiting["tool_calls"] == 2
+        assert waiting["last_chunk_at_ms"] is None and not waiting["tools"]
+
+    asyncio.run(model())

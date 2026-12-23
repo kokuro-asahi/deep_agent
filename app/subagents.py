@@ -20,9 +20,13 @@ from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langchain_core.tools import ToolException
 
+from app.agent_execution_guard import ExecutionGuard, current_guard
 from app.config import get_settings
+from app.subagent_monitor import SubagentMonitor
 from app.subagent_store import TERMINAL, public_task, subagent_store
-from app.task_contract import check_task_progress, parse_task_contract, subagent_tool_limit, task_handoff
+from app.task_contract import (
+    check_task_progress, check_task_reply, parse_task_contract, subagent_tool_limit, task_handoff,
+)
 from app.run_cancellation import cancellation_scope, check_cancelled
 
 
@@ -110,7 +114,7 @@ def start_task(scope: dict, subagent_type: str, instructions: str) -> dict:
         raise ValueError("子任务指令长度必须为 1–20000 字符")
     contract = parse_task_contract(instructions)
     if contract is not None and not settings.sandbox_enabled:
-        raise ValueError("结构化文件任务需要启用沙箱；纯文本任务可使用自然语言说明")
+        raise ValueError("结构化任务需要启用沙箱；纯文本任务可使用自然语言说明")
     if settings.sandbox_enabled:
         from app.run_guard import get_run_guard
         get_run_guard(scope)
@@ -283,18 +287,23 @@ class SubagentWorker:
             await asyncio.sleep(0.5)
 
     async def execute(self, row: dict) -> None:
+        guard = ExecutionGuard(self.settings, row.get("parent_run_id"), child=True)
         with cancellation_scope() as signal:
+            token = current_guard.set(guard)
             try:
                 await self._execute(row)
             except asyncio.CancelledError:
                 signal.set()
                 raise
+            finally:
+                current_guard.reset(token)
 
     async def _execute(self, row: dict) -> None:
         from app.agent import _tool_callback_record
         from app.errors import classify_run_error
         from app.observability import log_agent_event, run_context
-        from app.runtime import extract_text, normalize_todos, runtime
+        from app.run_timing import GraphTimings, timing_status
+        from app.runtime import normalize_todos, runtime
         from app.tool_sse import artifacts_from_tool_trace
         from app.usage import add_usage, empty_usage, usage_from_message
 
@@ -305,41 +314,60 @@ class SubagentWorker:
         graph_finished = False
         calls_seen, callbacks_seen = set(), set()
         workspace = None
+        tool_limit = subagent_tool_limit(self.settings)
+        monitor = SubagentMonitor(tool_limit)
+        timings = GraphTimings(task_id=row["task_id"])
+        timing_result = "completed"
+        publisher = asyncio.create_task(monitor.publish(self.store, row["task_id"], self.worker_id))
         try:
             contract = parse_task_contract(row["instructions"])
-            tool_limit = subagent_tool_limit(self.settings)
+            reply_only = contract is not None and contract.delivery == "reply"
             deadline = monotonic() + self.settings.subagent_timeout_seconds
             with run_context(run_id=row.get("parent_run_id"), user_id=row["user_id"], thread_id=row["thread_id"]):
                 agent_runtime = self.runtime or runtime
                 if row.get("sandbox_worker_id"):
-                    from app.sandbox.backend import selected_skills_backend
                     from app.sandbox.subagents import SubagentWorkspaceBackend
-                    _, skill_files = selected_skills_backend(self.settings, row["active_skill_ids"])
                     manager = agent_runtime.get_sandbox_manager()
                     if manager is None or row["sandbox_worker_id"] != self.worker_id:
                         raise RuntimeError("子任务的父运行沙箱不可用")
-                    workspace = SubagentWorkspaceBackend(manager, row, self.worker_id, self.store, skill_files)
+                    workspace = SubagentWorkspaceBackend(manager, row, self.worker_id, self.store)
                     if contract is not None:
                         from app.agent import join_thread
                         await asyncio.wait_for(join_thread(workspace.preflight_inputs, contract),
                                                max(0, deadline - monotonic()))
+                    if contract is not None and not reply_only:
                         checkpoint = {"completed": [], "remaining": [item.id for item in contract.outputs], "blockers": []}
                         saved = await join_thread(workspace.write, workspace.directory + "/progress.json",
                                                   json.dumps(checkpoint, ensure_ascii=False))
                         if saved.error:
                             raise ValueError("子任务进度文件创建失败：" + saved.error)
                 elif contract is not None:
-                    raise ValueError("结构化文件任务缺少有效的沙箱工作区")
+                    raise ValueError("结构化任务缺少有效的沙箱工作区")
                 graph = agent_runtime.get_subagent(row["active_skill_ids"], row["agent_name"],
                                                   **({"workspace": workspace} if workspace else {}))
                 instructions = load_subagent_prompt(row["agent_name"])
                 if workspace:
-                    instructions += (
-                        f"\n\n本任务的沙箱成果目录：{workspace.directory}/。"
-                        f"\n获准读取的输入材料：{json.dumps(workspace.inputs, ensure_ascii=False)}。"
-                    )
+                    if reply_only:
+                        instructions += "\n\n本任务仅回复，直接在最终回复交付完整内容，无需写入文件或更新进度。"
+                    else:
+                        instructions += f"\n\n本任务的沙箱成果目录：{workspace.directory}/。"
+                        if contract is not None:
+                            targets = {item.id: workspace.directory + "/" + item.path for item in contract.outputs}
+                            guard = current_guard.get()
+                            guard.progress_path = workspace.directory + "/progress.json"
+                            guard.output_paths = set(targets.values())
+                            finished = {"completed": list(targets), "remaining": [], "blockers": []}
+                            instructions += (
+                                f"\n交付 ID 和写入绝对路径：{json.dumps(targets, ensure_ascii=False)}。"
+                                f"\n{workspace.directory}/progress.json 已创建，使用 edit_file 更新，勿重复 write_file。"
+                                f"初始内容：{json.dumps(checkpoint, ensure_ascii=False)}。"
+                                f"仅在全部文件保存并自检通过后更新为：{json.dumps(finished, ensure_ascii=False)}。"
+                                "有缺口时保留 remaining 并记录 blockers。"
+                            )
+                    instructions += "非授权目录不可搜索。grep 的 path 直接填下列完整文件路径，失败时改用 read_file 分段读取。无 execute 工具。"
+                    instructions += f"\n获准读取的输入材料：{json.dumps(workspace.inputs, ensure_ascii=False)}。"
                 if tool_limit > 0:
-                    instructions += f"\n本次子任务最多 {tool_limit} 次工具调用；为自检、保存 progress.json 与最终汇报预留调用。"
+                    instructions += f"\n本次子任务最多 {tool_limit} 次工具调用；为自检和交付预留调用。"
                 if row.get("role_prompt"):
                     instructions += "\n\n父会话的角色与约束：\n" + row["role_prompt"]
                 messages = [{"role": "system", "content": instructions},
@@ -350,7 +378,8 @@ class SubagentWorker:
                         # A model/tool round traverses summarization, refusal
                         # and budget hooks too. Leave room for every permitted
                         # call plus the final text-only handoff.
-                        {"messages": messages}, {"recursion_limit": max(50, tool_limit * 8 + 16) if tool_limit > 0 else 1000},
+                        {"messages": messages}, {"callbacks": [monitor, timings],
+                                                 "recursion_limit": max(50, tool_limit * 8 + 16) if tool_limit > 0 else 1000},
                         stream_mode=["messages", "updates"],
                     ):
                         if mode != "updates":
@@ -369,20 +398,22 @@ class SubagentWorker:
                                         if call["id"] in calls_seen:
                                             continue
                                         calls_seen.add(call["id"])
+                                        monitor.tool_started(call)
                                         await asyncio.to_thread(log_agent_event, event_type="subagent_tool",
                                             event_name="subagent.tool.call", status="started",
                                             input_summary={"task_id": row["task_id"], **_tool_log_summary(call)})
-                                    if not calls:
-                                        result = extract_text(message)
+                                    result = "" if calls else message.text
                                 callback = _tool_callback_record(message)
                                 if callback:
                                     call_id = callback["tool_call_id"]
                                     if call_id in callbacks_seen:
                                         continue
                                     callbacks_seen.add(call_id)
-                                    blocked = getattr(message, "additional_kwargs", {}).get("subagent_budget_blocked", False)
+                                    flags = getattr(message, "additional_kwargs", {})
+                                    blocked = flags.get("subagent_budget_blocked") or flags.get("execution_blocked", False)
                                     blocked_calls += int(blocked)
                                     callbacks += int(not blocked)
+                                    monitor.tool_returned(call_id, callbacks)
                                     await asyncio.to_thread(log_agent_event, event_type="subagent_tool",
                                         event_name="subagent.tool.call",
                                         status="blocked" if blocked else "failed" if callback["status"] == "error" else "completed",
@@ -395,7 +426,9 @@ class SubagentWorker:
                                     artifacts.extend(artifacts_from_tool_trace({"role": "tool_callback", "content": [callback]}))
                         await asyncio.to_thread(self.store.progress, row["task_id"], self.worker_id, progress, todos, usage)
                     graph_finished = True
-                    if workspace:
+                    monitor.state["phase"] = "finalizing"
+                    full_reply = result
+                    if workspace and not reply_only:
                         from app.agent import join_thread
                         saved = await join_thread(workspace.write, workspace.directory + "/final_response.md", result)
                         if saved.error:
@@ -403,26 +436,36 @@ class SubagentWorker:
                         if len(result) > 2000:
                             result = result[:1800] + "\n完整回复见 " + saved.path
                         files = await join_thread(workspace.inventory)
-                        if contract is not None and not blocked_calls:
-                            checkpoint = (await join_thread(workspace.download_files,
-                                          [workspace.directory + "/progress.json"]))[0]
+                        progress_path = workspace.directory + "/progress.json"
+                        has_progress = any(file["path"] == progress_path for file in files)
+                        if not blocked_calls and (contract is not None or has_progress):
+                            checkpoint = (await join_thread(workspace.download_files, [progress_path]))[0]
                             try:
                                 data = json.loads(checkpoint.content) if checkpoint.content is not None else None
                             except (ValueError, UnicodeDecodeError):
                                 data = None
                             check_task_progress(contract, workspace.directory, files, data)
+                    guard = current_guard.get()
+                    if guard and guard.interrupted:
+                        raise RuntimeError(guard.reason or "本轮预算限制了子任务，请核对已有成果")
                     if blocked_calls:
                         raise RuntimeError(f"子任务工具预算已用尽（最多 {tool_limit} 次）；{blocked_calls} 次超额调用未执行，请核对已保存成果后续做")
+                    # Only verified file deliveries or tool artifacts can stand alone.
+                    check_task_reply(full_reply, required=reply_only or (contract is None and not artifacts))
                 finish_kwargs = {"files": files} if workspace else {}
-                await asyncio.to_thread(self.store.finish, row["task_id"], self.worker_id, "completed", result, "", usage, artifacts, **finish_kwargs)
+                await asyncio.to_thread(self.store.finish, row["task_id"], self.worker_id, "completed", result, "", usage, artifacts,
+                                        monitor=monitor.snapshot(), **finish_kwargs)
         except asyncio.CancelledError:
+            timing_result = "cancelled"
             # `finish` preserves invalidated-context shutdown, otherwise a
             # process shutdown is a failure rather than a successful result.
-            await asyncio.to_thread(self.store.finish, row["task_id"], self.worker_id, "failed", "", "执行进程停止", usage, artifacts)
+            await asyncio.to_thread(self.store.finish, row["task_id"], self.worker_id, "failed", "", "执行进程停止", usage, artifacts,
+                                    monitor=monitor.snapshot())
             raise
         except Exception as exc:
+            timing_result = timing_status(exc)
             error = "子任务执行超时" if isinstance(exc, TimeoutError) else classify_run_error(exc)["message"]
-            if workspace is not None:
+            if workspace is not None and not workspace.reply_only:
                 from app.agent import join_thread
 
                 try:
@@ -436,7 +479,12 @@ class SubagentWorker:
                     logger.exception("failed to collect partial files for subtask %s", row["task_id"])
             finish_kwargs = {"files": files} if workspace is not None else {}
             await asyncio.to_thread(self.store.finish, row["task_id"], self.worker_id, "failed",
-                                   result if graph_finished else "", error, usage, artifacts, **finish_kwargs)
+                                   result if graph_finished else "", error, usage, artifacts, monitor=monitor.snapshot(), **finish_kwargs)
+        finally:
+            publisher.cancel()
+            await asyncio.gather(publisher, return_exceptions=True)
+            with run_context(run_id=row.get("parent_run_id"), user_id=row["user_id"], thread_id=row["thread_id"]):
+                await timings.save(timing_result)
 
 
 subagent_worker = SubagentWorker()

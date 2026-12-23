@@ -9,12 +9,11 @@ from reportlab.lib.colors import HexColor
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
+from nicholl_fonts import register_font
 from reportlab.pdfgen.canvas import Canvas
 
 
 WIDTH, HEIGHT = A4
-FONT_DIRECTORY = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 REGULAR = "Noto-Regular"
 MEDIUM = "Noto-Medium"
 BACKGROUND = "#080809"
@@ -129,8 +128,8 @@ def title_layout(title):
 
 def cover(source, academy, yingpu, output):
     document_title, title, total, grade, verdict, stage = report_details(source)
-    pdfmetrics.registerFont(TTFont(REGULAR, str(FONT_DIRECTORY / "NotoSansSC-400.ttf")))
-    pdfmetrics.registerFont(TTFont(MEDIUM, str(FONT_DIRECTORY / "NotoSansSC-500.ttf")))
+    register_font(REGULAR, 400)
+    register_font(MEDIUM, 500)
 
     title_rows = title_layout(title)
     verdict_rows = wrap(verdict, MEDIUM, 15.5, 370)

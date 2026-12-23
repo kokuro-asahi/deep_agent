@@ -1,4 +1,6 @@
+from io import BytesIO
 from types import SimpleNamespace
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -229,13 +231,103 @@ def test_active_content_is_only_plain_text_and_never_served_inline(files_api):
     assert files_api.client.get('/v1/threads/thread_a/files/content', params={'path': '/workspace/fake.pdf'}).status_code == 415
 
 
-def test_office_files_offer_download_without_attempting_to_read_binary_content(files_api):
+def test_excel_files_offer_download_without_attempting_to_read_binary_content(files_api):
     params = {'path': '/workspace/报表.xlsx'}
     response = files_api.client.get('/v1/threads/thread_a/files/preview', params=params)
-    assert response.json()['kind'] == 'unsupported'
+    assert response.json()['kind'] == 'excel'
     assert all(kind == 'head' for kind, _ in files_api.file_calls)
     response = files_api.client.get('/v1/threads/thread_a/files/content', params={**params, 'download': True}, follow_redirects=False)
     assert response.status_code == 307 and 'storage.example' in response.headers['location']
     kind, request = files_api.file_calls[-1]
     assert kind == 'download' and request['Key'] == 'data/bound_session/报表.xlsx'
     assert request['Params']['response-content-type'] == 'application/octet-stream'
+
+
+def test_docx_preview_reads_private_validated_document_without_a_sandbox(files_api):
+    content = BytesIO()
+    with ZipFile(content, 'w') as archive:
+        archive.writestr('[Content_Types].xml', '<Types/>')
+        archive.writestr('word/document.xml', '<document/>')
+    files_api.content = content.getvalue()
+    params = {'path': '/workspace/报告.DOCX'}
+    preview = files_api.client.get('/v1/threads/thread_a/files/preview', params=params)
+    assert preview.json()['kind'] == 'docx'
+    assert all(action == 'head' for action, _ in files_api.file_calls)
+    response = files_api.client.get('/v1/threads/thread_a/files/content', params=params)
+    assert response.status_code == 200 and response.content == files_api.content
+    assert response.headers['content-type'] == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    assert response.headers['cache-control'] == 'private, no-store'
+    assert response.headers['x-content-type-options'] == 'nosniff'
+    assert files_api.file_calls[-1][1]['IfMatch'] == 'current-version'
+    assert files_api.closed
+
+
+@pytest.mark.parametrize('content', [b'not a zip', b'%PDF-1.7 fake docx'])
+def test_invalid_docx_is_rejected_but_still_downloadable(files_api, content):
+    files_api.content = content
+    params = {'path': '/workspace/broken.docx'}
+    assert files_api.client.get('/v1/threads/thread_a/files/content', params=params).status_code == 415
+    assert files_api.client.get('/v1/threads/thread_a/files/content',
+        params={**params, 'download': True}, follow_redirects=False).status_code == 307
+
+
+def test_docx_expansion_limit_is_checked_before_browser_receives_archive(files_api, monkeypatch):
+    monkeypatch.setattr(workspace, 'MAX_DOCX_EXPANDED_BYTES', 1024)
+    content = BytesIO()
+    with ZipFile(content, 'w', ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', '<Types/>')
+        archive.writestr('word/document.xml', b' ' * 1025)
+    files_api.content = content.getvalue()
+    response = files_api.client.get('/v1/threads/thread_a/files/content', params={'path': '/workspace/large.docx'})
+    assert response.status_code == 413
+
+
+def test_large_docx_preview_does_not_read_content(files_api, monkeypatch):
+    monkeypatch.setattr(workspace, 'MAX_MEDIA_PREVIEW_BYTES', 4)
+    response = files_api.client.get('/v1/threads/thread_a/files/preview', params={'path': '/workspace/large.docx'})
+    assert response.json()['kind'] == 'unsupported'
+    assert all(action == 'head' for action, _ in files_api.file_calls)
+
+
+@pytest.mark.parametrize('ext', ['XLSX', 'xls'])
+def test_excel_preview_validates_content(files_api, ext):
+    params = {'path': '/workspace/report.' + ext}
+    url = '/v1/threads/thread_a/files/content'
+    files_api.content = b'not a workbook'
+    assert files_api.client.get(url, params=params).status_code == 415
+    if ext == 'xls':
+        files_api.content = bytes.fromhex('D0CF11E0A1B11AE1') + bytes(512)
+    else:
+        content = BytesIO()
+        with ZipFile(content, 'w') as archive:
+            archive.writestr('[Content_Types].xml', '<Types/>')
+            archive.writestr('xl/workbook.xml', '<workbook/>')
+        files_api.content = content.getvalue()
+    response = files_api.client.get(url, params=params)
+    assert response.status_code == 200 and response.content == files_api.content
+    assert response.headers['cache-control'] == 'private, no-store'
+
+
+@pytest.mark.parametrize('content', [
+    b'\x09\x00\x04\x00\x02\x00\x10\x00',
+    b'<?xml version="1.0"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"></Workbook>',
+    b'<html><body><table><tr><td>1</td></tr></table></body></html>',
+])
+def test_legacy_excel_exports_only_served_as_bytes(files_api, content):
+    files_api.content = content
+    response = files_api.client.get('/v1/threads/thread_a/files/content', params={'path': '/workspace/report.xls'})
+    assert response.status_code == 200 and response.content == content
+    assert response.headers['content-type'] == 'application/octet-stream'
+    assert response.headers['content-disposition'].startswith('attachment;')
+    assert response.headers['x-content-type-options'] == 'nosniff'
+
+
+def test_excel_wrong_suffix_still_validates_archive(files_api):
+    params = {'path': '/workspace/report.xls'}
+    for member, expected in [('xl/workbook.xml', 200), ('word/document.xml', 415)]:
+        data = BytesIO()
+        with ZipFile(data, 'w') as archive:
+            archive.writestr('[Content_Types].xml', '<Types/>')
+            archive.writestr(member, '<document/>')
+        files_api.content = data.getvalue()
+        assert files_api.client.get('/v1/threads/thread_a/files/content', params=params).status_code == expected

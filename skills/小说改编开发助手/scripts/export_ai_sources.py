@@ -132,6 +132,8 @@ def export_sources(work_dir: Path, out_dir: Path) -> list[Path]:
         excerpt = sc.get("quote", sc.get("excerpt", ""))
         if excerpt:
             lines.append("\n" + "\n".join("> " + line for line in excerpt.splitlines()) + "\n")
+        elif sc.get("quote_omitted_reason") == "data_inspection_failed":
+            lines.append("\n原文引文因上游内容检查省略；本条仅保留中性客观事件梗概，非逐字摘录。\n")
         lines.append("")
     p4 = out_dir / "04_原著名场面完整摘录.md"
     p4.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")

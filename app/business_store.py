@@ -11,6 +11,7 @@ from psycopg_pool import ConnectionPool
 from app.config import Settings, get_settings
 from app.passwords import hash_password
 from app.retry import retry_sync
+from app.usage import empty_usage
 
 
 class BusinessStore:
@@ -170,6 +171,8 @@ class BusinessStore:
                 )
                 """
             )
+            conn.execute("ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS budget_tools BIGINT NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS budget_tokens BIGINT NOT NULL DEFAULT 0")
             conn.execute("ALTER TABLE api_request_logs ADD COLUMN IF NOT EXISTS run_id TEXT")
             conn.execute("ALTER TABLE api_request_logs ADD COLUMN IF NOT EXISTS user_id TEXT")
             conn.execute("ALTER TABLE api_request_logs ADD COLUMN IF NOT EXISTS thread_id TEXT")
@@ -208,6 +211,10 @@ class BusinessStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_api_request_logs_run ON api_request_logs (run_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_event_logs_request ON agent_event_logs (request_id, created_at ASC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_event_logs_run ON agent_event_logs (run_id, created_at ASC)")
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_event_logs_browser_timing
+                ON agent_event_logs (run_id, event_name) WHERE event_type = 'browser_timing'
+            """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_event_logs_thread ON agent_event_logs (user_id, thread_id, created_at ASC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_event_logs_status ON agent_event_logs (status, created_at DESC)")
             from app.sandbox.store import setup_sandbox_tables
@@ -452,6 +459,35 @@ class BusinessStore:
             )
             conn.commit()
 
+    def record_run_timings(self, request_id, run_id, user_id, thread_id, rows):
+        with self.connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.executemany("""
+                    INSERT INTO agent_event_logs (
+                        request_id, run_id, user_id, thread_id, event_type, event_name,
+                        status, duration_ms, input_summary, output_summary
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """, [
+                    (request_id, run_id, user_id, thread_id, event_type, event_name,
+                     status, elapsed, Jsonb(details), Jsonb(output) if output else None)
+                    for event_type, event_name, status, elapsed, details, output in rows
+                ])
+            conn.commit()
+
+    def record_browser_timing(self, request_id, run_id, user_id, event_name, duration_ms):
+        with self.connection() as conn:
+            conn.execute("""
+                INSERT INTO agent_event_logs (
+                    request_id, run_id, user_id, thread_id, event_type, event_name, status, duration_ms
+                )
+                SELECT %s, run_id, user_id, thread_id, 'browser_timing', %s,
+                    CASE WHEN %s = 'browser.terminal_received' THEN status ELSE 'completed' END, %s
+                FROM agent_runs WHERE run_id = %s AND user_id = %s
+                    AND (%s <> 'browser.terminal_received' OR status IN ('completed', 'failed', 'cancelled'))
+                ON CONFLICT (run_id, event_name) WHERE event_type = 'browser_timing' DO NOTHING
+            """, (request_id, event_name, event_name, duration_ms, run_id, user_id, event_name))
+            conn.commit()
+
     def get_thread(self, user_id: str, thread_id: str) -> dict[str, Any] | None:
         with self.connection() as conn:
             return conn.execute(
@@ -547,6 +583,7 @@ class BusinessStore:
                 SELECT
                     thread.thread_id,
                     thread.agent_role,
+                    thread.active_skill_ids,
                     thread.updated_at,
                     COALESCE(prompt.title, thread.agent_role, '新的 Agent 对话') AS title
                 FROM agent_threads AS thread
@@ -647,17 +684,19 @@ class BusinessStore:
             """, (message, Jsonb(usage), run_id))
             conn.commit()
 
-    def fail_run(self, run_id: str, code: str, message: str, retryable: bool) -> dict[str, Any] | None:
+    def fail_run(self, run_id: str, code: str, message: str, retryable: bool,
+                 usage: dict[str, Any] | None = None) -> dict[str, Any] | None:
         error = {"code": code, "message": message, "retryable": retryable}
         with self.connection() as conn:
             row = conn.execute(
                 """
                 UPDATE agent_runs
-                SET status = 'failed', error = %s, completed_at = %s
+                SET status = 'failed', error = %s, usage = COALESCE(%s, usage, %s), completed_at = %s
                 WHERE run_id = %s AND status='running'
                 RETURNING run_id
                 """,
-                (Jsonb(error), datetime.now(timezone.utc), run_id),
+                (Jsonb(error), Jsonb(usage) if usage is not None else None, Jsonb(empty_usage()),
+                 datetime.now(timezone.utc), run_id),
             ).fetchone()
             conn.commit()
         return error if row else None

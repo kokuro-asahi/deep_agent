@@ -77,7 +77,10 @@ class SandboxManager:
             # retired on retry. Unacknowledged create requests have finite TTL.
             self.store.bind(scope, handle.sandbox_id, key, self.settings.sandbox_template, self.settings.sandbox_domain)
             guard.handle, guard.used_sandbox = handle, True
-            self.provider.initialize(handle, skill_files)
+            # The authenticated Run owns the entire selection, even when the
+            # first operation is a single renderer or a child task.
+            plan = getattr(guard, "skill_upload", None)
+            self.provider.initialize(handle, plan if plan is not None else skill_files)
             started = datetime.now(timezone.utc)
             self.provider.renew(handle.sandbox_id)
             self.store.renewed(scope, handle.sandbox_id, self.settings.sandbox_ttl_seconds,

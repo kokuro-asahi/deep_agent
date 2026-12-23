@@ -41,9 +41,9 @@ class SubagentToolBudgetMiddleware(AgentMiddleware):
         if remaining == 0:
             text += "预算已用尽，工具已关闭。仅根据现有结果汇报真实完成范围、文件、未完成项及续做建议；不要声称未自检的成果已完成。"
         elif remaining <= reserve:
-            text += "已进入收尾阶段：停止扩展任务，优先保存成果和 progress.json，再给出交接说明；未自检单元保留在 remaining。"
+            text += "已进入收尾阶段：停止扩展任务，文件任务优先保存成果和进度，仅回复任务直接给出结论。"
         else:
-            text += f"为自检、保存成果和 progress.json 预留至少 {reserve} 次；同轮并行调用也不能超过剩余额度。"
+            text += f"为自检和交付预留至少 {reserve} 次；同轮并行调用也不能超过剩余额度。"
         system = request.system_message or SystemMessage(content="")
         overrides = {"system_message": system.model_copy(update={
             "content": [*system.content_blocks, {"type": "text", "text": text}],

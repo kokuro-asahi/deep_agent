@@ -14,6 +14,7 @@
 ```
 
 `target_format` 只取 `movie` / `series` / `short_drama`；其他非必需信息未知填 `null`，不默认改编形态。
+仅网页端另写 `"execution_profile": "web"`，启用[提取卡第 3 节](chunk_extract_card.md#3-网页端单块限流与上游风控降级)；其他入口不增加此标记。
 
 ## overview.json
 
@@ -120,3 +121,5 @@
 ```
 
 完整数组按原著顺序保留，允许无名场面；精选通常标记 8–12 场，PDF 最多展示 12 场，其余仍导出全文。情感分类统计和图表直接由渲染器生成，无须生成中间 PNG。
+
+网页端遇到内容检查而省略逐字摘录时，保留场面其他字段，使用 `"quote": ""` 和 `"quote_omitted_reason": "data_inspection_failed"`，`description` 仅记录有依据的中性客观梗概。省略原因从提取结果到终稿不得丢失；Markdown 显示省略说明，报告结论说明受限范围。其他入口仍要求真实非空引文。

@@ -50,6 +50,7 @@ class RunGuard:
         self.used_sandbox = False
         self.closed = False
         self.thread = None
+        self.skill_upload = None
 
     @property
     def scope(self):

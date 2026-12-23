@@ -12,7 +12,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
+from nicholl_fonts import register_font
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import Paragraph
 from pypdf import PdfReader
@@ -60,9 +60,8 @@ assert all(0 <= score <= weight for score, weight in rows)
 for (score, weight), items in zip(rows, score_items, strict=True):
     assert abs(float(items[3].rstrip("%")) - 100 * score / weight) <= 0.51
 
-fonts = Path(__file__).resolve().parent.parent / "assets" / "fonts"
-pdfmetrics.registerFont(TTFont("Noto-Regular", str(fonts / "NotoSansSC-400.ttf")))
-pdfmetrics.registerFont(TTFont("Noto-Medium", str(fonts / "NotoSansSC-500.ttf")))
+register_font("Noto-Regular", 400)
+register_font("Noto-Medium", 500)
 
 W, H = A4
 L = 48

@@ -1,3 +1,4 @@
+import ExcelPreview from './ExcelPreview.jsx';
 import React, { useEffect, useRef, useState } from 'react';
 import { renderMarkdown } from '../markdown.js';
 
@@ -34,6 +35,12 @@ export default function WorkspaceFilePreview({ state, workspace }) {
           src={contentUrl} onError={() => setMediaError(true)} />)}
       {data?.kind === 'pdf' && <><iframe className="workspace-preview-pdf" title={`${preview.name} 文件预览`} src={`${contentUrl}#view=FitH`} referrerPolicy="no-referrer" />
         <p className="workspace-preview-notice">若浏览器无法显示 PDF，可下载后查看。</p></>}
+      {data?.kind === 'excel' && <ExcelPreview key={preview.path} workbook={data.workbook} />}
+      {data?.kind === 'docx' && <>
+        <p className="workspace-preview-notice">此预览保留正文、表格和常见图片，分页及复杂排版请下载原文件查看。</p>
+        {data.html ? <article className="message-content workspace-preview-docx" aria-label="Word 文档内容"
+          dangerouslySetInnerHTML={{ __html: data.html }} /> : <p className="workspace-files-empty">（空文档）</p>}
+      </>}
       {data?.kind === 'unsupported' && <div className="workspace-preview-unavailable"><span aria-hidden="true">▤</span>
         <strong>此格式暂不支持直接预览</strong><p>{data.reason || '可下载原文件查看。PPT、Word、Excel 可生成 PDF 版本后预览。'}</p>
         {pdf && <button type="button" onClick={() => workspace.openWorkspaceFile(pdf.path)}>预览同名 PDF</button>}</div>}

@@ -10,6 +10,9 @@ from app.run_events import run_event_store
 from app.sse import encode_sse
 from app.credential_redaction import redact_credentials
 from app.run_cancellation import cancellation_scope
+from app.observability import run_context
+from app.run_timing import Timing, save_timings
+from app.usage import normalize_usage
 
 
 logger = logging.getLogger(__name__)
@@ -30,7 +33,7 @@ class BackgroundRuns:
             await service.finish_run()
             raise
         guard = service._run_guard
-        task = asyncio.create_task(self._execute(service, request), name=f"background-{guard.run_id}")
+        task = asyncio.create_task(self._execute(service, request, Timing()), name=f"background-{guard.run_id}")
         self.tasks[guard.run_id] = task
         def finished(completed):
             self.tasks.pop(guard.run_id, None)
@@ -42,9 +45,15 @@ class BackgroundRuns:
         return {"run_id": guard.run_id, "user_id": request.user_id,
                 "thread_id": guard.thread_id, "status": "running"}
 
-    async def _execute(self, service, request):
-        with cancellation_scope() as signal:
-            await self._execute_owned(service, request, signal)
+    async def _execute(self, service, request, queued):
+        record = queued.record("run", "run.background_wait", "completed")
+        try:
+            with cancellation_scope() as signal:
+                await self._execute_owned(service, request, signal)
+        finally:
+            guard = service._run_guard
+            with run_context(run_id=guard.run_id, thread_id=guard.thread_id, user_id=request.user_id):
+                await save_timings([record])
 
     async def _execute_owned(self, service, request, signal):
         run_id = service._run_guard.run_id
@@ -145,13 +154,18 @@ class BackgroundRuns:
             try:
                 if not terminal and not getattr(service, "_cancel_requested", False):
                     from app.business_store import business_store
-                    failure = await asyncio.to_thread(business_store.fail_run, run_id, error["code"], error["message"], error["retryable"])
-                    row = await asyncio.to_thread(self.store.get_run, request.user_id, run_id) if failure is None else None
+                    usage = getattr(service, "_stream_usage", None)
+                    failure = await asyncio.to_thread(business_store.fail_run, run_id, error["code"],
+                                                      error["message"], error["retryable"], usage)
+                    row = None
+                    if failure is None or usage is None:
+                        row = await asyncio.to_thread(self.store.get_run, request.user_id, run_id)
                     if row and row["status"] == "cancelling":
                         service._cancel_requested = True
                     else:
                         pending.append(("run.failed", {"run_id": run_id, "thread_id": service._run_guard.thread_id,
-                                                       "status": "failed", "error": error}))
+                                                       "status": "failed", "error": error,
+                                                       "usage": normalize_usage((row or {}).get("usage") or usage)}))
                         await flush()
             except Exception as persist_error:
                 logger.error("Could not persist background run failure: %s: %s", run_id,
@@ -180,7 +194,7 @@ class BackgroundRuns:
         self.tasks.clear()
 
 
-async def subscribe_run(user_id, run_id, after=0, store=None, *, transform=None):
+async def subscribe_run(user_id, run_id, after=0, store=None):
     """Replay committed events; closing this generator only ends observation."""
     store = store or run_event_store
     last_output = monotonic()
@@ -188,7 +202,7 @@ async def subscribe_run(user_id, run_id, after=0, store=None, *, transform=None)
         rows = await asyncio.to_thread(store.read, user_id, run_id, after)
         for row in rows:
             after = row["sequence"]
-            data = await asyncio.to_thread(transform, row["data"]) if transform else row["data"]
+            data = row["data"]
             yield f"id: {after}\n" + encode_sse(row["event"], data)
             last_output = monotonic()
             if row["event"] in TERMINAL_EVENTS:

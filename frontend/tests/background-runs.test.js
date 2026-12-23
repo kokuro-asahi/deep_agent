@@ -39,6 +39,14 @@ it('submits once and reconnects with the last event ID without duplicating text'
   expect(app.state().messages.filter((message) => message.role === 'assistant').map((message) => message.text).join(''))
     .toBe('第一段第二段');
   expect(app.fetchImpl.mock.calls.filter(([path, options]) => path === '/_ui/v1/runs' && options.method === 'POST')).toHaveLength(1);
+  app.workspace.markFirstTextRendered('r1');
+  app.workspace.markFirstTextRendered('r1');
+  const timings = app.fetchImpl.mock.calls.filter(([path]) => path === '/_ui/v1/runs/r1/timing')
+    .map(([, options]) => JSON.parse(options.body));
+  expect(timings).toEqual([
+    { event_name: 'browser.terminal_received', duration_ms: expect.any(Number) },
+    { event_name: 'browser.first_text_rendered', duration_ms: expect.any(Number) },
+  ]);
 });
 
 it('reopening an active conversation replays progress and restores its user attachment mapping', async () => {

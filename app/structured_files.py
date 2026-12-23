@@ -4,7 +4,8 @@ import json
 import shlex
 from uuid import uuid4
 
-from app.sandbox.backend import execution_scope, selected_skills_backend
+from app.sandbox.backend import execution_scope
+from app.sandbox.skill_packages import plan_upload, selected_sources
 
 
 def render_structured_file(skill_id, directory, payload, *, bundle=False,
@@ -15,7 +16,10 @@ def render_structured_file(skill_id, directory, payload, *, bundle=False,
     manager = runtime.get_sandbox_manager()
     if manager is None:
         return {"status": "failed", "error": "生成文件需要开启沙箱（SANDBOX_ENABLED=true）"}
-    _, skill_files = selected_skills_backend(manager.settings, (skill_id,))
+    # Standalone adapter calls without a RunGuard plan still support one package.
+    def standalone_files():
+        yield from plan_upload(manager.settings, selected_sources(manager.settings, (skill_id,)))
+
     content = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     stem = f"{directory}/report-{uuid4().hex}"
     source, output = stem + ".json", stem + ".pdf"
@@ -28,7 +32,7 @@ def render_structured_file(skill_id, directory, payload, *, bundle=False,
                "directory.mkdir(parents=True, exist_ok=True)\n"
                "if not directory.resolve().is_relative_to('/workspace'):\n"
                "    raise ValueError('输出目录必须位于 /workspace 内')\n")
-    with manager.operation(scope, skill_files) as sandbox:
+    with manager.operation(scope, standalone_files()) as sandbox:
         result = manager.provider.run(sandbox, "python3 -c " + shlex.quote(prepare), timeout=20)
         if result.exit_code:
             return {"status": "failed", "error": "文件输出目录不可用，请检查 " + directory}

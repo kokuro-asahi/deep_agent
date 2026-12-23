@@ -1,3 +1,5 @@
+import { DRAMA_SKILL, dramaPrompt, isDramaThread, projectTitle, readProduction } from './drama.js';
+
 export const DEFAULT_AGENT_ROLE = 'general_assistant';
 export const CUSTOM_MODEL = '__custom_model__';
 export const EXAMPLE_PROMPT = '你是一个通用助手，帮助用户解答问题、整理资料、撰写内容和制定计划。回答清晰简洁，优先给出可用成果，并根据任务使用已启用的工具和技能。';
@@ -14,12 +16,15 @@ export const STATUS_LABELS = {
 };
 const TOOL_PROGRESS = {
   write_todos: '正在整理执行计划…', bocha_search: '正在搜索网络资料…',
+  review_storyboard_images: '正在审核分镜图…', submit_image_video: '正在提交视频任务…',
+  get_video_status: '正在核对视频进度…', download_video: '正在下载视频片段…',
   search_enterprise_policy: '正在检索制度资料…', generate_image: '正在生成配图…',
   publish_sandbox_files: '正在交付生成文件…', read_file: '正在读取参考资料…',
   task: '子 agent 正在执行，完成后自动汇总…',
   list_subagent_tasks: '正在查看后台任务…',
 };
 const emptyPlan = () => ({ todos: [], status: '', label: '正在处理请求…' });
+const emptyStudio = () => ({ studio: '', studioFolder: '', studioShot: '' });
 const emptyAdmin = () => ({ open: false, loading: false, saving: false, users: [], total: 0,
   offset: 0, query: '', error: '', notice: '', revision: 0 });
 const emptyThreadDeletion = () => ({ threadId: '', title: '', deleting: false, error: '' });
@@ -64,7 +69,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     models: [], selectedModel: '', modelsLoading: false, modelsError: '',
     customModel: '', modelBaseUrl: '', modelApiKey: '', modelError: '',
     thinkingMode: 'default', thinkingFormat: 'enable_thinking',
-    threads: [], threadsError: '', messages: [], plan: emptyPlan(),
+    threads: [], threadsError: '', messages: [], plan: emptyPlan(), ...emptyStudio(), threadLoading: false,
     threadDeletion: emptyThreadDeletion(),
     subtasks: [], subtaskError: '', subagentTypes: [], subagentsEnabled: false,
     workspaceFiles: emptyWorkspaceFiles(),
@@ -76,6 +81,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   const listeners = new Set();
   let authVersion = 0, viewVersion = 0, threadVersion = 0, accountVersion = 0, nextId = 0;
   let controller = null, frame = null, assistantId = null, pendingText = '', suppressText = false;
+  let submittedTiming = null;
   let disposed = false;
   let subtaskRevision = 0;
   let fileRevision = 0;
@@ -104,6 +110,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     controller = null;
     if (frame !== null) cancelFrame(frame);
     frame = null; assistantId = null; pendingText = ''; suppressText = false;
+    submittedTiming = null;
     progressTools.clear();
     activeUserMessageId = null;
   }
@@ -173,7 +180,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     fileRevision += 1;
     previewRevision += 1;
     summaryRevision += 1;
-    set({ threadId: '', agentRole: DEFAULT_AGENT_ROLE, runId: '-', messages: [],
+    set({ threadId: '', agentRole: DEFAULT_AGENT_ROLE, runId: '-', messages: [], ...emptyStudio(), threadLoading: false,
       prompt: '', imageUrl: '', busy: false, plan: emptyPlan(), status: 'idle', streamError: '', cancelError: '', cancelBusy: false,
       subtasks: [], subtaskError: '', workspaceFiles: emptyWorkspaceFiles(), filePreview: emptyFilePreview(), summaryHistory: emptySummaryHistory() });
   }
@@ -238,7 +245,8 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     try {
       const data = await json('/_ui/v1/skills');
       const skills = data.skills || [];
-      set({ skills, skillsError: '', selectedSkills: skills.filter((skill) => skill.enabled_by_default).map((skill) => skill.id) });
+      set({ skills, skillsError: '', selectedSkills: state.studio || state.threadId ? state.selectedSkills
+        : skills.filter((skill) => skill.enabled_by_default).map((skill) => skill.id) });
     } catch (error) {
       if (version === authVersion && error.name !== 'AbortError') set({ skillsError: `技能列表加载失败：${errorMessage(error)}` });
     }
@@ -259,7 +267,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       || !state.threads.some((item) => item.thread_id === thread.thread_id)
       || (state.busy && state.threadId === thread.thread_id)) return;
     set({ settingsOpen: false, threadDeletion: { threadId: thread.thread_id,
-      title: thread.title || '新的 Agent 对话', deleting: false, error: '' } });
+      title: isDramaThread(thread) ? projectTitle(thread.title) : thread.title || '新的 Agent 对话', deleting: false, error: '' } });
   }
   function closeThreadDeletion() {
     if (!state.threadDeletion.deleting) set({ threadDeletion: emptyThreadDeletion() });
@@ -321,6 +329,20 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     try {
       const params = new URLSearchParams({ path });
       const data = await json(`/_ui/v1/threads/${encodeURIComponent(threadId)}/files/preview?${params}`);
+      if (!current()) return;
+      if (data.kind === 'docx' || data.kind === 'excel') {
+        const result = await request(`/_ui/v1/threads/${encodeURIComponent(threadId)}/files/content?${params}`);
+        if (!result.response.ok) await readJson(result);
+        const buffer = await result.response.arrayBuffer();
+        if (!current()) return;
+        if (data.kind === 'excel') {
+          const { previewExcel } = await import('./excel.js');
+          data.workbook = await previewExcel(buffer);
+        } else {
+          const { renderDocx } = await import('./docx.js');
+          data.html = await renderDocx(buffer);
+        }
+      }
       if (current()) set({ filePreview: { ...state.filePreview, data, loading: false } });
     } catch (error) {
       if (current() && error.name !== 'AbortError')
@@ -468,6 +490,22 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     set({ runId: data.run_id || state.runId, threadId: data.thread_id || state.threadId });
     if (data.thread_id) void loadThreads();
   }
+  async function reportBrowserTiming(runId, eventName) {
+    const timing = submittedTiming;
+    if (!timing || timing.runId !== runId || timing.reported.has(eventName)) return;
+    timing.reported.add(eventName);
+    const duration = Math.round(performance.now() - timing.started);
+    // Reporting must not change the run state or interrupt message delivery.
+    try {
+      await fetchImpl(`/_ui/v1/runs/${encodeURIComponent(runId)}/timing`, {
+        credentials: 'same-origin', keepalive: true,
+        ...post({ event_name: eventName, duration_ms: duration }),
+      });
+    } catch { /* Run observation continues when telemetry delivery fails. */ }
+  }
+  function markFirstTextRendered(runId) {
+    void reportBrowserTiming(runId, 'browser.first_text_rendered');
+  }
   function handleEvent(event, data) {
     if (event === 'run.started') {
       progressTools.clear();
@@ -537,6 +575,10 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
     if (event && data) {
       const payload = JSON.parse(data);
+      if (['completed', 'failed', 'cancelled'].some(status => event === `run.${status}`
+        || (event === 'run.snapshot' && payload.status === status))) {
+        void reportBrowserTiming(subscription.runId, 'browser.terminal_received');
+      }
       if (event === 'run.snapshot') {
         subscription.snapshot = true;
         handleEvent(`run.${payload.status}`, payload);
@@ -655,10 +697,12 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       if (view === viewVersion) set({ cancelBusy: false });
     }
   }
-  async function send() {
-    if (!state.user || state.busy || state.loggingOut) return;
-    const text = state.prompt.trim(), imageUrl = state.imageUrl.trim();
-    if (!text && !imageUrl && !state.attachments.length) return;
+  async function send(drama) {
+    if (!state.user || state.busy || state.loggingOut || state.threadLoading) return;
+    if (state.studio === 'create' && (!drama || !state.skills.some(skill => skill.id === DRAMA_SKILL))) return;
+    const brief = state.prompt.trim(), imageUrl = state.imageUrl.trim();
+    if (!brief && !imageUrl && !state.attachments.length) return;
+    const text = drama ? dramaPrompt(brief, drama) : brief;
     if (state.attachments.some((item) => item.status !== 'ready')) {
       set({ attachmentError: '请等待附件上传完成，或重试、移除上传失败的附件。' }); return;
     }
@@ -700,15 +744,17 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       body.active_skill_ids = [...state.selectedSkills];
     }
     const view = ++viewVersion;
+    submittedTiming = null;
     set({ runId: '-', streamError: '', modelError: '', cancelError: '', cancelBusy: false });
     finishAssistant(); suppressText = false; progressTools.clear();
     activeUserMessageId = append({ role: 'user', text: [text, imageUrl && `[image] ${imageUrl}`].filter(Boolean).join('\n'),
       artifacts: attachments });
-    clearAttachments();
-    set({ busy: true, status: 'running', prompt: '', imageUrl: '', plan: { ...emptyPlan(), status: 'running' } });
+    if (!drama) clearAttachments();
+    set({ busy: true, status: 'running', prompt: drama ? brief : '', imageUrl: '', plan: { ...emptyPlan(), status: 'running' } });
     controller = new AbortController();
     try {
       let result;
+      const started = performance.now();
       try { result = await request('/_ui/v1/runs', { ...post(body), signal: controller.signal }); }
       catch (error) {
         if (error.name === 'TypeError') throw new Error('无法连接服务，请重新打开对话确认任务是否已提交。', { cause: error });
@@ -716,6 +762,11 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       }
       const accepted = await readJson(result);
       if (view !== viewVersion) return;
+      submittedTiming = { runId: accepted.run_id, started, reported: new Set() };
+      if (drama) {
+        clearAttachments();
+        set({ studio: 'board', prompt: '' });
+      }
       applyRunMeta(accepted);
       set({ messages: state.messages.map((message) => message.id === activeUserMessageId
         ? { ...message, runId: accepted.run_id } : message) });
@@ -775,7 +826,9 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     fileRevision += 1;
     previewRevision += 1;
     summaryRevision += 1;
-    set({ threadId: thread.thread_id, agentRole: thread.agent_role || '', busy: false,
+    const drama = isDramaThread(thread);
+    set({ threadId: thread.thread_id, agentRole: thread.agent_role || '', busy: false, threadLoading: true,
+      ...emptyStudio(), studio: drama ? 'board' : '', selectedSkills: thread.active_skill_ids || (drama ? [DRAMA_SKILL] : []),
       runId: '-', messages: [], plan: emptyPlan(), prompt: '', imageUrl: '', status: 'idle', streamError: '', cancelError: '', cancelBusy: false,
       subtasks: [], subtaskError: '', workspaceFiles: emptyWorkspaceFiles(state.workspaceFiles.open), filePreview: emptyFilePreview(),
       summaryHistory: emptySummaryHistory(state.summaryHistory.open) });
@@ -783,7 +836,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       const data = await json(`/_ui/v1/threads/${encodeURIComponent(thread.thread_id)}/messages?page=1&page_size=100`);
       if (view !== viewVersion) return;
       const messages = historyMessages(data, data.active_run_id);
-      set({ messages, status: data.run_status || 'idle', busy: !!data.active_run_id,
+      set({ messages, threadLoading: false, status: data.run_status || 'idle', busy: !!data.active_run_id,
         runId: data.active_run_id || '-' });
       setPlan(data.todos || [], data.run_status || '');
       if (data.active_run_id) {
@@ -793,7 +846,10 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
         finally { finishObservation(view); }
       }
     } catch (error) {
-      if (view === viewVersion && error.name !== 'AbortError') append({ role: 'error', text: `历史消息加载失败：${errorMessage(error)}` });
+      if (view === viewVersion && error.name !== 'AbortError') {
+        set({ threadLoading: false });
+        append({ role: 'error', text: `历史消息加载失败：${errorMessage(error)}` });
+      }
     }
   }
   function handleAccountError(error) {
@@ -838,14 +894,34 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     getSnapshot: () => state,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     start, login, logout, send, cancelRun, openThread, loadThreads, loadModels, loadAccounts, saveAccount,
+    markFirstTextRendered,
     requestThreadDeletion, closeThreadDeletion, deleteThread,
     addFiles, removeAttachment, retryAttachment: uploadAttachment,
+    loadSkills,
+    readProduction(folder, signal) {
+      if (!state.user || !state.threadId || state.loggingOut) throw cancelled();
+      return readProduction(json, state.threadId, folder, signal);
+    },
+    newDrama() {
+      if (!state.user || state.loggingOut || state.studio === 'create') return;
+      resetConversation();
+      set({ studio: 'create', agentRole: 'director', selectedSkills: [DRAMA_SKILL], settingsOpen: false });
+    },
+    toggleStudio(draft = '') {
+      if (!state.threadId || !state.studio || state.studio === 'create') return;
+      set({ studio: state.studio === 'board' ? 'chat' : 'board',
+        ...(draft ? { prompt: [draft, state.prompt].filter(Boolean).join('\n') } : {}) });
+    },
     refreshSubtasks, loadWorkspaceFiles, setWorkspaceFilesOpen, openWorkspaceFile, closeWorkspaceFile, loadSummaryHistory, setSummaryHistoryOpen,
     newThread() { if (state.user && !state.loggingOut) { resetConversation(); set({ selectedSkills: [] }); } },
     configure(patch) {
       const allowed = ['prompt', 'imageUrl', 'imageOpen', 'settingsOpen'];
+      if (state.studio === 'board') allowed.push('studioFolder', 'studioShot');
       if (state.user && !state.loggingOut && !state.busy) allowed.push('threadId', 'agentRole', 'agentPrompt', 'selectedSkills', 'selectedModel', 'customModel', 'modelBaseUrl', 'modelApiKey', 'thinkingMode', 'thinkingFormat');
       const values = Object.fromEntries(Object.entries(patch).filter(([key]) => allowed.includes(key)));
+      if (state.studio) {
+        for (const key of ['threadId', 'agentRole', 'agentPrompt', 'selectedSkills']) delete values[key];
+      }
       if ('selectedModel' in values && values.selectedModel !== CUSTOM_MODEL && !state.models.some((model) => model.id === values.selectedModel))
         delete values.selectedModel;
       for (const key of ['customModel', 'modelBaseUrl', 'modelApiKey'])

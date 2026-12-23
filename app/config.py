@@ -44,6 +44,14 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _ratio_env(name: str, default: float) -> float:
+    try:
+        value = float(getenv(name, ""))
+    except ValueError:
+        return default
+    return value if 0 <= value < 1 else default
+
+
 def _bool_env(name: str, default: bool) -> bool:
     value = getenv(name)
     if value is None:
@@ -138,6 +146,11 @@ class Settings:
     sandbox_user: str = getenv("SANDBOX_USER", "user")
     sandbox_artifact_prefix: str = getenv("SANDBOX_ARTIFACT_PREFIX", "sandbox-artifacts")
     max_tool_calls: int = _int_env("MAX_TOOL_CALLS", 10)
+    run_max_duration_seconds = _int_env("RUN_MAX_DURATION_SECONDS", 3600)
+    task_max_revision_rounds = max(0, _int_env("TASK_MAX_REVISION_ROUNDS", 2))
+    tool_repeat_warning_threshold = max(1, _int_env("TOOL_REPEAT_WARNING_THRESHOLD", 3))
+    tool_repeat_block_threshold = max(1, _int_env("TOOL_REPEAT_BLOCK_THRESHOLD", 5))
+    run_finalize_reserve_ratio = _ratio_env("RUN_FINALIZE_RESERVE_RATIO", 0.15)
     subagent_max_tool_calls: int | None = (
         _int_env("SUBAGENT_MAX_TOOL_CALLS", max_tool_calls) if getenv("SUBAGENT_MAX_TOOL_CALLS") else None
     )

@@ -33,12 +33,12 @@ def api(monkeypatch):
     async def history(self, user_id, thread_id, page, page_size):
         state.calls.append(("messages", user_id, thread_id))
         return {"user_id": user_id, "thread_id": thread_id, "page": page, "page_size": page_size,
-                "total_pages": 0, "total_messages": 0, "has_more": False, "messages": []}
+                "total_pages": 0, "total_messages": 0, "has_more": False, "messages": getattr(state, "messages", [])}
 
     async def json_run(self, request):
         state.calls.append(("run", request.user_id))
         return {"run_id": "run_external", "user_id": request.user_id, "thread_id": state.thread_id,
-                "status": "completed", "message": "ok"}
+                "status": "completed", "message": "ok", "artifacts": getattr(state, "artifacts", [])}
 
     async def accepted(service, request):
         state.calls.append(("background", request.user_id))
@@ -53,8 +53,7 @@ def api(monkeypatch):
                         {"run_id": run, "user_id": user, "status": "completed"}
                         if user == state.user_id and run == "run_external" else None)
 
-    async def subscribe(user, run, after, *, transform=None):
-        state.event_transform = transform
+    async def subscribe(user, run, after):
         state.calls.append(("events", user, run, after))
         yield 'event: run.snapshot\ndata: {"status":"completed"}\n\n'
 
@@ -88,31 +87,32 @@ def test_public_queries_ignore_invalid_cookie_and_authorization(api):
                               headers={**headers, "Last-Event-ID": "5"})
     assert response.status_code == 200 and "run.snapshot" in response.text
     assert api.calls[-1] == ("events", api.user_id, "run_external", 5)
-    assert api.event_transform.keywords == {'user_id': api.user_id}
     assert api.client.get("/v1/runs/run_external", params={"user_id": "other"}).status_code == 404
     assert api.client.get("/v1/runs/run_external/events", params={**params, "after": -1}).status_code == 422
 
 
-def test_public_json_history_and_subtasks_resolve_artifact_links(api, monkeypatch):
-    calls = []
+def test_public_json_history_and_subtasks_preserve_artifact_links(api, monkeypatch):
+    from app.sandbox.delivery import artifact_url
 
-    def resolve(value, *, user_id):
-        calls.append(user_id)
-        if hasattr(value, 'model_dump'):
-            value = value.model_dump()
-        return {**value, 'message': 'resolved'} if 'status' in value else value
-
-    monkeypatch.setattr(public, 'public_artifact_links', resolve)
-    monkeypatch.setattr(public.subagent_store, 'list', lambda *args: [])
+    url = artifact_url(SimpleNamespace(cos_secret_key="test"), vars(api), bucket="bucket",
+                       region="region", key="report.pdf", name="报告.pdf", mime_type="application/pdf",
+                       size=20, etag="version")
+    artifact = {"artifact_id": "report", "type": "file", "metadata": {"url": url, "expires_at": None}}
+    api.artifacts = [artifact]
+    api.messages = [{"message_id": "msg", "run_id": "run", "sequence": 1, "assistant": {"content": [artifact]}}]
+    monkeypatch.setattr(public.subagent_store, "list", lambda *args: [{"artifacts": api.artifacts}])
     response = api.client.post('/v1/runs', json={'user_id': api.user_id, 'stream': False, 'agent_role': 'general_assistant',
         'content': [{'type': 'text', 'text': 'hello'}]})
     assert response.status_code == 200
-    assert response.json()['message'] == 'resolved'
+    assert response.json()['artifacts'] == [artifact]
     assert response.headers['cache-control'] == 'no-store'
     for suffix in ('messages', 'subtasks'):
         response = api.client.get(f'/v1/threads/{api.thread_id}/{suffix}', params={'user_id': api.user_id})
         assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
-    assert calls == [api.user_id] * 3
+        if suffix == 'messages':
+            assert response.json()['messages'][0]['assistant']['content'] == [artifact]
+        else:
+            assert response.json()['tasks'][0]['artifacts'] == [artifact]
 
 
 def test_public_workspace_summary_and_subtasks_use_external_business_id(api, monkeypatch):

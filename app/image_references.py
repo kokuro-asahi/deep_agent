@@ -77,8 +77,7 @@ def _artifact_source(settings, value):
 
 
 def _read_workspace(settings, path, *, max_bytes=MAX_IMAGE_BYTES, label="参考图"):
-    from langgraph.config import get_config
-    from app.sandbox.backend import execution_scope, selected_skills_backend
+    from app.sandbox.backend import execution_scope
     from app.runtime import runtime
 
     # Child tasks lack the main agent's sandbox_scope; they must not gain
@@ -90,11 +89,9 @@ def _read_workspace(settings, path, *, max_bytes=MAX_IMAGE_BYTES, label="参考�
     manager = runtime.get_sandbox_manager()
     if manager is None:
         raise ImageGenerationError("参考图读取需要启用当前会话沙箱")
-    active_skills = get_config().get("configurable", {}).get("subagent_scope", {}).get("active_skill_ids", [])
-    _, skill_files = selected_skills_backend(settings, tuple(active_skills))
     try:
         data = None
-        with manager.operation(scope, skill_files) as sandbox:
+        with manager.operation(scope, ()) as sandbox:
             program = ("import pathlib; p=pathlib.Path(" + repr(path) + "); "
                        f"assert p.resolve()==p and p.is_file() and p.stat().st_size<={max_bytes}")
             result = manager.provider.run(sandbox, "python3 -c " + shlex.quote(program), timeout=30)

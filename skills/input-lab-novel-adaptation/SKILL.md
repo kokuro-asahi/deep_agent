@@ -1,11 +1,16 @@
 ---
 name: input-lab-novel-adaptation
-description: 对小说或网文进行影视改编分析、IP评估与赛道分型对标打分，使用独立评审和撰写子任务，交付十板块的中文 Markdown 与 Word 分析报告。
+description: 面向小说或网文的影视化立项评估，按赛道分型、同类作品对标和 IP 潜力打分，交付十板块中文 Markdown 与 Word 报告。
 metadata:
+  requires: sandbox_enabled
   display_name: 小说影视化分析报告
 ---
 
 # 小说影视化评估报告
+
+若需求以全书逐章拆解、名场面清单、分集开发及五章 PDF 为主，优先匹配小说改编开发助手。两种技能同时启用且目标不明时，先确认用户需要立项评估、开发方案还是两者。
+
+每个项目在 `/workspace/input-lab-novel-adaptation/<项目ID>/` 下独立保存材料和报告。新项目分配唯一目录，续做先核对原著与版本。下文和运行环境示例中的 `project-001` 均替换为本次实际项目 ID。
 
 对小说/网文进行全维度拆解，生成结构化影视改编分析报告（.md + .docx）。
 
@@ -70,21 +75,22 @@ metadata:
 
 > 板块顺序固定为上述 1→10，不要随意调整。第十板块需通过网络搜索收集作者已影视化作品的播出信息，以表格形式呈现。
 
-先用系统 `task(description, subagent_type="reviewer")` 对 Step 1–3 的原文素材、公开数据和
+子任务可用时，先用系统 `task(description, subagent_type="reviewer")` 对 Step 1–3 的原文素材、公开数据和
 赛道分型结论独立诊断，再用 `task(description, subagent_type="writer")` 撰写完整报告。
-旧宿主的 `screenwriting-evaluator` 和 `screenwriter` 不是本系统可调用的子 Agent 类型。
 每次任务通过结构化 `description` 的 `inputs` 明确传入 `/workspace/` 下的材料路径，
 `outputs` 列明相对交付路径和验收标准；具体模板见[运行环境](references/environment.md#子任务交接)。
 子 Agent 在自己的 `/workspace/subtasks/<task_id>/` 保存结果并返回摘要和 `files`。
 主 Agent 逐份读取真实文件，将独立诊断传给撰写任务，最后核对十板块内容和顺序；
 不能仅凭子任务摘要生成正式报告。子 Agent 不执行 Shell 或发布文件。
 
+若缺少 `task`、对应角色不可用或子任务失败，主 Agent 复用已核验的成果，自行完成缺失步骤。先按赛道评分逐项记录证据、反例和材料缺口，再撰写并复核十板块。交付时说明哪些步骤由主 Agent 完成，不能将自审称为独立评审。用户明确要求独立评审而该步骤无法完成时，只交付标明待独立评审的草稿。
+
 ### Step 5：输出 Word 文件
 
-1. 将核对完成的报告保存为 `/workspace/novel-adaptation/评估报告/报告.md`，主 Agent 在沙箱运行：
+1. 将核对完成的报告保存为 `/workspace/input-lab-novel-adaptation/project-001/评估报告/报告.md`，主 Agent 在沙箱运行：
 
 ```bash
-python3 -X utf8 /skills/input-lab-novel-adaptation/scripts/render_report.py /workspace/novel-adaptation/评估报告/报告.md /workspace/novel-adaptation/评估报告/报告.docx
+python3 -X utf8 /skills/input-lab-novel-adaptation/scripts/render_report.py /workspace/input-lab-novel-adaptation/project-001/评估报告/报告.md /workspace/input-lab-novel-adaptation/project-001/评估报告/报告.docx
 ```
 
 2. 生成器使用 `python-docx` 和 Markdown 解析器，无需 pandoc，并自动调用随包的
@@ -115,7 +121,7 @@ python3 -X utf8 /skills/input-lab-novel-adaptation/scripts/render_report.py /wor
 - 世界观设定必须包含全部 6 个子板块，不可省略
 - 作品数据信息表格中，找不到的数据标"暂无"，不可编造
 - **赛道分型打分必须**：① 以小说前 3-5 章主线为判断窗口；② 逐条核对所选分型的反面定义并写明排除理由；③ 五维打分每维附理由并引用 `赛道分型定义.md` 中的具体代表案例；④ 综合结论给出强推/可推/谨慎/不建议的明确判断
-- **生成后必须核查板块顺序**：writer 输出后逐板块核对是否为 10 板块且顺序正确，发现遗漏或顺序错乱时修正 .md
+- **生成后必须核查板块顺序**：初稿完成后逐板块核对是否为 10 板块且顺序正确，发现遗漏或顺序错乱时修正 .md
 - **docx 格式后处理不可省略**：生成器自动执行 `format_docx.py`：① 宋体五号字体；② 标题加粗；③ 所有段落（含标题）统一首行缩进2字符，不分级；④ 消除列表的 `numPr` 分级缩进（保留编号文本）；⑤ 表格实线边框（single, sz=4, color=auto）；⑥ 表格内不缩进
 
 ## 资源

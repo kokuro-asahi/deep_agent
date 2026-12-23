@@ -19,12 +19,15 @@ def to_model_message(role: str, content: list[dict[str, Any]]) -> dict[str, Any]
             if parsed and parsed.get("status") == "ready":
                 descriptor = {key: parsed[key] for key in (
                     "format", "markdown_paths", "json_paths", "resource_dir", "total_pages", "success_pages",
-                    "failed_pages", "failed_page_count", "block_count", "warnings")
+                    "failed_pages", "failed_page_count", "block_count", "sheet_count", "cell_count", "warnings")
                     if key in parsed}
                 is_word = parsed.get("format") in {"doc", "docx"}
                 description = ("已由程序提取 Word 正文和表格文字，结构及内容块编号可查 JSON。"
                     "Word 结果不提供可靠页码，请按内容块引用，不要猜测页码。" if is_word else
                     "已由程序提取 PDF 文字层，各页文字和从 1 开始的原始 PDF 页码可查 JSON。")
+                if parsed.get("format") in {"xlsx", "xls"}:
+                    description = ("已提取 Excel 工作表及非空单元格，按工作表名和单元格坐标引用。"
+                                   "计算前请核对 JSON 数据与公式说明，不要将公式文本当作数值。")
                 blocks.append({"type": "text", "text": "用户上传文档：" + block.get("file_name", "")
                     + "\n" + description + "使用文件工具或 execute 按需搜索、分段读取 Markdown 正文。"
                     "仅提取文字，不包含图片、图表视觉内容，不保证复杂排版还原；"

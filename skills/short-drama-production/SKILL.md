@@ -2,6 +2,7 @@
 name: short-drama-production
 description: 将短剧剧本按锁定人设制作成场景与镜头参考图，用默认多模态 LLM 独立审核并改图复审，通过后按配置并发生成 MiniMax-H3 参考音视频，再在具备 FFmpeg 时剪辑成片。用于实际短剧制作、镜头重做和断点续做；准确对白及配乐使用已有音频。
 metadata:
+  requires: sandbox_enabled, image_generation_enabled, video_generation_enabled
   display_name: 短剧制作（I2V）
 ---
 
@@ -40,6 +41,19 @@ metadata:
 - 每次生成尝试的唯一 `request_key`（如 `EP01-S001-v1`）、真实 `task_id`、
   状态、结果路径、实际媒体信息、问题及采用版本；
 - 已交付范围、尚未完成的镜头和阻塞原因。
+
+网页分镜工作台直接读取此记录。新项目在首次拆镜后立即写入 UTF-8 的
+`production.json`，仅做文字分镜时也要保存。根对象用 `title`、`aspect_ratio`、
+`shots`（按播放顺序排列的数组），成片核查完成后填 `final_video_path`。
+镜头的展示字段如下，保留前述制作和恢复信息，详细报告过长时另存文件并引用路径。
+
+- `id`、`scene`、`title`、`description`、`camera`、`duration_seconds`、`dialogue`。
+- `reference_image`（锁定参考）、`candidate_images`（路径数组）、`approved_image`、
+  `review_note`（简短结论或阻塞原因）、`video_path`（已下载的采用版本）。
+  所有媒体路径使用真实的 `/workspace/` 绝对路径，尚无结果时留空。
+- `status` 随实际进度更新，使用 planned、generating_image、reviewing、rejected、
+  approved、queued、processing、unknown、failed、downloaded、blocked。
+  未提交时不用 queued，未下载时不用 downloaded。等待用户决定时保留当前状态。
 
 每完成一个可恢复节点就保存。续做先读取记录，再用 `get_video_status()` 核对
 当前会话的已有任务。记录与工具状态有冲突时核查真实任务，不凭记忆重提。

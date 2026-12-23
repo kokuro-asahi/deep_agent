@@ -14,10 +14,19 @@ from app.sandbox.delivery import mounted_object_key, mounted_storage
 PARSER_VERSION = "pdf-text-v1"
 EXTRACTOR = Path(__file__).parent / "sandbox" / "pdf_text.py"
 WORD_EXTRACTOR = EXTRACTOR.with_name("word_text.py")
-PARSER_VERSIONS = {"pdf": PARSER_VERSION, "docx": "word-text-v1", "doc": "word-doc-text-v1"}
-DOCUMENT_MIMES = {"application/pdf": "pdf", "application/msword": "doc",
+EXCEL_EXTRACTOR = EXTRACTOR.with_name("excel_text.py")
+EXCEL_TYPES = {"xlsx", "xls"}
+PARSER_VERSIONS = {"xlsx": "xlsx-text-v1", "xls": "xls-text-v1",
+                   "pdf": PARSER_VERSION, "docx": "word-text-v1", "doc": "word-doc-text-v1"}
+DOCUMENT_MIMES = {
+    "application/vnd.ms-excel": "xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/pdf": "pdf", "application/msword": "doc",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx"}
 EXTRACTION_ERRORS = {
+    "excel_missing": "沙箱缺少 Excel 解析组件，请安装 sandbox/requirements.txt 中的依赖",
+    "invalid_excel": "Excel 无法读取，请检查格式、文件损坏或加密情况",
+    "empty_excel": "Excel 工作簿没有可提取的单元格内容",
     "dependency_missing": "沙箱缺少 pypdf，请使用预装 pypdf 的沙箱模板",
     "encrypted": "暂不支持加密 PDF，请解密后重新上传文字版 PDF",
     "no_text": "文档没有可提取的文字，请上传包含文字的 Word 或文字版 PDF；当前不支持纯图片扫描件",
@@ -111,9 +120,13 @@ def _parse_one(settings, manager, scope, block, skill_files):
     # Only trusted code, an owned path and limits cross the sandbox boundary.
     # Normal extraction returns metadata only, never body text to the API worker.
     extractor = EXTRACTOR if kind == "pdf" else WORD_EXTRACTOR
+    if kind in EXCEL_TYPES:
+        extractor = EXCEL_EXTRACTOR
     output_names = ("document.md", "pages.json" if kind == "pdf" else "structure.json")
     args = [source, root, sha, getattr(settings, "attachment_max_bytes", 50 * 1024 * 1024)]
-    if kind != "pdf":
+    if kind in EXCEL_TYPES:
+        args.append(kind)
+    elif kind != "pdf":
         args += [kind, getattr(settings, "document_parsing_office_command", "libreoffice")]
     command = "python3 -c " + shlex.quote(extractor.read_text(encoding="utf-8"))
     command += " " + " ".join(shlex.quote(str(arg)) for arg in args)
@@ -142,7 +155,7 @@ def _parse_one(settings, manager, scope, block, skill_files):
     parsed = dict(status="ready", parser=version, format=kind,
                   markdown_paths=[root + "/document.md"], json_paths=[root + "/" + output_names[1]], resource_dir=root)
     parsed.update({key: output[key] for key in (
-        "total_pages", "success_pages", "failed_pages", "failed_page_count", "block_count", "warnings") if key in output})
+        "total_pages", "success_pages", "failed_pages", "failed_page_count", "block_count", "sheet_count", "cell_count", "warnings") if key in output})
     cache = dict(status="ready", files=files, parsed=parsed)
     client.put_object(Bucket=bucket, Key=cache_key, Body=json.dumps(cache, ensure_ascii=False).encode(),
                       ACL="private", ContentType="application/json")

@@ -1,6 +1,8 @@
 ---
 name: ppt-generation
 description: 根据用户需求制作可编辑的 PowerPoint 演示文稿，支持文字要点、图文排版和演讲者备注，生成并交付可下载的 .pptx 文件。适用于产品介绍、工作汇报、方案展示等 PPT 制作请求。
+metadata:
+  requires: sandbox_enabled, ppt_generation_enabled
 ---
 
 # PPT 生成

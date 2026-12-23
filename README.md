@@ -97,6 +97,25 @@ npm run build
 运行后端时无需 Node.js。Docker 使用多阶段构建自动安装和编译前端。
 不要直接修改 `app/static/` 中的生成文件；更新 `frontend/src/` 后重新构建。
 
+### 桌面短剧工作台
+
+从左侧「短剧创作」进入，填写故事创意或上传剧本，选择画幅、风格、目标时长和声音方案。
+新项目固定使用导演角色和 `short-drama-production` 技能，默认仅制作文字分镜。
+选择「分镜图」或「整集视频」会向导演助手明确请求对应媒体制作，可能消耗生成额度。
+会话列表通过 `active_skill_ids` 识别已有短剧，更新后需要重启后端，无需数据库迁移。
+
+分镜工作台需要启用 DeepAgents 和沙箱工作区。它通过当前会话的文件接口读取
+`/workspace/short-drama/<项目名>/production.json`，支持切换项目目录，字段见
+[短剧制作技能](skills/short-drama-production/SKILL.md)。单个记录应控制在文本预览上限 256 KB 以内。
+缺失或格式不兼容的旧记录可通过「起草整理请求」让导演助手补齐。
+「剧本」「角色与场景」「分镜表」分别预览已保存的 script.md、bible.md、shots.md。
+
+执行期间每 8 秒读取制作记录，结束时再刷新一次。片段进度以已保存的采用版本为准，
+与对话任务是否结束分开显示。「刷新分镜」仅读取文件，如需查询外部视频任务，点击
+「起草进度查询」并在导演对话中发送。单镜讨论、后续分镜图与视频请求同样先生成草稿。
+
+### 对话和文件
+
 对话正文与执行详情分别展示。顶部摘要条显示当前步骤和完成数量，右侧执行栏按
 “执行计划 / 子 Agent / 工具记录”分类，并可随时收起。桌面执行栏支持拖动左侧
 分隔线调宽，双击恢复默认宽度，浏览器会记住宽度偏好。收起后右侧保留拖柄，向左
@@ -107,10 +126,11 @@ npm run build
 
 右上角“工作区”的文件栏也可独立拖动左侧边界调宽，并记住自己的宽度。收起后可从
 右上角边缘拖柄拉开，双击复位。点击文件可直接预览 Markdown、文本/代码、图片、MP4 和
-PDF；Markdown 可切换阅读和源码视图。Office 等其他格式提供下载；目录中已有同名
-PDF 时可打开该 PDF。文本仅读取前 256 KB，图片和 PDF 预览上限为 50 MB。
+PDF、DOCX、XLSX 和 XLS；Markdown 可切换阅读和源码视图。DOCX 在浏览器内转换，保留标题、列表、表格及常见内嵌图片，
+分页及复杂排版请下载原文件查看。Excel 在浏览器中按需解析，可切换工作表，不重算公式。最多预览前 30 张工作表，每表前 200 行、50 列，长文本可能截断。DOC、PPT 等其他格式提供下载；目录中已有同名
+PDF 时可打开该 PDF。文本仅读取前 256 KB，图片、PDF、Excel 和 DOCX 预览上限为 50 MB，DOCX 和 XLSX 展开后上限为 100 MB。
 `GET /v1/threads/{thread_id}/files/preview?user_id=...&path=...` 返回预览信息，
-`GET /v1/threads/{thread_id}/files/content?user_id=...&path=...` 读取图片/PDF，MP4 返回私有 COS 内联播放签名，支持浏览器 Range 播放；增加 `download=true`
+`GET /v1/threads/{thread_id}/files/content?user_id=...&path=...` 读取图片/PDF/DOCX/Excel，MP4 返回私有 COS 内联播放签名，支持浏览器 Range 播放；增加 `download=true`
 可下载原文件。对外接口按业务 user_id、会话及工作区路径定位数据，直接读取已保存的存储对象，
 不会启动沙箱。修改后端后需重启服务（开发模式 `--reload` 会自动加载）。
 
@@ -382,8 +402,8 @@ python scripts/check_video_flow.py --kind s2v --audio /path/to/speech.wav --outp
 支持 16:9 版式、四种主题、文字要点、图片和演讲者备注，每份 1–50 页。
 前端按 `artifact.created` / `artifacts` 展示文件，直接使用 `metadata.url` 下载、
 `metadata.preview_url` 预览。`preview_status` 为 `ready` 时可预览；转换失败仍保留 PPTX。
-公开 `/v1` 接口返回有效期一小时的 COS 签名直链，`metadata.expires_at` 为过期时间；
-重新查询消息历史或重放 SSE 会刷新地址。内置网页继续使用同源文件接口。
+公开接口返回持久路径 `/v1/artifacts/sandbox/{token}/{file_name}`，跨域时按 API 服务地址解析。
+下载时跟随 307 跳转，保存原始路径即可，无需刷新。PDF 预览直接返回文件内容。
 直接交付的 PDF（不超过 50 MiB）也会自动返回 PDF 预览信息，并可在对话文件卡片中展开。
 历史 PDF 交付链接可追加 `?preview=true` 获取内嵌 PDF 响应；原下载链接保持下载行为。
 配置见 [技能环境说明](skills/ppt-generation/references/environment.md)。
@@ -412,6 +432,17 @@ python scripts/check_video_flow.py --kind s2v --audio /path/to/speech.wav --outp
 子任务工具预算默认继承 `MAX_TOOL_CALLS`，可用 `SUBAGENT_MAX_TOOL_CALLS` 单独设置，0 表示不限额。
 预算在工具执行前检查，每轮提示剩余额度；用尽后关闭工具并保留纯文本交接机会。
 每次工具请求和结果记录到 `agent_event_logs` 的 `subagent.tool.call` 事件，可按 `task_id` 排查重复操作或失败重试。
+
+在“执行详情 → 子 Agent”展开任务可查看运行监控。任务列表接口的可选 `monitor` 字段保存最新快照，
+包括执行阶段、请求次数、模型请求起止时间、首个和最近输出片段时间、片段数、待返回工具和调用预算。
+时间戳以 Unix 毫秒计。运行时按变化每秒最多写入一次，结束时随状态保存最后快照。监控不保存模型正文或工具参数。
+启动时自动为 `agent_subtasks` 增加 `monitor` 列。旧任务只有原有统计，无法回填历史片段。
+
+模型请求期间，连续 30 秒没有可见输出片段会显示提示，不影响执行超时或重试策略。
+进程心跳反映工作进程的租约是否有效，无法单独证明模型正在生成。流式片段可能包含工具参数增量，
+片段数与 token 数没有固定对应关系。已结算输出采用已完成消息上报的用量，上次请求均速按上次完成请求的输出 token 数除以请求总耗时计算（含等待首个片段的时间）。
+重试次数仅统计框架回调报告的重试，底层 SDK 内部重试可能不可见。
+
 详细设计、官方依据和运行边界见 [子 agent 设计](docs/architecture/subagents.md)。
 
 ```dotenv
@@ -422,7 +453,9 @@ SUBAGENT_TIMEOUT_SECONDS=600
 ```
 
 并行数按 API 工作进程计算；待处理配额按业务 user_id 计算，包含排队、执行和取消中的任务。
-每个子任务也受 `MAX_TOOL_CALLS` 约束。启动时自动创建任务表，无需安装新依赖。
+主任务和子任务按 `run_id` 汇总用量。启动时自动为 `agent_runs` 增加 `budget_tools`、`budget_tokens` 两列。整轮执行时间默认 3600 秒，由 `RUN_MAX_DURATION_SECONDS` 控制，非正数关闭时间限制。整轮工具调用总数和模型上报的 token 用量仅用于统计。派发 task 计入主任务额度，子任务内部的工具调用计入各自额度。时间在调用边界检查，在途请求和最后的文字交接可能超过阈值。
+
+主任务工具额度或整轮时间剩余 15% 时进入收尾（`RUN_FINALIZE_RESERVE_RATIO`），仅保留读取、保存、合并和发布等工具。连续相同调用返回相同结果默认 3 次提醒、5 次停止，连续相同错误 3 次停止，视频状态与子任务列表轮询除外。重复时已有文件可再用最多 5 次工具收尾。耗尽后仅允许文字交接。相同文件任务复用本轮已有结果，结构化文件任务以子角色、输出 ID 和路径识别单元，初次派发后默认可返工 2 轮（`TASK_MAX_REVISION_ROUNDS`）。
 排队任务在重启后继续调度；执行中任务若进程退出或失去租约会标记失败，不自动重放，
 以免重复产生外部操作。主 agent 自动等待本次分派的任务结束并读取结果，再继续生成回答。
 等待期间 SSE 每 15 秒发送心跳，页面持续更新子任务进度。
@@ -518,7 +551,7 @@ description: What this skill does and when the agent should use it.
 
 ## 前端 COS 附件导入
 
-内置网页支持将文件或图片拖到输入框，以及粘贴截图；输入框工具区仅保留发送按钮。
+内置网页支持从输入框工具区选择附件、拖入文件或图片，以及粘贴截图。
 添加后先显示待发送附件和上传状态，上传失败可重试或移除，全部上传成功后可单独发送附件或附加文字。
 单条消息最多八个附件，普通文件最多 50 MiB，PNG/JPEG/WebP 图片最多 10 MiB。
 切换对话、退出登录会清理待发送附件；发送后文件卡片会更新为本会话自己的访问地址。
@@ -575,9 +608,9 @@ description: What this skill does and when the agent should use it.
 会话历史仅保存我们自己的文件路径和携带业务 user_id 的稳定访问链接，不保存源签名或图片 Base64。
 图片原件留在沙箱，同时以内联图片内容交给模型，视觉能力取决于配置模型。
 
-### Word / PDF 程序预解析
+### Word / PDF / Excel 程序预解析
 
-默认启用 `DOCUMENT_PARSING_ENABLED=true`。发送 Word 或 PDF 附件后，后台 Run 会先导入附件，
+默认启用 `DOCUMENT_PARSING_ENABLED=true`。发送 Word、PDF 或 Excel 附件后，后台 Run 会先导入附件，
 再由后端强制运行沙箱解析程序，完成并保存结果后才调用模型。
 这一步不是由模型选择的工具调用，不会让模型自行判断文件格式、编写解析代码或重试解析。
 模型仍可使用读取、搜索工具按需查看已提取的正文，这与程序解析是不同阶段。
@@ -591,11 +624,17 @@ description: What this skill does and when the agent should use it.
 - **旧版 Word `.doc`**：先在沙箱的独立 LibreOffice 配置目录中转换为 DOCX，然后使用同一提取流程。
   镜像需要安装 `libreoffice-writer`，只有 Impress 的镜像不保证支持 DOC；缺少组件或转换失败时明确报错，
   不回退到模型自行解析。DOCX 不需要 LibreOffice，也不会先转成 PDF。
+- **Excel `.xlsx` / `.xls`** 使用 `app/sandbox/excel_text.py` 提取全部工作表（包括隐藏表和隐藏行列）。
+  Markdown 按表分节，每行记录非空单元格坐标和值。`structure.json` 中的 `sheets` 按工作表顺序保存
+  `name`、`state` 和 `cells`，例如 `{"A1":"金额","C3":0}`。不保留显示格式，不执行宏或重算公式。
+  XLSX 保留普通公式文本，XLS 读取已保存的值，可能过期或缺失。每个工作簿最多 50 万个非空单元格。
+  部署前请在沙箱镜像中运行 `python3 -m pip install -r sandbox/requirements.txt`，更新模板后使用新沙箱。
+  本地运行 Excel 测试还需要 `xlwt` 生成旧版样例。
 
 沙箱依赖清单见 `sandbox/requirements.txt`。PDF 需要预装 `pypdf`，运行时不自动联网安装。
 `DOCUMENT_PARSING_TIMEOUT_SECONDS` 默认 120 秒，`DOCUMENT_PARSING_OFFICE_COMMAND` 默认 `libreoffice`。
 旧配置 `PDF_PARSING_ENABLED` / `PDF_PARSING_TIMEOUT_SECONDS` 保留为未配置新变量时的默认值；
-新变量同时控制 Word 和 PDF。宿主服务器不加载文档解析库，不执行文字识别，也不调用外部文档解析服务。
+新变量同时控制 Word、PDF 和 Excel。宿主服务器不加载文档解析库，不执行文字识别，也不调用外部文档解析服务。
 当前文字提取上限为 32 MiB，PDF 最多 5000 页；DOCX 解压大小、XML 大小和条目数也有限制。
 Python 解析进程地址空间限制为 1 GiB；LibreOffice 子进程使用沙箱自身资源限制。
 
@@ -608,7 +647,7 @@ Python 解析进程地址空间限制为 1 GiB；LibreOffice 子进程使用沙�
 PDF 的 `pages.json` 保存逐页文字和页码，Word 的 `structure.json` 保存段落、表格与内容块编号。
 模型只收到结果路径和元信息，不会将全文自动塞入上下文，也不自动建立向量索引。
 结果经沙箱同步和私有 COS 校验后才标记完成；PDF 缓存元数据位于 `pdf-text-cache/`，
-Word 缓存元数据位于 `document-text-cache/`，均按用户、会话、文件哈希和解析器版本隔离。
+Word 和 Excel 缓存元数据位于 `document-text-cache/`，均按用户、会话、文件哈希和解析器版本隔离。
 原始文件保留用于核对和下载。
 
 实际联调：
@@ -706,6 +745,34 @@ Agent execution events are recorded in `agent_event_logs`, keyed by the same
 `request_id` and run identifiers. These rows track database stages, model calls,
 tool calls, retry attempts, durations, summaries, and error payloads.
 
+### 按运行查看耗时
+
+用 `run_id` 关联整轮记录。后端计时事件把毫秒耗时写入 `agent_event_logs.duration_ms`，把 UTC 开始和结束时间写入
+`input_summary.started_at` 和 `input_summary.ended_at`。`created_at` 是写入日志的时间，
+模型、工具和计划事件在本段执行退出时批量写入。新计时字段只记录时间、状态和关联标识。
+
+| 要看的时间 | PostgreSQL 位置与口径 |
+| --- | --- |
+| 接口受理 | `api_request_logs.duration_ms`，筛选该轮的 `POST /v1/runs` 或 `POST /_ui/v1/runs`。流式提交返回 `202`，同步提交包含整轮执行。 |
+| 整轮持久状态 | `agent_runs.created_at`、`completed_at`、`status`。两时间之差从创建运行记录算到写入终态，适合包含失败和取消的统计。 |
+| 后台调度与首段正文 | `agent_event_logs` 的 `run.background_wait`、`run.execution`、`run.first_text`。分别计后台任务调度等待、执行时间、流式执行开始到后端产出首段非空正文。 |
+| 附件、图片、前置检查、收尾 | `attachments.import`、`attachments.parse`、`images.preflight`、`model_guard.check`、`sandbox.sync`。结果落库沿用 `save_trace_messages`、`save_assistant_message`、`complete_run` 等现有 DB 事件。 |
+| 每次模型调用 | `model.call`。在 `input_summary` 读 `model_call_id`、`agent`、子任务的 `task_id`。在 `output_summary` 读 `first_chunk_ms`、`retry_count`、`retry_wait_ms`。首片段可来自正文、思考或工具请求，无有效流式片段时没有首片段值。重试统计取框架上报的重试。 |
+| 每次工具执行 | `tool.execution`。在 `input_summary` 读 `tool_call_id`、`tool_name` 及所属 Agent。父 Agent 的 `task` 工具耗时包含等待该子任务返回的时间，并行工具的耗时会重叠。博查搜索的计划退避时间仍从 `retry` 事件的 `input_summary.next_delay_seconds` 读取。 |
+| 视频执行 | 按 `tool_name` 查看提交、状态查询或等待、下载三类工具耗时。拿到视频任务标识时可按 `output_summary.video_task_id` 跨轮关联。供应商返回的 `elapsed_seconds`、`inference_time_s` 保存在 `agent_video_jobs.details`。 |
+| 子任务排队与执行 | `agent_subtasks` 按 `parent_run_id` 查找。排队是 `started_at - created_at`，执行是 `completed_at - started_at`。旧任务或从未开始的任务，`started_at` 为空。 |
+| 流式执行计划 | `plan.step` 记录已经进入「执行中」的待办。用 `input_summary.step_id` 识别该次执行，`position` 是开始时的计划位置。按模型上报的状态变化计时，步骤被改写或删除时会记录为 `replanned`。 |
+| 网页首段正文与终态 | `browser.first_text_rendered`、`browser.terminal_received` 的 `duration_ms` 从该网页发起 POST 算起，分别到 React 提交正文到 DOM、网页收到 SSE 终态或终态快照。每轮每项最多入库一条。刷新后恢复旧运行时没有本次提交的浏览器起点。 |
+
+```sql
+SELECT event_name, status, duration_ms, input_summary, output_summary
+FROM agent_event_logs
+WHERE run_id = 'run_...'
+ORDER BY COALESCE((input_summary->>'started_at')::timestamptz, created_at), id
+```
+
+后端启动时会补齐子任务开始时间字段和浏览器计时的去重索引。
+
 ## Error Codes
 
 HTTP error responses use this shape:
@@ -721,7 +788,8 @@ HTTP error responses use this shape:
 ```
 
 Background execution failures are sent on `GET /v1/runs/{run_id}/events` as `run.failed` SSE events with the
-same `error` object.
+same `error` object and a `usage` object containing the model token counts reported before the failure.
+The counts are also available from `GET /v1/runs/{run_id}` and in failed non-streaming responses.
 
 | Interface | HTTP status / event | Error code | Retryable | Meaning |
 | --- | --- | --- | --- | --- |
