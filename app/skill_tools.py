@@ -26,12 +26,12 @@ class SkillContext:
     settings: Settings
     definition: SkillDefinition
 
-    def render(self, directory, payload, *, bundle=False, renderer="render_report.py",
+    def render(self, directory, payload, *, report_name=None, bundle=False, renderer="render_report.py",
                arguments=("{input}", "{output}")):
         from app.structured_files import render_structured_file
 
         return render_structured_file(self.definition.id, directory, payload,
-                                      bundle=bundle, renderer=renderer, arguments=arguments)
+                                      report_name=report_name, bundle=bundle, renderer=renderer, arguments=arguments)
 
 
 class SkillToolRegistry:

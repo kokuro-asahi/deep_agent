@@ -97,14 +97,30 @@ class SandboxManager:
             raise
 
     @contextmanager
-    def operation(self, scope, skill_files=()):
+    def operation(self, scope, skill_files=(), *, path=None, write=True):
         guard = get_run_guard(scope)
-        # Only one process can own a Session Run. This reentrant lock also
-        # serializes parallel tool calls, including multi-call read/edit/write.
-        with guard.operations:
+        with guard.operations.hold(limit=self.settings.sandbox_max_concurrency, path=path, write=write) as nested:
+            if guard.operations.finished:
+                raise AppError(ErrorCode.SANDBOX_UNAVAILABLE, "本次沙箱执行已结束")
+            if nested:
+                yield guard.handle
+                return
             try:
-                yield self._ensure(guard, skill_files)
-                guard.check()
+                # Pin the instance until all overlapping operations have left.
+                # Only the first entrant may renew, replace or initialize it.
+                with guard.lifecycle_lock:
+                    if guard.handle_users:
+                        guard.check()
+                        handle = guard.handle
+                    else:
+                        handle = self._ensure(guard, skill_files)
+                    guard.handle_users += 1
+                try:
+                    yield handle
+                    guard.check()
+                finally:
+                    with guard.lifecycle_lock:
+                        guard.handle_users -= 1
             except AppError:
                 raise
             except Exception as exc:
@@ -128,7 +144,8 @@ class SandboxManager:
                            used=False, started_at=started, ready=False)
 
     def finish_run(self, guard):
-        with guard.operations:
+        with guard.operations.hold():
+            guard.operations.finished = True
             if guard.handle is not None:
                 try:
                     # No detached shell processes are allowed to keep mutating

@@ -23,3 +23,11 @@ version.md
 # Skill scripts are runtime tool entrypoints and must be shipped with the app.
 !skills/
 !skills/**
+
+.aws
+stream_records/
+sandbox/
+**/.env
+**/.env.*
+**/__pycache__/
+!/.env

@@ -35,7 +35,7 @@ class GeneratedMediaStore:
     def operation(self):
         if self.workspace is not None:
             # Recheck the immutable task's lease and write boundary on each use.
-            with self.workspace._operation() as transport:
+            with self.workspace._operation(self.root, write=True) as transport:
                 yield transport.sandbox
         else:
             with self.manager.operation(self.scope, self.skill_files) as sandbox:

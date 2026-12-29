@@ -7,6 +7,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agent import AgentClient
+from app.errors import AppError, ErrorCode
 from app.agent_execution_guard import ExecutionGuard
 from app.runtime import AgentRuntime
 from test_subagents import ToolModel, settings
@@ -54,8 +55,13 @@ def test_main_graph_stops_and_can_continue_next_turn(monkeypatch, stream, mode):
         return (await client.ainvoke(*args))["message"]
 
     async def run():
-        text = await turn()
-        assert ("已停止" if mode == "ignores_stop" else "已保留") in text
+        if mode == "ignores_stop":
+            with pytest.raises(AppError, match="未完成交付") as failure:
+                await turn()
+            assert failure.value.code == ErrorCode.TOOL_CALL_FAILED
+            assert failure.value.retryable
+        else:
+            assert "已保留" in await turn()
         assert len(executed) == (2 if mode == "parallel" else 5)
         assert "仅用文字" in model.received[-1][0].text
         if mode != "parallel":
@@ -244,3 +250,83 @@ def test_async_dsml_retry_dispatches_only_structured_call():
     assert len(attempts) == 2
     assert "原生 tool_calls" in attempts[1].system_message.text
     assert result.result[0].tool_calls[0]["name"] == "lookup"
+
+
+def test_plan_reminder_tracks_elapsed_time_calls_and_real_changes(monkeypatch):
+    now = 1000
+    monkeypatch.setattr("app.agent_execution_guard.monotonic", lambda: now)
+    guard = ExecutionGuard(settings(), None)
+    todos = [{"content": "检索", "status": "in_progress"}, {"content": "报告", "status": "pending"}]
+    assert not guard.plan_reminder(todos)
+    guard.calls = 4
+    now += 89
+    assert not guard.plan_reminder(todos)
+    guard.calls += 1
+    assert "write_todos" in guard.plan_reminder(todos)
+    now += 1
+    assert not guard.plan_reminder(todos)
+    now += 89
+    assert "write_todos" in guard.plan_reminder(todos)
+    guard.calls += 5
+    todos[0]["status"] = "completed"
+    todos[1]["status"] = "in_progress"
+    assert not guard.plan_reminder(todos)
+    guard.calls += 1
+    assert not guard.plan_reminder(todos)
+    todos[1]["status"] = "completed"
+    assert not guard.plan_reminder(todos)
+    now += 100
+    assert not guard.plan_reminder(todos)
+    assert not guard.plan_reminder([])
+    guard.calls += 10
+    assert not guard.plan_reminder([])
+
+
+@pytest.mark.parametrize("fail_again", [False, True])
+def test_invalid_report_call_retries_whole_batch(fail_again):
+    from types import SimpleNamespace
+    from langchain.agents.middleware import ModelResponse
+    from app.agent_execution_guard import ExecutionMiddleware
+    from app.errors import AppError
+
+    request = SimpleNamespace(system_message=None, override=lambda **kw: SimpleNamespace(**kw))
+    attempts = []
+
+    def handler(prepared):
+        attempts.append(prepared)
+        if len(attempts) == 1 or fail_again:
+            return ModelResponse(result=[AIMessage(
+                content="现在提交报告", tool_calls=[dict(call(1), name="write_todos")],
+                invalid_tool_calls=[dict(name="submit_tv_report", args='{"report":[}', id="bad")],
+            )])
+        return ModelResponse(result=[AIMessage(content="", tool_calls=[dict(call(2), name="submit_tv_report")])])
+
+    if fail_again:
+        with pytest.raises(AppError, match="工具参数仍无效"):
+            ExecutionMiddleware().wrap_model_call(request, handler)
+    else:
+        response = ExecutionMiddleware().wrap_model_call(request, handler)
+        assert [c["name"] for c in response.result[0].tool_calls] == ["submit_tv_report"]
+    assert len(attempts) == 2
+    assert "有效 JSON" in attempts[1].system_message.text
+
+
+def test_parallel_chunks_with_same_output_have_independent_revision_limits():
+    guard = ExecutionGuard(settings(task_max_revision_rounds=1), None)
+
+    def dispatch(chunk, revision):
+        paths = [f"/workspace/chunks/chunk_{chunk:03}.txt", "/workspace/rules.md"]
+        if revision:
+            paths.reverse()
+        description = json.dumps(dict(
+            version=1, objective=f"提取分块，修订 {revision}",
+            inputs=[dict(path=path) for path in paths],
+            outputs=[dict(id="extraction", path="extraction.json", acceptance=["完整"])],
+        ))
+        return guard.admit(dict(name="task", args=dict(description=description, subagent_type="writer")))
+
+    for chunk in range(1, 6):
+        assert dispatch(chunk, 0) is None
+    assert dispatch(4, 1) is None
+    assert "返工上限" in dispatch(4, 2)
+    assert dispatch(5, 1) is None

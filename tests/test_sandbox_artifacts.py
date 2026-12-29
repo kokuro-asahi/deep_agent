@@ -86,7 +86,7 @@ def test_publication_preserves_preview_and_cannot_read_another_session(delivery)
     assert len(delivery.heads) == 2
 
 
-def test_pdf_report_publishes_with_download_and_inline_preview(delivery):
+def test_pdf_report_publishes_with_download_and_inline_preview(delivery, artifact_client):
     path = "/workspace/script-evaluation/report.pdf"
     delivery.handle.files.write(path, b"%PDF-1.7 test-report")
     manifest = "/workspace/script-evaluation/report.manifest.json"
@@ -94,7 +94,7 @@ def test_pdf_report_publishes_with_download_and_inline_preview(delivery):
     result = SandboxFilePublisher(delivery.manager).publish(delivery.scope, manifest)
     file = result["files"][0]
     assert result["status"] == "succeeded"
-    assert file["mime_type"] == "application/pdf" and file["file_name"] == "report.pdf"
+    assert file["mime_type"] == "application/pdf" and file["file_name"] == "报告.pdf"
     assert file["url"].startswith("/v1/artifacts/sandbox/")
     assert file["preview_status"] == "ready"
     assert file["preview_mime_type"] == "application/pdf"
@@ -102,6 +102,16 @@ def test_pdf_report_publishes_with_download_and_inline_preview(delivery):
     artifact = artifacts_from_tool_trace(callback(result))[0]
     assert artifact["type"] == "file" and artifact["metadata"]["url"] == file["url"]
     assert artifact["metadata"]["preview_url"] == file["preview_url"]
+
+    from urllib.parse import unquote
+
+    def presign(**kwargs):
+        assert kwargs["Key"].endswith("/report.pdf")
+        assert unquote(kwargs["Params"]["response-content-disposition"]).endswith("报告.pdf")
+        return "https://sandbox-123.cos.ap-shanghai.myqcloud.com/report.pdf"
+
+    delivery.client.get_presigned_download_url = presign
+    assert artifact_client.get(file["url"], follow_redirects=False).status_code == 307
 
 
 @pytest.mark.parametrize("content,fields", [
@@ -301,6 +311,7 @@ def test_main_agent_delivery_reaches_api_and_saved_history(delivery, monkeypatch
             if stream:
                 events = [event async for event in service.run_stream(request)]
                 assert events[-1][0] == "run.completed", events[-1]
+                assert "".join(data["text"] for event, data in events if event == "message.delta") == events[-1][1]["message"]
                 assert len([data for event, data in events if event == "artifact.created"]) == 1
                 failures = [data for event, data in events if event == "tool.call.failed"]
                 assert len(failures) == int(repair_manifest)
@@ -317,6 +328,10 @@ def test_main_agent_delivery_reaches_api_and_saved_history(delivery, monkeypatch
     response = asyncio.run(run())
     assert response["artifacts"], json.dumps(saved.get("traces"), ensure_ascii=False)
     file = response["artifacts"][0]
+    assert file["metadata"]["url"] not in response["message"]
+    assert saved["content"][0]["text"] == response["message"]
+    receipt = received[-1][-1].content
+    assert file["artifact_id"] in receipt and "/v1/artifacts/" not in receipt
     assert file["metadata"]["preview_url"].endswith("/jaychou.pdf" if repair_manifest else "/preview.pdf")
     assert saved["content"][-1]["metadata"] == file["metadata"]
     if repair_manifest:
@@ -605,3 +620,56 @@ def test_real_cos_sdk_signs_private_download_response_headers_without_network(de
     assert params['response-content-type'] == ['text/csv']
     assert params['response-content-disposition'][0].startswith('attachment;')
     assert 'q-signature' in params
+
+
+@pytest.mark.parametrize("directory,filename,expected", [
+    ("script-evaluation", "report-v001.pdf", "报告-v001.pdf"),
+    ("script-evaluation", "电影_Report.md", "电影_报告.md"),
+    ("nicholl", "report.pdf", "报告.pdf"),
+    ("nicholl", "剧本评估报告-001.md", "剧本评估报告-001.md"),
+    ("script-evaluation", "Reporter.pdf", "Reporter.pdf"),
+    ("other", "report.pdf", "report.pdf"),
+])
+def test_script_report_delivery_name(delivery, directory, filename, expected):
+    from urllib.parse import unquote
+
+    path = f"/workspace/{directory}/{filename}"
+    delivery.handle.files.write(path, "%PDF-1.7 sample")
+    delivery.handle.files.write("/workspace/manifest.json", json.dumps({"version": 1, "files": [{"path": path}]}))
+    item = SandboxFilePublisher(delivery.manager).publish(delivery.scope, "/workspace/manifest.json")["files"][0]
+    assert item["file_name"] == expected
+    assert unquote(item["url"]).endswith("/" + expected)
+    assert delivery.heads[0][1].endswith("/" + filename)
+    if filename.endswith(".pdf"):
+        assert unquote(item["preview_url"]).endswith("/" + expected)
+
+
+def test_delivery_links_and_legacy_replay():
+    from app.file_links import DeliveryText, delivered_message, downloads, repair_links, repaired_deltas
+
+    root = "/v1/artifacts/sandbox/"
+    pdf = root + "signed_pdf." + "a" * 64 + "/report.pdf"
+    md = root + "signed_md." + "b" * 64 + "/appendix.md"
+    artifacts = [{"type": "file", "metadata": {"url": url, "file_name": url.split("/")[-1]}}
+                 for url in (pdf, md)]
+    files = downloads(artifacts)
+    bad = ("[下载主报告](https://app.minimax.io" + pdf + ")\n"
+           "[下载附卷](https://app.minimax.io" + md.replace("appendix.md", "report.pdf") + ")")
+    citation = "[来源](https://example.com/news)"
+    text = bad + "\n" + citation
+    expected = delivered_message(text, artifacts)
+    assert root not in expected
+    assert "minimax" not in expected and citation in expected
+    assert delivered_message(text, []) == text
+    assert repair_links(expected, files) == expected
+    repaired = repair_links(bad, files)
+    assert repaired == f"[下载主报告]({pdf})\n[下载附卷]({md})"
+    assert repair_links(bad, {pdf: "report.pdf"}) == f"[下载主报告]({pdf})\n下载附卷"
+    for width in (1, 2, 9, 45, 99, 1024):
+        chunks = [text[i:i + width] for i in range(0, len(text), width)]
+        stream = DeliveryText()
+        stream.files.update(files)
+        assert "".join(stream.feed(chunk) for chunk in chunks) + stream.finish() == expected
+        rows = [dict(event="message.delta", sequence=i, data={"text": chunk}) for i, chunk in enumerate(chunks)]
+        fixes = repaired_deltas(rows, files)
+        assert "".join(fixes.get(i, chunk) for i, chunk in enumerate(chunks)) == repaired + "\n" + citation

@@ -213,7 +213,7 @@ def main():
                 initial_cache = saved_cache(own_client, bucket, block)
                 require(initial_cache["status"] == "ready", "Missing durable text extraction cache")
                 record(stage, success_pages=parsed.get("success_pages"), failed_page_count=parsed.get("failed_page_count"),
-                       block_count=parsed.get("block_count"), format=parsed.get("format"),
+                       line_count=parsed.get("line_count"), format=parsed.get("format"),
                        markdown_paths=parsed["markdown_paths"], json_files=len(parsed["json_paths"]))
 
                 stage = "sse_cache_reuse"

@@ -194,7 +194,7 @@ class BackgroundRuns:
         self.tasks.clear()
 
 
-async def subscribe_run(user_id, run_id, after=0, store=None):
+async def subscribe_run(user_id, run_id, after=0, store=None, *, replay=None):
     """Replay committed events; closing this generator only ends observation."""
     store = store or run_event_store
     last_output = monotonic()
@@ -203,6 +203,10 @@ async def subscribe_run(user_id, run_id, after=0, store=None):
         for row in rows:
             after = row["sequence"]
             data = row["data"]
+            if replay and after in replay["deltas"]:
+                data = {**data, "text": replay["deltas"][after]}
+            if replay and row["event"] == "run.completed":
+                data = {**data, "message": replay["message"]}
             yield f"id: {after}\n" + encode_sse(row["event"], data)
             last_output = monotonic()
             if row["event"] in TERMINAL_EVENTS:
@@ -219,6 +223,8 @@ async def subscribe_run(user_id, run_id, after=0, store=None):
                 continue
             # The runner may still be persisting its terminal batch. A final
             # snapshot is authoritative, including after a server restart.
+            if replay:
+                run["message"] = replay["message"]
             yield encode_sse("run.snapshot", {key: run.get(key) for key in
                             ("run_id", "user_id", "thread_id", "status", "message", "usage", "error")})
             return

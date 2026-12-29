@@ -153,3 +153,46 @@ def test_failed_deletion_rolls_back_messages_and_checkpoints(database):
             assert conn.execute(sql.SQL('SELECT count(*) AS n FROM {}').format(sql.Identifier(table))).fetchone()['n'] == 1
         for table in CHECKPOINTS:
             assert conn.execute(sql.SQL('SELECT count(*) AS n FROM {}').format(sql.Identifier(table))).fetchone()['n'] == 2
+
+
+def test_concurrent_checkpoint_startup_and_routing(database, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from langgraph.checkpoint.base import empty_checkpoint
+    from psycopg.conninfo import make_conninfo
+
+    from app.runtime import AgentRuntime
+
+    with database.store.connection() as conn:
+        schema = conn.execute("SELECT current_schema() AS name").fetchone()["name"]
+    uri = make_conninfo(database.store.database_uri(), options=f"-csearch_path={schema}")
+    monkeypatch.setattr(AgentRuntime, "build_database_uri", lambda self: uri)
+    settings = SimpleNamespace(sandbox_enabled=False, agent_backend="deepagents",
+                       checkpoint_pool_min=1, checkpoint_pool_max=4, checkpoint_savers=4)
+    workers = [AgentRuntime(settings) for _ in range(4)]
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            list(executor.map(lambda runtime: runtime.start(), workers))
+            saver = workers[0].checkpointer
+            reader = workers[1].checkpointer
+            assert len({id(s.lock) for s in saver.savers}) == 4
+            assert all(s.conn is workers[0]._checkpointer_pool for s in saver.savers)
+
+            def round_trip(i):
+                config = workers[0].config("alice", str(i))
+                config["configurable"]["checkpoint_ns"] = ""
+                target = saver._saver(config)
+                assert saver.savers.index(target) == reader.savers.index(reader._saver(config))
+                checkpoint = empty_checkpoint()
+                saved = saver.put(config, checkpoint, {}, {})
+                saver.put_writes(saved, [("answer", i)], "task")
+                assert reader.get_tuple(config).pending_writes == [("task", "answer", i)]
+                assert next(reader.list(config)).checkpoint["id"] == checkpoint["id"]
+                reader.delete_thread(config["configurable"]["thread_id"])
+                assert saver.get_tuple(config) is None
+                return id(target)
+
+            assert len(set(executor.map(round_trip, range(8)))) > 1
+    finally:
+        for runtime in workers:
+            runtime.stop()

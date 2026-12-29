@@ -119,7 +119,7 @@
 使用 Python 3.10+，按[运行环境](environment.md)检查沙箱依赖。资源目录只读，报告保存到会话工作区，通过 `execute` 运行：
 
 ```bash
-python3 -X utf8 /skills/input-script-evaluation/scripts/render_report.py /workspace/script-evaluation/report-v001.md -o /workspace/script-evaluation/report-v001.pdf
+python3 -X utf8 /skills/input-script-evaluation/scripts/render_report.py /workspace/script-evaluation/剧本评估报告-001.md -o /workspace/script-evaluation/剧本评估报告-001.pdf
 ```
 
 成功 JSON 包含 `status="succeeded"`、`pages`、`total_score`、`grade`、`track`、`manifest_path`

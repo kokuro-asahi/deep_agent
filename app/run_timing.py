@@ -10,6 +10,8 @@ from time import perf_counter
 
 from langchain_core.callbacks import BaseCallbackHandler
 
+from app.model_retry import current_attempt, PROVIDER_ERRORS
+from app.credential_redaction import redact_credentials
 from app.observability import (
     current_request_id, logger, run_id_var, thread_id_var, user_id_var,
 )
@@ -116,7 +118,13 @@ class GraphTimings(BaseCallbackHandler):
     def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
         with self.lock:
             info = {"model_call_id": str(run_id)}
-            self.models[run_id] = (Timing(), info, {"retry_count": 0, "retry_wait_ms": 0})
+            output = {"retry_count": 0, "retry_wait_ms": 0}
+            if attempt := current_attempt.get():
+                attempt.call_id = str(run_id)
+                if attempt.previous_id:
+                    info["retry_of"] = attempt.previous_id
+                    output.update(retry_count=1, retry_wait_ms=attempt.wait_ms)
+            self.models[run_id] = (Timing(), info, output)
 
     def on_llm_new_token(self, token, *, run_id, chunk=None, **kwargs):
         message = getattr(chunk, "message", None)
@@ -124,6 +132,8 @@ class GraphTimings(BaseCallbackHandler):
         if not (token or getattr(message, "tool_call_chunks", None)
                 or extra.get("reasoning_content") or extra.get("reasoning") or extra.get("function_call")):
             return
+        if attempt := current_attempt.get():
+            attempt.emitted = True
         with self.lock:
             if entry := self.models.get(run_id):
                 clock, _, output = entry
@@ -141,7 +151,13 @@ class GraphTimings(BaseCallbackHandler):
         self._finish(self.models, run_id, "model", "model.call", "completed")
 
     def on_llm_error(self, error, *, run_id, **kwargs):
-        self._finish(self.models, run_id, "model", "model.call", timing_status(error))
+        with self.lock:
+            if entry := self.models.pop(run_id, None):
+                if isinstance(error, PROVIDER_ERRORS):
+                    entry[2].update(exception_type=type(error).__name__,
+                                    upstream_error=redact_credentials(str(error))[:1500],
+                                    http_status=getattr(error, "status_code", None))
+                self._append(entry, "model", "model.call", timing_status(error))
 
     def on_tool_start(self, serialized, input_str, *, run_id, tool_call_id=None, **kwargs):
         name = (serialized or {}).get("name") or kwargs.get("name") or "unknown"

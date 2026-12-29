@@ -14,7 +14,7 @@
 
 ## 台账命令
 
-主 Agent 用 `execute` 和 Python 3 运行 `/skills/input-lab-screenwriting/scripts/project.py`，下例的 `<脚本>` 换成该路径，`<项目>` 和 `<稿件>` 换成 `/workspace` 内的实际路径。稿件先写到工作文件，工具把原文复制进正式版本目录。`save` 返回的 `file` 是内部路径，同时自动生成 `manifest_path`。核对后调用 `publish_sandbox_files(manifest_path=实际返回路径)`，用工具返回的真实链接交付。
+主 Agent 用 `execute` 和 Python 3 运行 `/skills/input-lab-screenwriting/scripts/project.py`，下例的 `<脚本>` 换成该路径，`<项目>` 和 `<稿件>` 换成 `/workspace` 内的实际路径。稿件先写到工作文件，工具把原文复制进正式版本目录。`save` 返回的 `file` 是内部路径，同时自动生成 `manifest_path`。核对后调用 `publish_sandbox_files(manifest_path=实际返回路径)`，核对发布回执中的文件名。
 
 ```sh
 python3 "<脚本>" "<项目>" status

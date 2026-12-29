@@ -24,8 +24,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 def workspace_for(sandbox, *, instructions="研究 `/workspace/input notes.md`", thread="chat", worker="worker"):
     queue = MemoryQueue()
-    row = queue.enqueue({**SCOPE, "thread_id": thread, "sandbox_worker_id": worker}, "researcher", instructions, 32)
-    row = queue.claim(worker)
+    row = queue.enqueue({**SCOPE, "thread_id": thread, "sandbox_worker_id": worker}, "researcher", instructions)
+    row = queue.claim(worker, 4)
     return SubagentWorkspaceBackend(sandbox.manager, row, worker, queue), queue, row
 
 
@@ -232,8 +232,8 @@ def test_worker_returns_saved_chapters_on_failure_for_scoped_continuation(sandbo
     # A new task can reuse the verified partial output only with an explicit
     # input grant; it must write missing chapters to its own directory.
     continuation = queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "writer",
-                                 f"读取 `{chapter}`，只补写第二章", 32)
-    continuation = queue.claim("worker")
+                                 f"读取 `{chapter}`，只补写第二章")
+    continuation = queue.claim("worker", 4)
     resumed = SubagentWorkspaceBackend(sandbox.manager, continuation, "worker", queue)
     assert resumed.read(chapter).file_data["content"] == content
     assert resumed.write(chapter, "覆盖已完成章节").error
@@ -296,8 +296,8 @@ def test_failed_task_does_not_recover_files_after_context_invalidation(sandbox, 
 
 def test_parallel_children_keep_outputs_separate_and_share_one_session(sandbox):
     queue = MemoryQueue()
-    rows = [queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "writer", f"任务{n}", 32) for n in range(2)]
-    rows = [queue.claim("worker") for _ in rows]
+    rows = [queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "writer", f"任务{n}") for n in range(2)]
+    rows = [queue.claim("worker", 4) for _ in rows]
     workspaces = [SubagentWorkspaceBackend(sandbox.manager, row, "worker", queue) for row in rows]
 
     async def run():
@@ -342,8 +342,8 @@ def test_async_cancellation_waits_for_inflight_file_operation(sandbox, monkeypat
 def test_parent_finish_cancels_sandbox_children_before_releasing_workspace():
     queue = MemoryQueue()
     worker = SubagentWorker(settings(sandbox_enabled=True), queue)
-    row = queue.enqueue({**SCOPE, "sandbox_worker_id": worker.worker_id}, "writer", "慢任务", 32)
-    queue.claim(worker.worker_id)
+    row = queue.enqueue({**SCOPE, "sandbox_worker_id": worker.worker_id}, "writer", "慢任务")
+    queue.claim(worker.worker_id, 4)
     worker.sandbox_parents.add("parent")
     stopped = []
 
@@ -418,3 +418,49 @@ def test_parent_dispatch_reads_child_document_and_synthesizes(sandbox, monkeypat
     assert target in {file["path"] for file in delegated["files"]}
     assert any("研究结论及来源" in m.text for m in tools if m.name == "read_file")
     assert all("execute" not in offered for offered in child.offered)
+
+
+def test_parallel_child_writes_share_one_instance(sandbox, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    first, queue, row = workspace_for(sandbox)
+    queue.enqueue({**SCOPE, "thread_id": "chat", "sandbox_worker_id": "worker"}, "researcher", "write")
+    second = SubagentWorkspaceBackend(sandbox.manager, queue.claim("worker", 4), "worker", queue)
+    rendezvous = threading.Barrier(2, timeout=5)
+    original = SubagentWorkspaceBackend._check_path
+
+    def check(self, *args, **kwargs):
+        rendezvous.wait()
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SubagentWorkspaceBackend, "_check_path", check)
+    with ThreadPoolExecutor(2) as pool:
+        writes = [pool.submit(child.write, child.directory + "/report.txt", "ok")
+                  for child in (first, second)]
+        for future in writes:
+            assert not future.result().error
+    assert sandbox.provider.created == ["chat"]
+
+
+def test_parent_and_child_read_same_file_concurrently(sandbox, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from deepagents.backends.sandbox import BaseSandbox
+
+    child, _, _ = workspace_for(sandbox)
+    parent = TencentSandboxBackend(sandbox.manager)
+    path = child.directory + "/report.txt"
+    assert not child.write(path, "shared").error
+    rendezvous = threading.Barrier(2, timeout=5)
+    original = BaseSandbox.read
+
+    def read(self, *args, **kwargs):
+        rendezvous.wait()
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(BaseSandbox, "read", read)
+    config = {"configurable": {"sandbox_scope": child.scope}}
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(child.read, path)
+        second = pool.submit(RunnableLambda(lambda _: parent.read(path)).invoke, None, config)
+        for future in (first, second):
+            assert future.result().file_data["content"] == "shared"

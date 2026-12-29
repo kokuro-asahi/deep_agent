@@ -1,3 +1,5 @@
+import { isSandboxArtifactUrl, safeHttpUrl } from './artifacts.js';
+
 export function renderMarkdown(source) {
   const lines = String(source || "").replace(/\r\n?/g, "\n").split("\n");
   const blocks = [];
@@ -69,13 +71,30 @@ function isTableDivider(line = "") {
 }
 
 function renderInlineMarkdown(value) {
+  // Parse link destinations before emphasis so underscores in signed tokens stay intact.
+  let html = "";
+  let offset = 0;
+  for (const match of value.matchAll(/\[([^\]]+)\]\(([^\s)]+)\)/g)) {
+    const [source, label, target] = match;
+    html += inlineText(value.slice(offset, match.index));
+    const reserved = target.includes("/v1/artifacts/sandbox/");
+    const href = reserved ? (isSandboxArtifactUrl(target) && safeHttpUrl(target))
+      : (/^https?:\/\//i.test(target) && safeHttpUrl(target));
+    html += href
+      ? '<a href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer">' + inlineText(label) + '</a>'
+      : inlineText(reserved ? label : source);
+    offset = match.index + source.length;
+  }
+  return html + inlineText(value.slice(offset));
+}
+
+function inlineText(value) {
   return escapeHtml(value)
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/__([^_]+)__/g, "<strong>$1</strong>")
     .replace(/\*([^*]+)\*/g, "<em>$1</em>")
-    .replace(/_([^_]+)_/g, "<em>$1</em>")
-    .replace(/\[([^\]]+)]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    .replace(/_([^_]+)_/g, "<em>$1</em>");
 }
 
 function escapeHtml(value) {

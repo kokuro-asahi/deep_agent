@@ -1,6 +1,7 @@
 """Cooperative cancellation shared with model/tool executor threads."""
 
 import asyncio
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Event
@@ -14,6 +15,14 @@ def check_cancelled():
     if signal is not None and signal.is_set():
         # BaseException bypasses tool-error conversion and model retries.
         raise asyncio.CancelledError("用户已停止本轮执行")
+
+
+def wait_or_cancel(seconds):
+    signal = _signal.get()
+    if signal is None:
+        time.sleep(seconds)
+    elif signal.wait(seconds):
+        check_cancelled()
 
 
 def signal_cancellation():

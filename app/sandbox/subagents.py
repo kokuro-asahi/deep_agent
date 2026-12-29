@@ -76,16 +76,33 @@ class SubagentWorkspaceBackend(BackendProtocol):
         self.scope.update(run_id=row["parent_run_id"], worker_id=worker_id)
         self.directory = task_directory(row["task_id"])
         contract = parse_task_contract(row["instructions"])
+        self.active_skill_ids = tuple(row.get("active_skill_ids") or ())
         self.reply_only = contract is not None and contract.delivery == "reply"
         self.inputs = (tuple(item.path for item in contract.inputs) if contract is not None
                        else material_paths(row["instructions"]))
 
     def preflight_inputs(self, contract):
         """Check declared required material before spending model calls."""
+        # Skill reads use the same read-only routes as AgentRuntime.get_subagent.
+        catalog = None
+        for item in contract.inputs:
+            if not item.path.startswith("/skills/"):
+                continue
+            if PurePosixPath(item.path).parts[2] not in self.active_skill_ids:
+                raise ValueError(f"未启用输入文件所属技能：{item.path}")
+            if not item.required:
+                continue
+            if catalog is None:
+                from app.sandbox.backend import skill_catalog
+                from app.sandbox.skill_packages import selected_sources
+                catalog = skill_catalog(selected_sources(self.manager.settings, self.active_skill_ids))
+            if catalog.read(item.path.removeprefix("/skills"), limit=1).error:
+                raise ValueError(f"必读输入不可用：{item.path}；技能文件不存在或不可读取")
+
         failure = None
-        with self._operation() as transport:
+        with self._operation(None) as transport:
             for item in contract.inputs:
-                if not item.required:
+                if not item.required or item.path.startswith("/skills/"):
                     continue
                 path = self._path(item.path)
                 try:
@@ -151,9 +168,9 @@ class SubagentWorkspaceBackend(BackendProtocol):
             raise PermissionError("文件路径不可用、包含符号链接或超出读取范围限制")
 
     @contextmanager
-    def _operation(self):
+    def _operation(self, path=None, *, write=False):
         self.store.check_workspace_access(self.scope)
-        with self.manager.operation(self.scope, self.skill_files) as sandbox:
+        with self.manager.operation(self.scope, self.skill_files, path=path, write=write) as sandbox:
             # Another file operation may have held the parent's lock while
             # this task was cancelled or its context was reset.
             self.store.check_workspace_access(self.scope)
@@ -162,7 +179,7 @@ class SubagentWorkspaceBackend(BackendProtocol):
     def _call(self, action, result_type, path, *args, write=False, recursive=False, **kwargs):
         try:
             path = self._path(path, write=write)
-            with self._operation() as transport:
+            with self._operation(path, write=write) as transport:
                 # Expected permission failures must remain recoverable tool
                 # results, rather than being wrapped as SDK transport errors.
                 try:
@@ -196,7 +213,7 @@ class SubagentWorkspaceBackend(BackendProtocol):
         # BaseSandbox takes pattern before path, unlike the path-first methods.
         try:
             path = self._path(path or self.directory)
-            with self._operation() as transport:
+            with self._operation(path) as transport:
                 try:
                     self._check_path(transport, path, recursive=True)
                     return transport.glob(pattern, path)
@@ -208,7 +225,7 @@ class SubagentWorkspaceBackend(BackendProtocol):
     def grep(self, pattern, path=None, glob=None, **kwargs):
         try:
             path = self._path(path or self.directory)
-            with self._operation() as transport:
+            with self._operation(path) as transport:
                 try:
                     self._check_path(transport, path, recursive=True)
                     return transport.grep(pattern, path, glob, **kwargs)
@@ -224,7 +241,7 @@ class SubagentWorkspaceBackend(BackendProtocol):
                 path = self._path(path, write=True)
                 if len(content) > MAX_FILE_BYTES:
                     raise PermissionError("单个任务文件不能超过 10 MiB")
-                with self._operation() as transport:
+                with self._operation(path, write=True) as transport:
                     try:
                         self._check_path(transport, path)
                         error = transport._write_preflight(path)
@@ -241,7 +258,7 @@ class SubagentWorkspaceBackend(BackendProtocol):
         for path in paths:
             try:
                 path = self._path(path)
-                with self._operation() as transport:
+                with self._operation(path) as transport:
                     try:
                         self._check_path(transport, path)
                         results.extend(transport.download_files([path]))
@@ -252,7 +269,7 @@ class SubagentWorkspaceBackend(BackendProtocol):
         return results
 
     def inventory(self):
-        with self._operation() as transport:
+        with self._operation(self.directory) as transport:
             self._check_path(transport, self.directory, recursive=True)
             program = "\n".join([
                 "import json,os,pathlib",

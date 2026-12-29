@@ -6,6 +6,7 @@ COPY frontend/ ./
 RUN npm run build
 
 FROM python:3.11-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libreoffice-writer libreoffice-impress fonts-noto-cjk && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
@@ -22,4 +23,5 @@ COPY skills ./skills
 
 EXPOSE 8083
 
+ENV WEB_CONCURRENCY=4
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8083"]

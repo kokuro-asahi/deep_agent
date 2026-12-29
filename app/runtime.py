@@ -3,7 +3,7 @@ from typing import Any
 from urllib.parse import quote_plus
 
 from app.config import Settings, get_settings
-from app.tools import get_agent_tools
+from app.tools import OPTIONAL_TOOL_NAMES, ToolGroup, enabled_tool_groups, get_agent_tools
 from app.models import ModelConnectionSpec, ThinkingOptions
 
 
@@ -13,8 +13,8 @@ class AgentRuntime:
         self._checkpointer_pool: Any | None = None
         self.checkpointer: Any | None = None
         self.agent: Any | None = None
-        self._agents_by_skill_set: dict[tuple[str, tuple[str, ...]], Any] = {}
-        self._subagents_by_skill_set: dict[tuple[str, ...], Any] = {}
+        self._agents_by_skill_set: dict[tuple[str, tuple[str, ...], tuple[ToolGroup, ...]], Any] = {}
+        self._subagents_by_skill_set: dict[tuple[str, tuple[str, ...], tuple[ToolGroup, ...]], Any] = {}
         self.sandbox_manager: Any | None = None
 
     def get_sandbox_manager(self):
@@ -31,18 +31,34 @@ class AgentRuntime:
         if self.settings.agent_backend == "echo":
             return
         self.get_sandbox_manager()
+        import psycopg
+        from time import sleep
         from langgraph.checkpoint.postgres import PostgresSaver
+        from app.checkpoints import ThreadPostgresSaver
         from psycopg.rows import dict_row
         from psycopg_pool import ConnectionPool
 
         database_uri = self.build_database_uri()
         self._checkpointer_pool = ConnectionPool(
             conninfo=database_uri,
+            min_size=self.settings.checkpoint_pool_min,
+            max_size=self.settings.checkpoint_pool_max,
             kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
             open=True,
         )
-        self.checkpointer = PostgresSaver(self._checkpointer_pool)
-        self.checkpointer.setup()
+        try:
+            self.checkpointer = ThreadPostgresSaver(self._checkpointer_pool, self.settings.checkpoint_savers)
+            # CREATE INDEX CONCURRENTLY waits for other snapshots. Never leave
+            # a blocking advisory-lock query open while another worker migrates.
+            with psycopg.connect(database_uri, autocommit=True, row_factory=dict_row,
+                                 prepare_threshold=0, connect_timeout=5) as conn:
+                while not conn.execute("SELECT pg_try_advisory_lock(731421, 2) AS acquired").fetchone()["acquired"]:
+                    sleep(0.2)
+                # Closing this dedicated session releases the lock even on failure.
+                PostgresSaver(conn).setup()
+        except Exception:
+            self.stop()
+            raise
         # Agent graphs are built lazily per selected skill set. This keeps skills
         # that were not selected for a thread out of that thread's discovery scope.
 
@@ -81,7 +97,7 @@ class AgentRuntime:
             kwargs["checkpointer"] = None
             # Skill tools are loaded only for the main agent. Children receive
             # selected instructions, while their workspace capabilities stay separate.
-            main_only_tools = {"submit_image_video", "submit_audio_video", "get_video_status", "download_video"}
+            main_only_tools = {name for group in enabled_tool_groups() if group.main_only for name in group.names}
             kwargs["tools"] = [item for item in kwargs["tools"]
                                if getattr(item, "name", getattr(item, "__name__", "")) not in main_only_tools]
         skills = skill_paths or []
@@ -160,7 +176,7 @@ class AgentRuntime:
                 SkillRegistry(self.settings).paths_for(selected), selected, model_id=model_id,
                 model_spec=model_spec, thinking_options=thinking_options))
         resolved_model = resolve_model(model_id, self.settings)
-        key = (resolved_model, selected)
+        key = (resolved_model, selected, enabled_tool_groups())
         if key not in self._agents_by_skill_set:
             self._agents_by_skill_set[key] = create_deep_agent(
                 **self.deep_agent_kwargs(SkillRegistry(self.settings).paths_for(selected), selected,
@@ -186,7 +202,7 @@ class AgentRuntime:
         selected = tuple(sorted(set(active_skill_ids)))
         # All children may read the parent's selected skill instructions. Tool
         # permissions and workspace writes are restricted independently below.
-        key = (agent_name, *selected)
+        key = (agent_name, selected, enabled_tool_groups())
         if workspace is not None or key not in self._subagents_by_skill_set:
             kwargs = self.deep_agent_kwargs(
                 [] if workspace is not None else SkillRegistry(self.settings).paths_for(selected), selected, child=True,
@@ -212,7 +228,7 @@ class AgentRuntime:
 
             child_tools = SkillToolRegistry(self.settings).subagent_tools_for(selected, agent_name, workspace)
             existing = {getattr(item, "name", getattr(item, "__name__", "")) for item in kwargs["tools"]}
-            if existing.intersection(tool.__name__ for tool in child_tools):
+            if existing.union(OPTIONAL_TOOL_NAMES).intersection(tool.__name__ for tool in child_tools):
                 raise RuntimeError("Skill child tools conflict with built-in tools")
             kwargs["tools"].extend(child_tools)
             fs_kwargs = {}
@@ -287,7 +303,7 @@ class AgentRuntime:
                else model_connection(model_id, self.settings)),
             **options,
             stream_usage=True,
-            max_retries=2,
+            max_retries=0,
             timeout=60,
         )
 

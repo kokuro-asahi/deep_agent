@@ -157,7 +157,8 @@ def test_request_key_is_redacted_in_background_errors_and_logs(monkeypatch, capl
         await owner
         assert key not in str(store.events)
         if not persist_failure:
-            assert '[REDACTED]' in str(store.events)
+            assert 'MODEL_PROVIDER_FAILED' in str(store.events)
+            assert 'Model provider rejected' not in str(store.events)
 
     asyncio.run(run())
     assert key not in str(failures) + str(audits) + caplog.text

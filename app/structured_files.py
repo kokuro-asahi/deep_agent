@@ -1,6 +1,7 @@
 """Serialize validated skill data and invoke its existing sandbox renderer."""
 
 import json
+import re
 import shlex
 from uuid import uuid4
 
@@ -8,7 +9,7 @@ from app.sandbox.backend import execution_scope
 from app.sandbox.skill_packages import plan_upload, selected_sources
 
 
-def render_structured_file(skill_id, directory, payload, *, bundle=False,
+def render_structured_file(skill_id, directory, payload, *, report_name=None, bundle=False,
                            renderer="render_report.py", arguments=("{input}", "{output}")):
     from app.runtime import runtime
 
@@ -22,6 +23,13 @@ def render_structured_file(skill_id, directory, payload, *, bundle=False,
 
     content = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     stem = f"{directory}/report-{uuid4().hex}"
+    # Isolate each submission while keeping the published basename stable.
+    if report_name:
+        title, label = report_name
+        title = re.sub(r'[\x00-\x1f<>:"/\\|?*]', '_', title).strip(' .')
+        title = title.encode('utf-8')[:160].decode('utf-8', 'ignore').rstrip() or '未命名'
+        directory = stem
+        stem = f"{directory}/{title}－{label}"
     source, output = stem + ".json", stem + ".pdf"
     manifest = stem + "/manifest.json" if bundle else stem + ".manifest.json"
     script = f"/skills/{skill_id}/scripts/{renderer}"
@@ -29,9 +37,9 @@ def render_structured_file(skill_id, directory, payload, *, bundle=False,
     args = [argument.format_map(values) for argument in arguments]
     prepare = ("from pathlib import Path\n"
                f"directory = Path({directory!r})\n"
-               "directory.mkdir(parents=True, exist_ok=True)\n"
                "if not directory.resolve().is_relative_to('/workspace'):\n"
-               "    raise ValueError('输出目录必须位于 /workspace 内')\n")
+               "    raise ValueError('输出目录必须位于 /workspace 内')\n"
+               "directory.mkdir(parents=True, exist_ok=True)\n")
     with manager.operation(scope, standalone_files()) as sandbox:
         result = manager.provider.run(sandbox, "python3 -c " + shlex.quote(prepare), timeout=20)
         if result.exit_code:

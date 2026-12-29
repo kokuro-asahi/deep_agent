@@ -52,10 +52,14 @@ async def _submit_run(request: RunRequest, response: Response):
     return await service.run_json(request)
 
 
-async def owned_run(user_id, run_id):
+async def owned_run(user_id, run_id, *, replay=None):
     row = await to_thread(run_event_store.get_run, user_id, run_id)
     if row is None:
         raise HTTPException(404, detail="任务不存在")
+    if "/v1/artifacts/sandbox/" in (row.get("message") or ""):
+        row["message"], replacements = await to_thread(run_event_store.repair_delivery, row, replay is not None)
+        if replay is not None and replacements:
+            replay.update(deltas=replacements, message=row["message"])
     return row
 
 
@@ -94,7 +98,8 @@ async def run_events(run_id: str, after: int = Query(0, ge=0, le=922337203685477
 
 
 async def event_response(user_id: str, run_id: str, after: int, last_event_id: str | None):
-    await owned_run(user_id, run_id)
+    replay = {}
+    await owned_run(user_id, run_id, replay=replay)
     if last_event_id is not None:
         try:
             after = max(after, int(last_event_id))
@@ -102,6 +107,6 @@ async def event_response(user_id: str, run_id: str, after: int, last_event_id: s
             raise HTTPException(422, detail="Last-Event-ID 必须为非负整数")
         if not 0 <= int(last_event_id) <= 9223372036854775807:
             raise HTTPException(422, detail="Last-Event-ID 必须为非负整数")
-    events = subscribe_run(user_id, run_id, after)
+    events = subscribe_run(user_id, run_id, after, replay=replay)
     return StreamingResponse(events, media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

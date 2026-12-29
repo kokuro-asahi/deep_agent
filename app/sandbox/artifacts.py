@@ -2,6 +2,7 @@
 
 import json
 import mimetypes
+import re
 from pathlib import PurePosixPath
 import shlex
 import time
@@ -148,7 +149,13 @@ class SandboxFilePublisher:
         key = mounted_object_key(self.settings, storage_key, info["path"])
         bucket, region = mounted_storage(self.settings)
         etag = self._object(client, bucket, key, info)
-        name = PurePosixPath(path).name
+        # Older evaluation prompts still produce report-v001.md/pdf. Keep the
+        # storage key intact and use the localized name for both signed links.
+        source = PurePosixPath(path)
+        name = source.name
+        if (path.startswith(("/workspace/script-evaluation/", "/workspace/nicholl/"))
+                and source.suffix.lower() in {".md", ".pdf"}):
+            name = re.sub(r"(?<![a-z])report(?![a-z])", "报告", name, flags=re.IGNORECASE | re.ASCII)
         mime_type = "application/pdf" if preview else (mimetypes.guess_type(name)[0] or "application/octet-stream")
         url = artifact_url(self.settings, scope, bucket=bucket, region=region, key=key, name=name,
                            mime_type=mime_type, size=info["size"], etag=etag, preview=preview)
@@ -203,13 +210,16 @@ class SandboxFilePublisher:
 def make_publish_sandbox_files(manager, skill_files=()):
     publisher = SandboxFilePublisher(manager, skill_files)
 
-    def publish_sandbox_files(manifest_path: str) -> dict:
-        """交付当前会话沙箱中已生成的文件，返回真实下载链接及前端文件卡片。
+    from langchain_core.tools import tool
+
+    @tool(response_format="content_and_artifact")
+    def publish_sandbox_files(manifest_path: str):
+        """交付当前会话沙箱中已生成的文件，返回交付状态、文件 ID 和文件名。系统自动展示下载链接和文件卡片，回复只说明成果，禁止输出文件地址。
 
         manifest_path 必须是 /workspace 下已保存的 JSON 清单文件路径，清单最大 64KiB。
         顶层仅允许 version（固定为 1）和 files（1–8 个文件项），禁止额外字段。
         每个 files[] 文件项必须包含 path；path 使用 /workspace 下的文件绝对路径，最多 1024 字符。
-        文件名取 path 的文件名部分，不支持 name 或 file_name；需要改名时先修改实际文件名。
+        文件名取 path 的文件名部分，不支持 name 或 file_name；剧本评估目录下 Markdown 和 PDF 文件名中的独立单词 report 自动显示为“报告”。
 
         普通 PDF 自动提供预览，不填 preview_status 或 preview_path，最小清单为
         {"version":1,"files":[{"path":"/workspace/result.pdf"}]}。
@@ -225,6 +235,11 @@ def make_publish_sandbox_files(manager, skill_files=()):
         清单格式报错后修改清单，再调用本工具；复用已生成文件，无需重新生成。
         仅负责文件交付，不执行脚本或生成文件。先等待 execute 完成再调用；最多八个文件，单文件最大100MiB。
         """
-        return publisher.publish(execution_scope(), manifest_path)
+        delivery = publisher.publish(execution_scope(), manifest_path)
+        # Keep signed URLs in ToolMessage.artifact, outside the provider payload.
+        receipt = {"status": delivery["status"], "files": [
+            {"id": item["id"], "file_name": item["file_name"]} for item in delivery["files"]
+        ]}
+        return receipt, delivery
 
     return publish_sandbox_files

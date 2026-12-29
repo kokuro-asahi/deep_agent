@@ -30,7 +30,7 @@ LibreOffice 命令和转换超时、允许访问的 COS 图片主机名。不会
 
 脚本打印包含 `manifest_path` 的 JSON；主 Agent 随后调用通用 `publish_sandbox_files`。
 交付工具读取当前 Session 的清单与文件元信息，同步 `/workspace`，确认挂载 COS 对象存在后，
-直接返回需要登录的应用下载地址，不下载、重传原文件，不渲染 PPT、不启动转换程序。
+向模型返回交付回执，由后端向客户端提供下载地址，不下载、重传原文件，不渲染 PPT、不启动转换程序。
 挂载桶、地域、路径模式由服务器 `SANDBOX_COS_BUCKET`、`SANDBOX_COS_REGION`、`SANDBOX_COS_PATH`
 配置；`.env` 路径例如 `data/{reuse_key}`，对应控制台的 `data/${reuse_key}`。
 后端 COS 凭据需要挂载桶的读取权限，长期密钥始终留在服务器。
@@ -38,7 +38,7 @@ LibreOffice 命令和转换超时、允许访问的 COS 图片主机名。不会
 manifest 格式为 `{"version":1,"files":[{"path":"/workspace/result.pptx"}]}`。
 PPT 可带 `slide_count`、`theme`、`theme_name`，预览可带 `preview_status=ready` 和
 `preview_path`（沙箱内 PDF 路径）。最多八个文件，单个原文件不超过 100MiB，PDF 预览不超过
-50MiB；拒绝目录穿越和指向工作区外部的符号链接。预览交付失败时仍返回 PPT 下载链接。
+50MiB；拒绝目录穿越和指向工作区外部的符号链接。预览交付失败时不影响 PPT 文件交付。
 
 交付结果沿用原 `files` 协议，通过 SSE、JSON 和消息历史呈现文件卡片。PDF 预览使用
 需要登录的 `/v1/artifacts/sandbox/...` 接口；服务器只代理已交付的 PDF，不执行 LibreOffice。

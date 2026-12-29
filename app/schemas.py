@@ -241,6 +241,12 @@ class ToolMessageRecord(MessageSide):
     role: Literal["tool_call", "tool_callback"]
 
 
+class ConversationEvent(BaseModel):
+    event: Literal["message.delta", "tool.call.started", "tool.call.completed", "tool.call.failed",
+                   "artifact.created", "run.failed"]
+    data: dict[str, Any]
+
+
 class ConversationMessage(BaseModel):
     message_id: str
     run_id: str
@@ -248,6 +254,7 @@ class ConversationMessage(BaseModel):
     user: MessageSide | None = None
     assistant: MessageSide | None = None
     tool_messages: list[ToolMessageRecord] = Field(default_factory=list)
+    events: list[ConversationEvent] = Field(default_factory=list)
 
 
 class ThreadMessagesResponse(BaseModel):

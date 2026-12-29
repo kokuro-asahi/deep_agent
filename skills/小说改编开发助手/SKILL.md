@@ -1,19 +1,27 @@
 ---
 name: 小说改编开发助手
-description: 阅读完整小说，评估电影、剧集或微短剧改编价值，提出改编策略与体量方案，交付五章 PDF 评估报告及完整 Markdown、JSON 底料。
+description: 阅读完整小说，评估电影、剧集或微短剧改编价值，提出改编策略与体量方案，交付五章 PDF 评估报告及情节点、名场面两份 Markdown 清单。
 metadata:
   requires: sandbox_enabled
 ---
 
 # 小说改编开发助手
 
-为制片人、导演和编剧提供原著拆解、开发判断及改编方案。沿用现有 PDF 的封面、目录、第 3 页总评、五章正文、字体、配色和图谱；主报告约 10–18 页，完整清单和分集/分序列大纲放入配套底料。
+为制片人、导演和编剧提供原著拆解、开发判断及改编方案。沿用现有 PDF 的封面、目录、第 3 页总评、五章正文、字体、配色和图谱；主报告约 10–18 页，完整清单分别导出为两份 Markdown，完整梗概和分集/分序列大纲仅保留在工作区 JSON 中。
 
 ## 输入与框架衔接
 
 - 从对话和附件取得原文、书名、作者、改编形态（`movie` / `series` / `short_drama`）、可选体量及书评。只询问缺失的原文或目标形态；作者未知填 `null`，体量未指定则由分析提出建议。
 - Word/PDF 使用附件的 `parsed_document.markdown_paths` 正文；TXT 直接读取。保留原始章节标题；无法确认全文或结局时说明缺口，不交付冒充完整的评估。
 - 文件读写、搜索、任务分派、进度和续做沿用框架工具。工作目录为 `/workspace/novel-adaptation/`（已有其他项目时使用独立子目录）；本技能脚本位于 `/skills/小说改编开发助手/scripts/`，由主 Agent 在沙箱执行。
+
+## 沙盒辅助工具
+
+以下命令在技能的 scripts 目录执行，示例路径按实际工作区调整。不要安装额外依赖。
+
+- 首次运行或排查渲染问题时执行 `python3 check_runtime.py core`，检查 PDF 字体和 Pillow。
+- 仅当框架未提供可用正文且有原始 DOCX 时，执行 `python3 check_runtime.py docx`，通过后运行 `python3 extract_docx.py /workspace/原文.docx /workspace/novel-adaptation/原文.txt`。使用新的输出路径，核对首尾章节和表格内容，不对图片做 OCR。
+- 终稿校验通过后，如需核对第五章各类占比，运行 `python3 generate_scene_type_chart.py /workspace/novel-adaptation/key_scenes.json /workspace/novel-adaptation/分类预览.png`。统计全部场面，无场面时跳过。预览图仅供内部使用，不放入交付目录。
 
 ## 执行
 
@@ -31,12 +39,12 @@ metadata:
 
 2. **受众与对标研究**：优先使用用户提供的书评，通过 `bocha_search` 检索书名、作者和相关平台（豆瓣、知乎、晋江/起点/番茄、微博/小红书、B站），按题材选取有效渠道；核实同类已播作品。搜索或访问失败时记录限制并继续文本评估，不把“未检索到”写成“没有读者”。视频改编观众与原著读者分开说明。
 3. **综合分析**：依据 [report-schema.md](references/report-schema.md) 写出五份报告 JSON。判断落到具体事件、章节和人物选择；改编建议说明保留什么、改动什么、损失什么及如何补偿。按形态规划时长/集数、阶段节奏和完整逐集/分序列大纲；新增剧情明确标注为改编设计。
-4. **校验与交付**：运行下列命令，修复实际报错，抽查生成的 PDF 封面、目录页码和内页排版，再通过 `publish_sandbox_files` 发布 PDF 与底料目录中的全部文件，使用工具返回的真实链接。
+4. **校验与交付**：运行下列命令，修复实际报错，抽查生成的 PDF 封面、目录页码和内页排版，再通过 `publish_sandbox_files` 仅发布本次生成的 PDF 和下表两份附件，显式指定三个文件路径，禁止整目录发布或附带旧文件、内部 JSON 和其他文档，核对发布结果中的三个文件名。
 
 ```bash
 python3 /skills/小说改编开发助手/scripts/validate_final.py /workspace/novel-adaptation
 python3 /skills/小说改编开发助手/scripts/generate_pdf_report.py /workspace/novel-adaptation --output "/workspace/novel-adaptation/交付/《书名》影视化改编开发评估报告.pdf"
-python3 /skills/小说改编开发助手/scripts/export_ai_sources.py /workspace/novel-adaptation --output "/workspace/novel-adaptation/交付/底料与AI源文档"
+python3 /skills/小说改编开发助手/scripts/export_ai_sources.py /workspace/novel-adaptation --output "/workspace/novel-adaptation/交付"
 ```
 
 ## 交付契约
@@ -49,7 +57,17 @@ python3 /skills/小说改编开发助手/scripts/export_ai_sources.py /workspace
 | 03 受众反馈分析 | 来源、情感标签、讨论焦点及改编动作；无有效样本时保留紧凑声明卡 |
 | 04 全书情节点地图 | 段落密度图、阶段概要与改编取舍评级 |
 | 05 原著名场面清单 | 情感分布图、精选 8–12 场（不足则如实列出）及拍摄建议 |
-| 底料与AI源文档 | 原有四份 `.md`：小说信息总览与完整梗概、原著诊断与完整改编方案、全书情节点完整清单、原著名场面完整摘录；`json/` 中保存意图及五份报告 JSON |
+| 附件一 | 全书情节点完整清单.md |
+| 附件二 | 原著名场面完整摘录.md |
+
+最终回复只给出《书名》影视化改编开发评估报告.pdf 和上述两份附件的名称。将书名替换为实际书名。
+
+## 写作与复核
+
+- 总评第一句给出开发建议和决定性依据。写清哪项风险会改变结论、下一步如何验证。删掉“各有优劣”“值得进一步探讨”等没有具体判断的收尾。
+- 优先核实 3–5 部同类已播作品，逐部说明可借鉴的具体叙事手法及原著无法照搬的原因。资料不足时只写已核实的作品。
+- 保、改、删、补分别落到具体情节，避免同一建议反复出现。电影交代主冲突如何在片长内收束，剧集交代各阶段的追看动力，微短剧交代开场冲突和集尾悬念如何兑现。
+- 书评按来源去重，区分对原著的评价和对已有改编的评价。将具体争议对应到人物或情节，给出改编动作。样本有限时标明范围，不能将个别热评推广到全体受众。
 
 ## 分析约束
 
@@ -57,3 +75,5 @@ python3 /skills/小说改编开发助手/scripts/export_ai_sources.py /workspace
 - 四档建议为 `strong` / `conditional` / `caution` / `reject`。依据故事、形态、制作条件和已知市场信息给出理由；未知版权价格、预算或发行条件时列为待验证前提，不承诺收益或审核结果。
 - 人物驱动力结合故事类型判断：任务故事关注目标、选择与代价；爱情关注关系为何变化；群像关注人物如何共同推动主线。避免凭字数、题材或固定结构模板直接判定适配与否。
 - 用具体事件和清楚句子写报告；正文不展示调度过程。原著和读者的真实引文保留原貌。
+
+文件发布成功后，只说明交付成果和文件名。系统自动提供下载链接和文件卡片，回复中不得生成、复制或拼接文件地址。

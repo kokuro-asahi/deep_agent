@@ -2,6 +2,11 @@
 
 from io import BytesIO
 import re
+import os
+import subprocess
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from threading import BoundedSemaphore
 from pathlib import PurePosixPath
 from urllib.parse import quote
 from zipfile import BadZipFile, ZipFile
@@ -115,6 +120,8 @@ def _file_kind(path):
     suffix = PurePosixPath(path).suffix.lower()
     if suffix in TEXT_EXTENSIONS or not suffix:
         return 'text', 'text/plain'
+    if suffix in {'.doc', '.pptx'}:
+        return 'office', 'application/pdf'
     if suffix == '.pdf':
         return 'pdf', 'application/pdf'
     if suffix == '.xlsx':
@@ -171,7 +178,7 @@ def preview_workspace_file(settings, user_id, thread_id, path):
             return dict(data, kind='unsupported', reason='该文件为二进制内容，请下载后查看')
         return dict(data, text=content.decode('utf-8-sig', errors='replace'),
                     truncated=size > MAX_TEXT_PREVIEW_BYTES)
-    if kind in {'image', 'pdf', 'docx', 'excel'} and size > MAX_MEDIA_PREVIEW_BYTES:
+    if kind in {'image', 'pdf', 'docx', 'excel', 'office'} and size > MAX_MEDIA_PREVIEW_BYTES:
         return dict(data, kind='unsupported', reason='文件超过 50 MB，请下载后查看')
     return data
 
@@ -193,6 +200,42 @@ def _legacy_excel(content):
                 and re.search(r'<table[\s>]', start) and re.search(r'<tr[\s>]', start))
 
 
+_office_slots = BoundedSemaphore(2)
+
+
+def _office_pdf(settings, suffix, content):
+    if suffix == '.doc' and not content.startswith(bytes.fromhex('D0CF11E0A1B11AE1')):
+        raise HTTPException(415, '无法识别 DOC 文件，请下载后查看')
+    if not _office_slots.acquire(blocking=False):
+        raise HTTPException(503, '预览服务繁忙，请稍后重试')
+    try:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / ('preview' + suffix)
+            source.write_bytes(content)
+            result = subprocess.run([
+                getattr(settings, 'ppt_preview_command', 'libreoffice'),
+                '-env:UserInstallation=' + (root / 'profile').as_uri(),
+                '--headless', '--norestore', '--convert-to',
+                'pdf:impress_pdf_Export' if suffix == '.pptx' else 'pdf:writer_pdf_Export',
+                '--outdir', directory, str(source),
+            ], cwd=directory, env={'HOME': directory, 'PATH': os.defpath, 'LANG': 'C.UTF-8'},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=getattr(settings, 'ppt_preview_timeout_seconds', 90))
+            output = root / 'preview.pdf'
+            if result.returncode or not output.is_file():
+                raise HTTPException(415, '文档转换失败，请检查文件是否损坏或加密')
+            if output.stat().st_size > MAX_MEDIA_PREVIEW_BYTES:
+                raise HTTPException(413, '转换后的 PDF 超过 50 MB，请下载原文件查看')
+            return output.read_bytes()
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, '文档预览超时，请下载后查看') from None
+    except OSError:
+        raise HTTPException(503, '文档转换服务不可用，请下载后查看') from None
+    finally:
+        _office_slots.release()
+
+
 def workspace_file_content(settings, user_id, thread_id, path, *, download=False):
     path, client, bucket, key, metadata = _workspace_file(settings, user_id, thread_id, path)
     name = quote(PurePosixPath(path).name, safe='')
@@ -208,14 +251,14 @@ def workspace_file_content(settings, user_id, thread_id, path, *, download=False
             })
         except Exception as exc:
             raise _file_error(exc) from exc
-    if kind not in {'image', 'pdf', 'docx', 'excel'}:
+    if kind not in {'image', 'pdf', 'docx', 'excel', 'office'}:
         raise HTTPException(status_code=415, detail='该格式请使用文本预览或下载查看')
     content = _read_file(client, bucket, key, metadata, MAX_MEDIA_PREVIEW_BYTES)
     # Some exporters use the .xls suffix for an OOXML workbook.
-    archive_format = kind == 'docx' or (kind == 'excel' and (
+    archive_format = path.lower().endswith('.pptx') or kind == 'docx' or (kind == 'excel' and (
         path.lower().endswith('.xlsx') or content.startswith(b'PK\x03\x04')))
     if archive_format:
-        required = 'word/document.xml' if kind == 'docx' else 'xl/workbook.xml'
+        required = {'office': 'ppt/presentation.xml', 'docx': 'word/document.xml', 'excel': 'xl/workbook.xml'}[kind]
         # Bound the archive before a browser expands it. Downloads remain available
         # for files that are too large or cannot be rendered.
         try:
@@ -228,7 +271,7 @@ def workspace_file_content(settings, user_id, thread_id, path, *, download=False
                         or '[Content_Types].xml' not in names or any(item.flag_bits & 1 for item in entries)):
                     raise BadZipFile()
         except (BadZipFile, ValueError):
-            raise HTTPException(status_code=415, detail=('Word ' if kind == 'docx' else 'Excel ') + '文档无法读取，请检查文件是否损坏或加密，或下载后查看') from None
+            raise HTTPException(status_code=415, detail={'office': 'PPTX ', 'docx': 'Word ', 'excel': 'Excel '}[kind] + '文档无法读取，请检查文件是否损坏或加密，或下载后查看') from None
     if kind == 'excel' and not archive_format and not content.startswith(bytes.fromhex('D0CF11E0A1B11AE1')):
         if not _legacy_excel(content):
             raise HTTPException(status_code=415, detail='无法识别 Excel 格式，请另存为 XLSX 后重试或下载原文件')
@@ -237,6 +280,10 @@ def workspace_file_content(settings, user_id, thread_id, path, *, download=False
             'Content-Disposition': f"attachment; filename*=UTF-8''{name}",
             'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
         })
+    if kind == 'office':
+        content = _office_pdf(settings, PurePosixPath(path).suffix.lower(), content)
+        archive_format = False
+        name = name.rsplit('.', 1)[0] + '.pdf'
     signatures = {'image/png': content.startswith(b'\x89PNG\r\n\x1a\n'),
                   'image/jpeg': content.startswith(b'\xff\xd8\xff'),
                   'image/gif': content.startswith((b'GIF87a', b'GIF89a')),

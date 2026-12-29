@@ -3,6 +3,7 @@
 from psycopg.types.json import Jsonb
 
 from app.business_store import business_store
+from app.file_links import downloads, repair_links, repaired_deltas
 
 
 def setup_run_events(conn):
@@ -28,6 +29,23 @@ class RunEventStore:
                 SELECT run_id, user_id, thread_id, status, message, usage, error, created_at, completed_at
                 FROM agent_runs WHERE user_id=%s AND run_id=%s
             """, (user_id, run_id)).fetchone()
+
+    def repair_delivery(self, row, replay=False):
+        """Read only the authenticated run's original artifacts for legacy links."""
+        with self.connection() as conn:
+            records = conn.execute("""
+                SELECT content FROM agent_messages
+                WHERE user_id=%s AND run_id=%s AND role='assistant'
+            """, (row["user_id"], row["run_id"])).fetchall()
+            files = downloads(block for record in records for block in record["content"])
+            fixed = repair_links(row["message"], files)
+            if not replay or fixed == row["message"]:
+                return fixed, {}
+            deltas = conn.execute("""
+                SELECT sequence, event, data FROM agent_run_events
+                WHERE run_id=%s AND event='message.delta' ORDER BY sequence
+            """, (row["run_id"],)).fetchall()
+            return fixed, repaired_deltas(deltas, files)
 
     def latest_run(self, user_id, thread_id):
         with self.connection() as conn:

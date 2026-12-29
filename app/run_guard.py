@@ -15,6 +15,7 @@ import psycopg
 from fastapi import HTTPException
 from psycopg.rows import dict_row
 
+from app.sandbox.locks import SandboxOperations
 from app.errors import AppError, ErrorCode, error_info, raise_thread_not_found
 
 
@@ -41,7 +42,9 @@ class RunGuard:
             business.database_uri(), autocommit=True, row_factory=dict_row, connect_timeout=5,
         ))
         self.conn = None
-        self.operations = threading.RLock()
+        self.operations = SandboxOperations()
+        self.lifecycle_lock = threading.Lock()
+        self.handle_users = 0
         self.db_lock = threading.RLock()
         self.heartbeat_task = None
         self.failure = None
@@ -119,7 +122,7 @@ class RunGuard:
             return
         clean = True
         try:
-            if manager and self.used_sandbox:
+            if manager:
                 from app.agent import join_thread
                 await join_thread(manager.finish_run, self)
         except Exception:

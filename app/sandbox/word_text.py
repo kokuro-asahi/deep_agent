@@ -103,8 +103,7 @@ def read_docx(source):
     except (BadZipFile, ET.ParseError, KeyError, RuntimeError):
         raise ExtractionError("invalid_word") from None
     size = 0
-    for index, block in enumerate(blocks, 1):
-        block["index"] = index
+    for block in blocks:
         text = block.get("text", "") or "\n".join("\t".join(row) for row in block.get("rows", []))
         size += len(text.encode("utf-8"))
         if size > MAX_TEXT_BYTES:
@@ -173,7 +172,6 @@ def extract(source, root, expected_sha, max_input_bytes, kind, office_command):
         blocks = read_docx(docx)
         with (temp / "document.md").open("w", encoding="utf-8") as out:
             for block in blocks:
-                out.write(f"## 内容块 {block['index']}\n\n")
                 if block["type"] == "table":
                     width = max(map(len, block["rows"]))
                     out.write("| " + " | ".join(f"列 {n}" for n in range(1, width + 1)) + " |\n")
@@ -185,7 +183,7 @@ def extract(source, root, expected_sha, max_input_bytes, kind, office_command):
                     out.write(block["text"])
                 out.write("\n\n")
         warnings = ["仅提取正文、表格文字及页眉页脚和脚注文字；不识别图片，不还原完整排版。",
-                    "Word 页码依赖排版，本次提取不提供可靠页码，请按内容块引用。"]
+                    "Word 页码依赖排版，本次提取不提供可靠页码。"]
         (temp / "structure.json").write_text(json.dumps(dict(format=kind, blocks=blocks,
             page_numbers_available=False, warnings=warnings), ensure_ascii=False), encoding="utf-8")
         root.mkdir(parents=True, exist_ok=True)
@@ -196,9 +194,11 @@ def extract(source, root, expected_sha, max_input_bytes, kind, office_command):
             data = (temp / name).read_bytes()
             if len(data) > MAX_ZIP_BYTES:
                 raise ExtractionError("limit_exceeded")
+            if name == "document.md":
+                line_count = data.count(b"\n")
             (root / name).write_bytes(data)
             files[name] = dict(size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
-    return dict(status="ready", block_count=len(blocks), warnings=warnings, files=files)
+    return dict(status="ready", line_count=line_count, warnings=warnings, files=files)
 
 
 def main():

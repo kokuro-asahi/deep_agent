@@ -10,6 +10,13 @@ export function workspaceFileUrl(threadId, path, download = false) {
 export default function WorkspaceFilePreview({ state, workspace }) {
   const preview = state.filePreview, data = preview.data;
   const [source, setSource] = useState(false), [mediaError, setMediaError] = useState(false);
+  const [pdfUrl, setPdfUrl] = useState('');
+  useEffect(() => {
+    if (!data?.pdf) return;
+    const url = URL.createObjectURL(data.pdf);
+    setPdfUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [data?.pdf]);
   const back = useRef(null);
   useEffect(() => { back.current?.focus(); }, []);
   const markdown = /\.(md|markdown)$/i.test(preview.path);
@@ -33,7 +40,7 @@ export default function WorkspaceFilePreview({ state, workspace }) {
       {data?.kind === 'video' && (mediaError ? <p className="workspace-files-error" role="alert">视频加载失败，可重新打开预览或下载查看。</p>
         : <video className="video-artifact-player" controls playsInline preload="metadata" aria-label={preview.name}
           src={contentUrl} onError={() => setMediaError(true)} />)}
-      {data?.kind === 'pdf' && <><iframe className="workspace-preview-pdf" title={`${preview.name} 文件预览`} src={`${contentUrl}#view=FitH`} referrerPolicy="no-referrer" />
+      {(data?.kind === 'pdf' || (data?.kind === 'office' && pdfUrl)) && <><iframe className="workspace-preview-pdf" title={`${preview.name} 文件预览`} src={`${data.pdf ? pdfUrl : contentUrl}#view=FitH`} referrerPolicy="no-referrer" />
         <p className="workspace-preview-notice">若浏览器无法显示 PDF，可下载后查看。</p></>}
       {data?.kind === 'excel' && <ExcelPreview key={preview.path} workbook={data.workbook} />}
       {data?.kind === 'docx' && <>

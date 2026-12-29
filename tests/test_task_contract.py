@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -37,7 +38,7 @@ def test_structured_input_authorization_ignores_paths_in_prose_and_outputs(sandb
     assert backend.write(backend.inputs[0], "覆盖原稿").error
 
 
-@pytest.mark.parametrize("path", ["/etc/passwd", "/workspace/../other", "/workspace", "/workspace/a/../b"])
+@pytest.mark.parametrize("path", ["/skills/", "/skills/foo", "/skills/foo/examples/", "/skills/foo/../other/x", "/etc/passwd", "/workspace/../other", "/workspace", "/workspace/a/../b"])
 def test_contract_rejects_unsafe_inputs(path):
     with pytest.raises(ValueError, match="子任务模板无效"):
         parse_task_contract(json.dumps(contract(inputs=[{"path": path}])))
@@ -71,10 +72,10 @@ def test_bare_resume_never_enters_queue(monkeypatch, description):
 
 def test_worker_rejects_old_queued_resume_and_returns_failure_to_parent():
     queue = MemoryQueue()
-    queue.enqueue(SCOPE, "writer", "Resumed", 32)
+    queue.enqueue(SCOPE, "writer", "Resumed")
     runtime = SimpleNamespace(get_subagent=lambda *a, **kw: pytest.fail("model called"))
     worker = SubagentWorker(settings(), queue, runtime)
-    asyncio.run(worker.execute(queue.claim(worker.worker_id)))
+    asyncio.run(worker.execute(queue.claim(worker.worker_id, 4)))
     payload = json.loads(_native_result(queue.rows["sub_1"])["messages"][0].text)
     assert payload["status"] == "failed"
     assert "续做" in payload["error"]
@@ -274,8 +275,8 @@ def test_partial_task_continues_only_remaining_units_in_new_directory(sandbox):
     first_path = backend.directory + "/first.md"
     continuation = contract(inputs=[{"path": first_path}], outputs=[outputs[1]],
                             resume="第一单元已验收；只补第二单元，保持原验收标准")
-    queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "writer", json.dumps(continuation), 32)
-    second_row = queue.claim("worker")
+    queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "writer", json.dumps(continuation))
+    second_row = queue.claim("worker", 4)
     asyncio.run(worker.execute(second_row))
     finished = queue.rows[second_row["task_id"]]
     assert finished["status"] == "completed", finished["error"]
@@ -288,3 +289,22 @@ def test_child_budget_is_independent_and_backwards_compatible():
     assert subagent_tool_limit(SimpleNamespace(max_tool_calls=50)) == 50
     assert subagent_tool_limit(SimpleNamespace(max_tool_calls=50, subagent_max_tool_calls=12)) == 12
     assert subagent_tool_limit(SimpleNamespace(max_tool_calls=50, subagent_max_tool_calls=0)) == 0
+
+
+def test_skill_input_preflight_uses_selected_readonly_catalog(sandbox):
+    skill = "input-lab-screenwriting"
+    path = f"/skills/{skill}/examples/06-screenplay-cn.md"
+    data = contract(inputs=[{"path": path}])
+    backend, _, _ = workspace_for(sandbox, instructions=json.dumps(data))
+    parsed = parse_task_contract(json.dumps(data))
+    with pytest.raises(ValueError, match="未启用"):
+        backend.preflight_inputs(parsed)
+    backend.active_skill_ids = (skill,)
+    sandbox.manager.settings.agent_filesystem_root = str(Path(__file__).resolve().parents[1])
+    backend.preflight_inputs(parsed)
+    assert backend.write(path, "覆盖").error
+    parsed.inputs[0].path += ".missing"
+    with pytest.raises(ValueError, match="必读输入不可用"):
+        backend.preflight_inputs(parsed)
+    parsed.inputs[0].required = False
+    backend.preflight_inputs(parsed)

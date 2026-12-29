@@ -1,4 +1,6 @@
 import json
+from dataclasses import dataclass
+from importlib import import_module
 from collections.abc import Callable
 from datetime import datetime
 from http.client import HTTPResponse
@@ -228,18 +230,36 @@ def _parse_bocha_content(content: Any) -> Any:
     return content
 
 
+@dataclass(frozen=True)
+class ToolGroup:
+    flag: str
+    module: str
+    names: tuple[str, ...]
+    main_only: bool = False
+
+
+OPTIONAL_TOOL_GROUPS = (
+    ToolGroup("image_generation_enabled", __name__, ("generate_image",)),
+    ToolGroup("video_generation_enabled", "app.video_generation", (
+        "submit_image_video", "submit_audio_video", "get_video_status", "download_video",
+    ), main_only=True),
+)
+OPTIONAL_TOOL_NAMES = frozenset(name for group in OPTIONAL_TOOL_GROUPS for name in group.names)
+
+
+def enabled_tool_groups() -> tuple[ToolGroup, ...]:
+    settings = get_settings()
+    return tuple(group for group in OPTIONAL_TOOL_GROUPS if getattr(settings, group.flag, False))
+
+
 def get_agent_tools(active_skill_ids: tuple[str, ...] = ()) -> list[Callable[..., Any]]:
-    built_in_tools: list[Callable[..., Any]] = [
-        get_current_time,
-        bocha_search,
-    ]
-    if get_settings().image_generation_enabled:
-        built_in_tools.append(generate_image)
-    if getattr(get_settings(), "video_generation_enabled", False):
-        from app.video_generation import submit_image_video, submit_audio_video, get_video_status, download_video
-        built_in_tools.extend([submit_image_video, submit_audio_video, get_video_status, download_video])
+    built_in_tools = [get_current_time, bocha_search]
+    for group in enabled_tool_groups():
+        module = import_module(group.module)
+        built_in_tools.extend(getattr(module, name) for name in group.names)
     skill_tools = skill_tool_registry.tools_for(active_skill_ids)
-    built_in_names = {tool.__name__ for tool in built_in_tools}
+    # Disabled built-ins must not reappear through a skill with the same name.
+    built_in_names = OPTIONAL_TOOL_NAMES.union(tool.__name__ for tool in built_in_tools)
     duplicate_names = built_in_names.intersection(tool.__name__ for tool in skill_tools)
     if duplicate_names:
         raise RuntimeError(f"Skill tool conflicts with built-in tool: {', '.join(sorted(duplicate_names))}")

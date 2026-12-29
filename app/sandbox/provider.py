@@ -1,13 +1,30 @@
 """The E2B-compatible AGS transport. No credentials enter agent tool arguments."""
 
+import io
 import logging
 import re
 import shlex
+import zipfile
+from uuid import uuid4
 
 from app.errors import AppError, ErrorCode
 
 
 logger = logging.getLogger(__name__)
+
+
+def _skill_archive(skill_files):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path, content in skill_files:
+            relative = path.removeprefix("/skills/")
+            if (relative == path or "\\" in relative or "\x00" in relative
+                    or any(part in {"", ".", ".."} for part in relative.split("/"))):
+                raise ValueError("Invalid sandbox skill path")
+            archive.writestr(relative, content)
+        if not archive.filelist:
+            return None
+    return buffer.getvalue()
 
 
 class SandboxMissing(Exception):
@@ -120,13 +137,15 @@ class TencentProvider:
         root_result = self.run(sandbox, "mkdir -p /skills && chmod 755 /skills", timeout=30, user="root", cwd="/")
         if root_result.exit_code != 0:
             raise AppError(ErrorCode.SANDBOX_UNAVAILABLE, "沙箱技能目录初始化失败")
-        for path, content in skill_files:
-            parent = path.rsplit("/", 1)[0]
-            result = self.run(sandbox, f"mkdir -p -- {shlex.quote(parent)}", timeout=30, user="root", cwd="/")
-            if result.exit_code != 0:
-                raise AppError(ErrorCode.SANDBOX_UNAVAILABLE, "沙箱技能目录创建失败")
-            sandbox.files.write(path, content, user="root", request_timeout=30)
-        result = self.run(sandbox, "chmod -R a-w /skills && sync", timeout=30, user="root", cwd="/")
+        archive = _skill_archive(skill_files)
+        command = "chmod -R a-w /skills && sync"
+        if archive is not None:
+            # Keep the temporary package outside the persistent workspace.
+            package = f"/root/skills-{uuid4().hex}.zip"
+            sandbox.files.write(package, archive, user="root", request_timeout=30)
+            command = (f"trap 'unlink {package}' EXIT; "
+                       f"umask 022 && python3 -m zipfile -e {package} /skills && {command}")
+        result = self.run(sandbox, command, timeout=30, user="root", cwd="/")
         if result.exit_code != 0:
             raise AppError(ErrorCode.SANDBOX_UNAVAILABLE, "沙箱技能初始化失败")
 

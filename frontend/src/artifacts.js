@@ -24,6 +24,7 @@ export function pdfPreviewUrl(metadata) {
 export function safeHttpUrl(value) {
   if (typeof value !== "string") return "";
   if (isSandboxArtifactUrl(value)) return workspaceUrl(value);
+  if (value.includes("/v1/artifacts/sandbox/")) return "";
   if (/^(?:\/_ui)?\/v1\/threads\/[A-Za-z0-9_-]+\/files\/content\?/.test(value)) {
     try {
       const url = new URL(value, 'https://workspace.invalid');

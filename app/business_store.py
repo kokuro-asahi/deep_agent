@@ -25,7 +25,10 @@ class BusinessStore:
         retry_sync(self._start_pool, attempts=3, initial_delay=0.5)
 
     def _start_pool(self) -> None:
-        self.pool = ConnectionPool(conninfo=self.database_uri(), kwargs={"row_factory": dict_row}, open=True)
+        self.pool = ConnectionPool(
+            conninfo=self.database_uri(), kwargs={"row_factory": dict_row},
+            min_size=self.settings.pg_pool_min, max_size=self.settings.pg_pool_max, open=True,
+        )
         try:
             self.setup()
         except Exception:
@@ -51,6 +54,8 @@ class BusinessStore:
         with self.connection() as conn:
             from app.subagent_store import setup_subagents
 
+            # Uvicorn workers may start concurrently against an empty schema.
+            conn.execute("SELECT pg_advisory_xact_lock(731421, 1)")
             setup_subagents(conn)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS app_users (
@@ -826,6 +831,29 @@ class BusinessStore:
                 (user_id, thread_id, sequence_values),
             ).fetchall()
 
+            # One ordered read per page. Live runs are replayed by the SSE subscription.
+            events = conn.execute(
+                """
+                SELECT e.run_id, e.event, e.data
+                FROM agent_run_events e JOIN agent_runs r ON r.run_id = e.run_id
+                WHERE r.user_id = %s AND r.thread_id = %s AND e.run_id = ANY(%s)
+                  AND r.status IN ('completed', 'failed', 'cancelled')
+                  AND e.event IN ('message.delta', 'tool.call.started', 'tool.call.completed',
+                                  'tool.call.failed', 'artifact.created', 'run.failed')
+                ORDER BY e.run_id, e.sequence
+                """,
+                (user_id, thread_id, list({row["run_id"] for row in messages})),
+            ).fetchall()
+
+        timelines: dict[str, list[dict[str, Any]]] = {}
+        for row in events:
+            timeline = timelines.setdefault(row["run_id"], [])
+            event, data = row["event"], row["data"]
+            if event == "message.delta" and timeline and timeline[-1]["event"] == event:
+                timeline[-1]["data"]["text"] += data["text"]
+            else:
+                timeline.append({"event": event, "data": data})
+
         grouped: dict[int, list[dict[str, Any]]] = {}
         for message in messages:
             grouped.setdefault(message["sequence"], []).append(message)
@@ -843,6 +871,7 @@ class BusinessStore:
                     "sequence": sequence,
                     "user": self._message_side(user_msg),
                     "assistant": self._message_side(assistant_msg),
+                    "events": timelines.get(first["run_id"], []),
                     "tool_messages": [
                         {"role": item["role"], **self._message_side(item)}
                         for item in items

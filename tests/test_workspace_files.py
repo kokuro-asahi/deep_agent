@@ -331,3 +331,32 @@ def test_excel_wrong_suffix_still_validates_archive(files_api):
             archive.writestr(member, '<document/>')
         files_api.content = data.getvalue()
         assert files_api.client.get('/v1/threads/thread_a/files/content', params=params).status_code == expected
+
+
+@pytest.mark.parametrize('suffix', ['doc', 'pptx'])
+def test_office_preview_and_original_download(files_api, monkeypatch, suffix):
+    base = '/v1/threads/thread_a/files/'
+    params = {'path': '/workspace/report.' + suffix.upper()}
+    files_api.content = b'broken'
+    assert files_api.client.get(base + 'preview', params=params).json()['kind'] == 'office'
+    assert files_api.client.get(base + 'content', params=params).status_code == 415
+    if suffix == 'doc':
+        files_api.content = bytes.fromhex('D0CF11E0A1B11AE1')
+    else:
+        stream = BytesIO()
+        with ZipFile(stream, 'w') as archive:
+            archive.writestr('[Content_Types].xml', '')
+            archive.writestr('ppt/presentation.xml', '')
+        files_api.content = stream.getvalue()
+
+    def convert(args, **kwargs):
+        workspace.Path(kwargs['cwd'], 'preview.pdf').write_bytes(b'%PDF-test')
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(workspace.subprocess, 'run', convert)
+    result = files_api.client.get(base + 'content', params=params)
+    assert result.content == b'%PDF-test'
+    assert result.headers['content-type'] == 'application/pdf'
+    assert 'report.pdf' in result.headers['content-disposition']
+    assert files_api.client.get(base + 'content', params=dict(params, download=True),
+                                follow_redirects=False).status_code == 307

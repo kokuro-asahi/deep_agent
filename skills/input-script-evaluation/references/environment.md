@@ -32,7 +32,7 @@ python3 -m pip install --user --timeout 10 --retries 1 --index-url https://mirro
 CLI 成功时标准输出仅为一份 JSON，包含 `status`、`path`、`pages`、`total_score`、
 `grade`、`track`、`manifest_path` 和两份 `files`；待评报告 `total_score` 为 `null`。
 `version: 1` 清单同时列出 Markdown 和 PDF，检查后调用 `publish_sandbox_files`
-发布真实下载链接。错误写入标准错误流，非零退出时不得声称生成或交付成功。
+发布文件。错误写入标准错误流，非零退出时不得声称生成或交付成功。
 
 PDF 与清单均使用新路径，不覆盖历史版本；可用 `--manifest` 指定新清单路径。
 修改技能后重启后端，并在新建对话时选择；已有沙箱不会热更新技能资源。

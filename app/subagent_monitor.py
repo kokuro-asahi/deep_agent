@@ -6,6 +6,7 @@ from time import time_ns
 
 from langchain_core.callbacks import AsyncCallbackHandler
 
+from app.model_retry import current_attempt
 from app.usage import usage_from_message
 
 
@@ -28,6 +29,9 @@ class SubagentMonitor(AsyncCallbackHandler):
 
     async def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
         self.model_run = run_id
+        attempt = current_attempt.get()
+        if attempt and attempt.previous_id:
+            self.state["retries"] += 1
         self.state.update(phase="waiting", model_calls=self.state["model_calls"] + 1,
                           model_started_at_ms=now_ms(), model_ended_at_ms=None,
                           first_chunk_at_ms=None, last_chunk_at_ms=None, chunks=0)

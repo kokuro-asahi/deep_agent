@@ -508,6 +508,8 @@ def _tool_callback_record(message: Any) -> dict[str, Any] | None:
     if message_type != "tool" and class_name != "ToolMessage":
         return None
     content = getattr(message, "content", "")
+    if getattr(message, "name", None) == "publish_sandbox_files" and isinstance(getattr(message, "artifact", None), dict):
+        content = message.artifact
     status = getattr(message, "status", None) or "completed"
     return {
         "type": "tool_callback",

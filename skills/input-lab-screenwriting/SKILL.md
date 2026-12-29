@@ -29,7 +29,7 @@ metadata:
 | 05 分场大纲 | 剧本大纲或已有序列、分场规划                     | [分场大纲](references/stages/05-scene-outline.md) | [分场大纲](examples/05-scene-outline.md)                                                                                                                                                |
 | 06 剧本正文 | 分场大纲、人物及连续性依据，或用户直接指定的场面 | [剧本正文](references/stages/06-screenplay.md)    | [国内完整稿](examples/06-screenplay-cn.md) · [好莱坞中文节选](examples/format/06-screenplay-hollywood-zh.fountain) · [好莱坞英文节选](examples/format/06-screenplay-hollywood.fountain) |
 
-- 写入、续做或改稿时，依照[项目文件与改稿联动](references/project-workflow.md)保存阶段文件、记录准确的引用版本并检查影响。交付链接和一句关键变化足够，正文与内部检查分开。
+- 写入、续做或改稿时，依照[项目文件与改稿联动](references/project-workflow.md)保存阶段文件、记录准确的引用版本并检查影响。交付文件名和一句关键变化足够，正文与内部检查分开。
 - 首写梗概或重做故事走向时，按[梗概前对齐](references/stages/02-synopsis.md)检查关键要素，用几句话讲通从触发事件到最后行动的因果。用户还没想清时，先给有行动和后果的暂拟方案，再对齐最影响走向的一项。素材已足够时，结合用户原始想法和已对齐的故事线，按[梗概写作与审稿](references/craft/craft-synopsis.md)起稿、复核和修订。
 - 写或审[人物小传](references/stages/03-characters.md)时，用六项标准发展人物。完稿后暂时放下梗概，给角色一个新麻烦，验证能否从小传推断其第一步行动、会向谁求助以及惯用办法可能造成的错误。
 - 第一次搭全片大纲时，按故事问题推荐[结构模型](references/structure-models.md)，确认主选，提醒可给参考影片。用户选定参考片时，依[参考影片结构研究](references/film-structure-research.md)联网核验并提炼。大纲按幕 → 序列或节拍交付，分场继承幕与序列或节拍并展开至场。
@@ -57,9 +57,11 @@ metadata:
 需要前序结果才能确定的情节先解决依赖，不能为了并行让多个写作者自行改动共同设定。
 
 台账 `save` 返回 `file`、`ref` 和自动生成的 `manifest_path`。主 Agent 核对正文及覆盖范围后，
-调用 `publish_sandbox_files(manifest_path=实际返回的路径)`，用真实下载链接交付阶段源稿。
+调用 `publish_sandbox_files(manifest_path=实际返回的路径)`，确认阶段源稿已发布。
 重新交付已有版本时用 `publish <阶段@版本>` 生成新的清单，台账 `status` 用于查稿，不负责发布。
 PDF／DOCX 仍按[成稿格式](references/delivery-format.md)处理；本技能未自带这些格式的排版器，
 不能把 Markdown 或 Fountain 改扩展名当作正式 PDF／DOCX。需要正式排版且环境不支持时，
 交付可编辑源稿并说明分页验证状态。
 配置与示例命令见[运行环境](references/environment.md)。
+
+文件发布成功后，只说明交付成果和文件名。系统自动提供下载链接和文件卡片，回复中不得生成、复制或拼接文件地址。

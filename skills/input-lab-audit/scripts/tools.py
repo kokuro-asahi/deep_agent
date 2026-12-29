@@ -12,6 +12,7 @@ def create_tools(context):
         评分和风险等级由技能渲染器计算。成功后核对报告，用 publish_sandbox_files 发布 manifest_path。
         """
         report = AuditReport.model_validate(report)
-        return context.render("/workspace/film-audit", report.renderer_data())
+        return context.render("/workspace/film-audit", report.renderer_data(),
+                              report_name=(report.title, "电影剧本内容合规审核报告"))
 
     return [submit_film_audit]

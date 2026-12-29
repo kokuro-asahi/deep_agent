@@ -1,8 +1,8 @@
 """DeepAgents 0.7.35 protocol adapter and selected, read-only skills view."""
 
 from functools import wraps
-import asyncio
 import json
+from inspect import signature
 from pathlib import PurePosixPath
 import shlex
 
@@ -16,6 +16,11 @@ from deepagents.backends.sandbox import BaseSandbox
 from langgraph.config import get_config
 
 from app.errors import AppError, ErrorCode
+
+
+async def _run_file_tool(method, *args, **kwargs):
+    from app.agent import join_thread
+    return await join_thread(method, *args, **kwargs)
 
 
 def execution_scope():
@@ -78,9 +83,14 @@ def selected_skills_backend(settings, active_skill_ids):
 
 
 def session_operation(method):
+    parameters = signature(method)
+    write = method.__name__ not in {"read", "ls", "glob", "grep", "download_files"}
+
     @wraps(method)
     def wrapped(self, *args, **kwargs):
-        with self.manager.operation(execution_scope(), self.skill_files) as sandbox:
+        params = parameters.bind(self, None, *args, **kwargs).arguments
+        path = params.get("file_path", params.get("path"))
+        with self.manager.operation(execution_scope(), self.skill_files, path=path, write=write) as sandbox:
             return method(self, sandbox, *args, **kwargs)
     return wrapped
 
@@ -148,7 +158,35 @@ class TencentSandboxBackend(BaseSandbox):
         return responses
 
     # BaseSandbox file helpers consist of several execute/upload round trips.
-    # Keep the entire operation serialized, not only the individual primitives.
+    # Reserve the directory across all round trips, including nested execute.
+    @session_operation
+    def read(self, sandbox, file_path, offset=0, limit=2000):
+        return super().read(file_path, offset, limit)
+
+    @session_operation
+    def ls(self, sandbox, path):
+        return super().ls(path)
+
+    @session_operation
+    def glob(self, sandbox, pattern, path=None):
+        return super().glob(pattern, path)
+
+    @session_operation
+    def grep(self, sandbox, pattern, path=None, glob=None, **kwargs):
+        return super().grep(pattern, path, glob, **kwargs)
+
+    async def aread(self, *args, **kwargs):
+        return await _run_file_tool(self.read, *args, **kwargs)
+
+    async def als(self, *args, **kwargs):
+        return await _run_file_tool(self.ls, *args, **kwargs)
+
+    async def aglob(self, *args, **kwargs):
+        return await _run_file_tool(self.glob, *args, **kwargs)
+
+    async def agrep(self, *args, **kwargs):
+        return await _run_file_tool(self.grep, *args, **kwargs)
+
     @session_operation
     def write(self, sandbox, file_path, content):
         try:
@@ -166,10 +204,10 @@ class TencentSandboxBackend(BaseSandbox):
         return super().edit(file_path, old_string, new_string, replace_all)
 
     async def awrite(self, file_path, content):
-        return await asyncio.to_thread(self.write, file_path, content)
+        return await _run_file_tool(self.write, file_path, content)
 
     async def aedit(self, file_path, old_string, new_string, replace_all=False):
-        return await asyncio.to_thread(self.edit, file_path, old_string, new_string, replace_all)
+        return await _run_file_tool(self.edit, file_path, old_string, new_string, replace_all)
 
     @session_operation
     def delete(self, sandbox, file_path):
@@ -206,7 +244,7 @@ pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
 该 CID 方案依赖阅读器提供中文字体；需要嵌入字体时使用技能内已验证的中文 TTF。
 /skills 为当前会话选中的只读技能；/state 是框架虚拟文件路径，只能通过文件工具读取，Shell 无法访问。
 PPT 等独立 Skill 脚本通过 execute 在沙箱运行；已注册的 MCP、搜索和生图接口仍由服务器调用。
-脚本生成的文件先写入 /workspace，再用 publish_sandbox_files 交付，获得下载卡片和真实链接。
+脚本生成的文件先写入 /workspace，再用 publish_sandbox_files 交付，核对发布状态及文件名。系统自动提供下载链接和文件卡片，不得在回复中输出或拼接文件地址。
 publish_sandbox_files 只交付已生成文件，不负责渲染、转换或执行脚本。
 子 Agent 可读取分派描述中明确指定的 /workspace 文件，并在自己的 /workspace/subtasks/<task_id>/ 目录交付成果。
 分派时写明输入文件的完整路径；目录授权需以 / 结尾，含空格的路径用反引号包围。

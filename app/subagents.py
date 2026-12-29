@@ -1,7 +1,7 @@
 """Native CompiledSubAgent/task integration with an application-owned queue.
 
 DeepAgents owns delegation and ToolMessage result delivery. The local queue
-adds durable progress and bounded worker concurrency.
+adds durable progress and per-user concurrency.
 """
 
 import asyncio
@@ -77,7 +77,7 @@ class SubagentControlMiddleware(AgentMiddleware):
 
     def _request(self, request: ModelRequest) -> ModelRequest:
         system = request.system_message or SystemMessage(content="")
-        capacity = (f"\n当前后端进程的子任务并发上限为 {self.concurrency}；容量由该进程内的任务共享，"
+        capacity = (f"\n当前用户的子任务并发上限为 {self.concurrency}；该用户的所有会话共享额度，"
                     "这不是当前空闲数。按此容量规划同轮独立 task 调用，实际执行和排队由调度器控制。")
         budget = (f"\n主任务本轮工具调用上限为 {self.tool_limit} 次，含文件读取、计划更新和 task 调度。"
                   "分批规划时为核对、修订、保存进度和最终汇总预留调用。" if self.tool_limit > 0 else "")
@@ -119,9 +119,9 @@ def start_task(scope: dict, subagent_type: str, instructions: str) -> dict:
         from app.run_guard import get_run_guard
         get_run_guard(scope)
         # RunGuard is process-local. Never let another API worker execute file
-        # operations without the parent's live guard and serialization lock.
+        # operations without the parent's live guard and directory locks.
         scope = {**scope, "sandbox_worker_id": subagent_worker.worker_id}
-    task = public_task(subagent_store.enqueue(scope, subagent_type, instructions, settings.subagent_max_pending))
+    task = public_task(subagent_store.enqueue(scope, subagent_type, instructions))
     if settings.sandbox_enabled:
         subagent_worker.sandbox_parents.add(scope["run_id"])
     return task
@@ -271,8 +271,10 @@ class SubagentWorker:
                     elif owned.get(task_id) != "running" and not task.cancelling():
                         task.cancel()
                 async with self.dispatch_lock:
-                    while len(self.active) < self.settings.subagent_concurrency:
-                        row = await asyncio.to_thread(self.store.claim, self.worker_id)
+                    # Bound dispatch time so a busy queue cannot starve heartbeats.
+                    deadline = monotonic() + 1
+                    while monotonic() < deadline:
+                        row = await asyncio.to_thread(self.store.claim, self.worker_id, self.settings.subagent_concurrency)
                         if row is None:
                             break
                         self.parent_runs[row["task_id"]] = row.get("parent_run_id")

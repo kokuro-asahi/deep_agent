@@ -25,16 +25,19 @@ class MemoryQueue:
     def __init__(self):
         self.rows = {}
 
-    def enqueue(self, scope, agent_name, instructions, max_pending):
+    def enqueue(self, scope, agent_name, instructions):
         task_id = f"sub_{len(self.rows) + 1}"
         row = {**scope, "parent_run_id": scope.get("run_id"), "task_id": task_id, "agent_name": agent_name, "instructions": instructions,
                "status": "pending", "result": "", "error": "", "todos": [], "usage": {}, "artifacts": [], "files": []}
         self.rows[task_id] = row
         return deepcopy(row)
 
-    def claim(self, worker_id):
+    def claim(self, worker_id, concurrency):
         for row in self.rows.values():
             if row["status"] == "pending" and row.get("sandbox_worker_id", worker_id) == worker_id:
+                if sum(t["user_id"] == row["user_id"] and t["status"] in {"running", "cancelling"}
+                       for t in self.rows.values()) >= concurrency:
+                    continue
                 row.update(status="running", worker_id=worker_id)
                 return deepcopy(row)
 
@@ -178,8 +181,8 @@ def test_parent_dispatches_parallel_tasks_waits_and_synthesizes(monkeypatch, str
 
 def test_worker_stops_invalidated_task_while_other_task_completes():
     queue = MemoryQueue()
-    first = queue.enqueue(SCOPE, "researcher", "过期上下文任务", 32)
-    queue.enqueue(SCOPE, "writer", "继续我", 32)
+    first = queue.enqueue(SCOPE, "researcher", "过期上下文任务")
+    queue.enqueue(SCOPE, "writer", "继续我")
 
     class ChildGraph:
         async def astream(self, inputs, config, **kwargs):
@@ -291,8 +294,8 @@ def test_dependent_native_tasks_start_after_previous_result_returns(monkeypatch)
 
 def test_worker_reports_timeout_and_preserves_progress():
     queue = MemoryQueue()
-    row = queue.enqueue(SCOPE, "writer", "慢任务", 32)
-    queue.claim("worker")
+    row = queue.enqueue(SCOPE, "writer", "慢任务")
+    queue.claim("worker", 4)
 
     class SlowGraph:
         async def astream(self, *args, **kwargs):
@@ -378,9 +381,9 @@ def api_client(monkeypatch):
 
 def test_api_scopes_tasks_to_authenticated_thread_and_context(api_client, monkeypatch):
     queue = MemoryQueue()
-    queue.enqueue(SCOPE, "writer", "我的任务", 32)
-    queue.enqueue({**SCOPE, "user_id": "bob"}, "writer", "别人的任务", 32)
-    queue.enqueue({**SCOPE, "context_version": 2}, "writer", "另一个上下文", 32)
+    queue.enqueue(SCOPE, "writer", "我的任务")
+    queue.enqueue({**SCOPE, "user_id": "bob"}, "writer", "别人的任务")
+    queue.enqueue({**SCOPE, "context_version": 2}, "writer", "另一个上下文")
     monkeypatch.setattr("app.api.subagents.subagent_store", queue)
     monkeypatch.setattr(business_store, "get_thread", lambda user, thread: {"context_version": 1} if (user, thread) == ("alice", "chat") else None)
     response = api_client.get("/_ui/v1/threads/chat/subtasks")
@@ -410,7 +413,7 @@ def test_task_api_is_read_only_and_cancellation_tool_is_not_exposed(api_client, 
         "context_version": 1, "agent_prompt": "用户设定的角色", "active_skill_ids": ["ppt-generation"],
     })
     assert api_client.post("/_ui/v1/threads/chat/subtasks", json={"instructions": "手动任务"}).status_code == 405
-    task = queue.enqueue(SCOPE, "writer", "自动分派的任务", 32)
+    task = queue.enqueue(SCOPE, "writer", "自动分派的任务")
     assert api_client.post(f'/_ui/v1/threads/chat/subtasks/{task["task_id"]}/cancel').status_code == 404
     assert queue.get("alice", "chat", 1, task["task_id"])["status"] == "pending"
     assert api_client.post("/_ui/v1/threads/chat/subtasks/missing/cancel").status_code == 404
@@ -425,8 +428,8 @@ def test_stream_monitor_tracks_real_child_callbacks_and_keeps_content_private(mo
             return self
 
     queue = MemoryQueue()
-    queue.enqueue(SCOPE, "writer", "写作任务", 32)
-    row = queue.claim("worker")
+    queue.enqueue(SCOPE, "writer", "写作任务")
+    row = queue.claim("worker", 4)
     model = StreamingModel(responses=["隐私正文内容"])
     runtime = AgentRuntime(settings())
     monkeypatch.setattr(runtime, "create_model", lambda: model)
@@ -457,8 +460,8 @@ def test_stream_monitor_tracks_real_child_callbacks_and_keeps_content_private(mo
 
 def test_live_monitor_shows_wait_then_stream_and_preserves_timeout():
     queue = MemoryQueue()
-    queue.enqueue(SCOPE, "writer", "慢任务", 32)
-    row = queue.claim("worker")
+    queue.enqueue(SCOPE, "writer", "慢任务")
+    row = queue.claim("worker", 4)
     observed = []
 
     class SlowGraph:

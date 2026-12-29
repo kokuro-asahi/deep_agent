@@ -39,6 +39,6 @@ python3 /skills/input-lab-story-scoring/scripts/extract_pdf.py /workspace/upload
 
 工具在当前会话沙箱使用原有渲染器，按统一的维度顺序、权重和一位小数分值生成封面、表和雷达图，字体沿用技能自带中文 TTF。阶段性材料的雷达图以点标出已有局部分，总览表标明「待评」并保留各项权重。每次提交生成独立命名的 JSON、PDF 和 `.manifest.json`，保留此前报告。依赖缺失时按[环境配置](environment.md#依赖安装)处理。
 
-成功返回 `status="succeeded"`、`input_path`（程序保存的 JSON）、`path`（PDF）、`pages`、`mode`、`total_score`、`grade`、`manifest_path` 和 `files`。阶段性报告的 `total_score` 与 `grade` 为 `null`。主 Agent 检查后调用 `publish_sandbox_files(manifest_path=实际返回的路径)`，只使用发布工具返回的真实链接交付。渲染失败时返回 `status="failed"` 和错误说明，已保存的结构化数据通过 `input_path` 保留；不要把失败当成交付成功。PDF 环境不可用时，在约定格式允许的情况下先交付含评分表和全部证据的文本报告，说明缺少 PDF 的技术原因。
+成功返回 `status="succeeded"`、`input_path`（程序保存的 JSON）、`path`（PDF）、`pages`、`mode`、`total_score`、`grade`、`manifest_path` 和 `files`。阶段性报告的 `total_score` 与 `grade` 为 `null`。主 Agent 检查后调用 `publish_sandbox_files(manifest_path=实际返回的路径)`，核对发布回执中的文件名。渲染失败时返回 `status="failed"` 和错误说明，已保存的结构化数据通过 `input_path` 保留；不要把失败当成交付成功。PDF 环境不可用时，在约定格式允许的情况下先交付含评分表和全部证据的文本报告，说明缺少 PDF 的技术原因。
 
 生成后检查封面、评分依据列、「剧本定位」顺序、中文缺字及跨页；环境支持页面图像时逐页查看，至少用 `pypdf` 核对页数及正文完整性。再核对评分依据与逐项判断是否相符，核心主题能否追溯到对应维度的得分及证据，修改方向是否处理了首要问题。

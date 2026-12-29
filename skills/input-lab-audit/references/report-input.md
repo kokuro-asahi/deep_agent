@@ -78,7 +78,7 @@ python3 -X utf8 /skills/input-lab-audit/scripts/render_report.py /skills/input-l
 报表和交付清单写入 `/workspace` 的新路径。文件名与已有报告重合时，加入版本或日期。
 生成器标准输出为成功 JSON，包含 `status`、`pages`、`total_score`、`coverage`、`grade`、
 `manifest_path` 和 `files`。范围受限的报告 `total_score=null`。核对后将 `manifest_path`
-交给 `publish_sandbox_files`，以其返回的真实链接交付。支持 `--manifest` 指定其他新清单路径。
+交给 `publish_sandbox_files`，核对发布回执中的文件名。支持 `--manifest` 指定其他新清单路径。
 
 ### 版式与字体
 
@@ -103,7 +103,7 @@ python3 -X utf8 /skills/input-lab-audit/scripts/setup_brand_fonts.py --directory
 
 CID 回退字体的 BMP 字形由 PDF 阅读器提供。先生成至用户工作区或临时位置，保留原稿。
 
-**常规交付。** 确认生成器退出码为 0、目标路径下已生成本次 PDF 且无缺字告警，再通过 `publish_sandbox_files` 交付真实下载链接。常规报告跳过转图和视觉回看，临时 JSON 留在工作区。
+**常规交付。** 确认生成器退出码为 0、目标路径下已生成本次 PDF 且无缺字告警，再通过 `publish_sandbox_files` 发布文件。常规报告跳过转图和视觉回看，临时 JSON 留在工作区。
 
 **错误处理。** 按报错修正对应字段、场次定位、字体或模板，再重新生成。目标文件生成成功后再交付。
 

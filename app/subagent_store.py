@@ -72,11 +72,8 @@ class SubagentStore:
 
         return business_store.connection()
 
-    def enqueue(self, scope: dict, agent_name: str, instructions: str, max_pending: int) -> dict:
+    def enqueue(self, scope: dict, agent_name: str, instructions: str) -> dict:
         with self.connection() as conn:
-            # Serialize the quota check across processes, and reject stale scopes
-            # after a context reset while holding the parent thread's row lock.
-            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (scope["user_id"],))
             thread = conn.execute("""
                 SELECT context_version FROM agent_threads WHERE user_id=%s AND thread_id=%s FOR UPDATE
             """, (scope["user_id"], scope["thread_id"])).fetchone()
@@ -94,12 +91,6 @@ class SubagentStore:
                 """, (scope["user_id"], scope["thread_id"], scope["context_version"], scope.get("run_id"), scope["tool_call_id"])).fetchone()
                 if existing:
                     return existing
-            count = conn.execute("""
-                SELECT count(*) AS n FROM agent_subtasks WHERE user_id=%s
-                AND status IN ('pending', 'running', 'cancelling')
-            """, (scope["user_id"],)).fetchone()["n"]
-            if count >= max_pending:
-                raise ValueError("后台子任务已达上限，请等待已有任务完成")
             row = conn.execute("""
                 INSERT INTO agent_subtasks (task_id, user_id, thread_id, parent_run_id, tool_call_id, context_version,
                     agent_name, instructions, role_prompt, active_skill_ids, sandbox_worker_id, lease_until, status)
@@ -125,7 +116,7 @@ class SubagentStore:
                 SELECT * FROM agent_subtasks WHERE user_id=%s AND thread_id=%s AND context_version=%s AND task_id=%s
             """, (user_id, thread_id, context_version, task_id)).fetchone()
 
-    def claim(self, worker_id: str) -> dict | None:
+    def claim(self, worker_id: str, concurrency: int) -> dict | None:
         with self.connection() as conn:
             conn.execute("""
                 UPDATE agent_subtasks s SET status='cancelled', progress='会话已失效',
@@ -148,15 +139,35 @@ class SubagentStore:
                     SELECT 1 FROM agent_session_runs r WHERE r.user_id=s.user_id
                     AND r.thread_id=s.thread_id AND r.run_id=s.parent_run_id))
             """)
-            row = conn.execute("""
-                UPDATE agent_subtasks SET status='running', progress='正在执行', worker_id=%s,
-                    lease_until=now()+interval '30 seconds', started_at=clock_timestamp(), updated_at=now()
-                WHERE task_id=(SELECT task_id FROM agent_subtasks WHERE status='pending'
+            # Choose the oldest eligible task, skipping users already at capacity.
+            # Lock one user per transaction. Recheck with a fresh READ COMMITTED
+            # snapshot after any concurrent claim for that user commits.
+            while True:
+                candidate = conn.execute("""
+                    SELECT task_id, user_id FROM agent_subtasks WHERE status='pending'
                     AND (sandbox_worker_id IS NULL OR sandbox_worker_id=%s)
-                    ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *
-            """, (worker_id, worker_id)).fetchone()
-            conn.commit()
-            return row
+                    AND user_id NOT IN (
+                        SELECT user_id FROM agent_subtasks WHERE status IN ('running', 'cancelling')
+                        GROUP BY user_id HAVING count(*) >= %s
+                    )
+                    ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1
+                """, (worker_id, concurrency)).fetchone()
+                if not candidate:
+                    conn.commit()
+                    return None
+                conn.execute("SELECT pg_advisory_xact_lock('agent_subtasks'::regclass::int, hashtext(%s))",
+                             (candidate["user_id"],))
+                row = conn.execute("""
+                    UPDATE agent_subtasks SET status='running', progress='正在执行', worker_id=%s,
+                        lease_until=clock_timestamp()+interval '30 seconds',
+                        started_at=clock_timestamp(), updated_at=clock_timestamp()
+                    WHERE task_id=%s AND (SELECT count(*) FROM agent_subtasks
+                        WHERE user_id=%s AND status IN ('running', 'cancelling')) < %s
+                    RETURNING *
+                """, (worker_id, candidate["task_id"], candidate["user_id"], concurrency)).fetchone()
+                conn.commit()
+                if row:
+                    return row
 
     def heartbeat(self, worker_id: str) -> list[dict]:
         with self.connection() as conn:

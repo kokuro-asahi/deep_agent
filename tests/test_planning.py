@@ -28,6 +28,7 @@ class PlanningModel(FakeMessagesListChatModel):
         assert all(message.type != 'system' for message in messages[1:])
         assert '美术指导' in messages[0].text
         assert 'write_todos' in messages[0].text
+        assert '不要等到最终交付时集中更新' in messages[0].text
         self.received.append(messages)
         return super()._generate(messages, **kwargs)
 

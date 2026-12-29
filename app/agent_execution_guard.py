@@ -3,15 +3,19 @@
 import asyncio
 import hashlib
 import json
+import logging
 from collections import Counter
 from contextvars import ContextVar
 from threading import Lock
 from time import monotonic
+from uuid import uuid4
 
 from langchain.agents.middleware import AgentMiddleware, ModelResponse
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
 from app.config import Settings
+from app.model_retry import ainvoke_with_retry, invoke_with_retry
+from app.run_cancellation import check_cancelled
 from app.errors import AppError, ErrorCode
 from app.tool_sse import file_artifacts_from_tool_trace
 from app.task_contract import parse_task_contract
@@ -21,15 +25,25 @@ from app.usage import usage_from_messages
 DSML_CALLS = "<｜DSML｜ calls>"
 
 
-def retry_request(request):
+logger = logging.getLogger(__name__)
+
+
+def retry_request(request, correction):
     system = request.system_message or SystemMessage(content="")
-    correction = "上次工具指令被当作正文，未执行。请通过原生 tool_calls 重新调用所需工具，禁止在正文输出 DSML。"
     return request.override(system_message=system.model_copy(update={
         "content": [*system.content_blocks, {"type": "text", "text": "\n" + correction}],
     }))
 
 
 current_guard = ContextVar("execution_guard", default=None)
+PLAN_CHECK_CALLS = 5
+PLAN_CHECK_SECONDS = 90
+PLAN_GUIDANCE = (
+    "本轮使用任务清单时，每完成一个阶段，在开始下一阶段前立即调用 write_todos，"
+    "一次提交完整清单，将已核实完成的项标为 completed，当前项标为 in_progress，"
+    "未开始的项保留 pending。不要等到最终交付时集中更新。"
+    "以实际结果为准，失败或尚未核实的项不得标为完成。"
+)
 POLL_TOOLS = {"get_video_status", "list_subagent_tasks"}
 DELIVERY_TOOLS = {"write_file", "edit_file", "execute", "publish_sandbox_files", "write_todos",
                   "read_file", "ls", "download_video"}
@@ -49,7 +63,10 @@ def task_units(args):
     except ValueError:
         return []  # The native tool reports the validation error.
     if contract and contract.delivery == "file":
-        return [(args.get("subagent_type"), item.id, item.path) for item in contract.outputs]
+        # Output paths are relative to each child's private directory. Parallel
+        # chunks can legitimately use identical output IDs and filenames.
+        inputs = tuple(sorted({item.path for item in contract.inputs}))
+        return [(args.get("subagent_type"), inputs, item.id, item.path) for item in contract.outputs]
     return [digest(args)]
 
 
@@ -66,6 +83,9 @@ class ExecutionGuard:
         self.warning = getattr(settings, "tool_repeat_warning_threshold", Settings.tool_repeat_warning_threshold)
         self.block = getattr(settings, "tool_repeat_block_threshold", Settings.tool_repeat_block_threshold)
         self.calls = self.total = self.tokens = self.tasks = 0
+        self.plan_snapshot = None
+        self.plan_check_at = self.started
+        self.plan_check_calls = 0
         self.units = Counter()
         self.last = None
         self.recent_child_writes = []
@@ -80,6 +100,7 @@ class ExecutionGuard:
         self.completed_tasks = {}
         self.pending_tasks = set()
         self.interrupted = False
+        self.forced_handoff = False
         self.active = False
         self.delivery_until = None
         self.stop_signature = None
@@ -122,6 +143,25 @@ class ExecutionGuard:
     def closing(self):
         return self.delivery_until is not None or self.fraction() >= 1 - self.reserve
 
+    def plan_reminder(self, todos):
+        # Compare graph state at model boundaries, after parallel tools have settled.
+        snapshot = tuple((item.get("content"), item.get("status")) for item in todos)
+        now = monotonic()
+        if snapshot != self.plan_snapshot:
+            self.plan_snapshot = snapshot
+            self.plan_check_at = now
+            self.plan_check_calls = self.calls
+            return ""
+        if not any(status in {"pending", "in_progress"} for _, status in snapshot):
+            return ""
+        if (self.calls - self.plan_check_calls < PLAN_CHECK_CALLS
+                and now - self.plan_check_at < PLAN_CHECK_SECONDS):
+            return ""
+        self.plan_check_at = now
+        self.plan_check_calls = self.calls
+        return ("请立即核对本轮任务进度。若实际阶段已变化，先调用 write_todos 同步完整清单，"
+                "再继续工作。若进度未变，无需重复提交。")
+
     def prepare(self, request):
         self.active = True
         # Refresh after delegation (including other processes). A standalone
@@ -158,6 +198,8 @@ class ExecutionGuard:
             tools = [t for t in tools if getattr(t, "name", None) in DELIVERY_TOOLS]
         elif ratio >= 0.6:
             text += "预算已消耗六成以上，减少重复检查，预留保存和发布额度。"
+        if not self.child and any(getattr(t, "name", None) == "write_todos" for t in tools):
+            text += PLAN_GUIDANCE + self.plan_reminder(request.state.get("todos") or [])
         system = request.system_message or SystemMessage(content="")
         return request.override(system_message=system.model_copy(update={
             "content": [*system.content_blocks, {"type": "text", "text": "\n\n" + text}],
@@ -173,6 +215,9 @@ class ExecutionGuard:
         return False
 
     def check_delivery(self):
+        if self.forced_handoff:
+            raise AppError(ErrorCode.TOOL_CALL_FAILED,
+                           self.reason + "，本轮未完成交付，请从已有进度继续。", retryable=True)
         if self.report_pending:
             raise AppError(ErrorCode.TOOL_CALL_FAILED, "剧本评估报告尚未完整发布，请继续合并并交付 Markdown 和 PDF", retryable=True)
 
@@ -183,6 +228,7 @@ class ExecutionGuard:
         if self.reason and (any(getattr(m, "tool_calls", None) for m in response.result)
                             or not any(getattr(m, "text", "") for m in response.result)):
             self.interrupted = True
+            self.forced_handoff = True
             text = self.reason + "，已停止调用工具。当前成果尚需核查，请从已有进度继续。"
             if self.saved:
                 text += "\n已保存路径：\n" + "\n".join(sorted(self.saved)[:30])
@@ -273,7 +319,7 @@ class ExecutionGuard:
                     and "/skills/input-script-evaluation/scripts/render_report.py" in str(call["args"].get("command", ""))):
                 self.report_pending = True
             if name == "publish_sandbox_files" and self.report_pending and not error:
-                record = {"tool_name": name, "result": payload}
+                record = {"tool_name": name, "result": getattr(message, "artifact", None) or payload}
                 files = file_artifacts_from_tool_trace({"role": "tool_callback", "content": [record]})
                 names = [str(item["metadata"]["file_name"]).lower() for item in files]
                 if any(name.endswith(".md") for name in names) and any(name.endswith(".pdf") for name in names):
@@ -295,30 +341,70 @@ class ExecutionGuard:
         return result
 
 
+def _retry_correction(response, guard, retried):
+    # Validate the complete batch before dispatch or budget hooks see any call.
+    for message in response.result:
+        if not isinstance(message, AIMessage):
+            continue
+        if message.invalid_tool_calls:
+            logger.warning("Invalid tool arguments: message_id=%s count=%d retried=%s",
+                           message.id, len(message.invalid_tool_calls), retried)
+            if retried:
+                raise AppError(ErrorCode.MODEL_PROVIDER_FAILED,
+                               "模型重试后工具参数仍无效，本批工具未执行，请重试", retryable=True)
+            return ("上次工具参数不是有效 JSON，整批未执行。请通过原生 tool_calls 重新提交完整调用，"
+                    "核对对象与数组的闭合、字段层级和字符串转义。工具成功前不得标记任务完成。")
+        for index, call in enumerate(message.tool_calls):
+            name = call.get("name")
+            if not isinstance(name, str) or not name.strip():
+                logger.warning("Missing tool name: message_id=%s index=%d retried=%s",
+                               message.id, index, retried)
+                if retried:
+                    raise AppError(ErrorCode.MODEL_PROVIDER_FAILED,
+                                   "模型重试后仍缺少工具名称，本批工具未执行，请重试", retryable=True)
+                return "上次工具名称为空，整批未执行。请通过原生 tool_calls 重新提交完整调用，填写工具名称、ID 和参数。"
+            # Use the same ID for persisted calls, tool results and rejections.
+            key = call.get("id")
+            if not isinstance(key, str) or not key.strip():
+                logger.warning("Missing tool ID: message_id=%s index=%d", message.id, index)
+                call["id"] = f"call_{uuid4().hex}"
+    if guard and guard.needs_retry(response):
+        if retried:
+            raise AppError(ErrorCode.MODEL_PROVIDER_FAILED, "模型工具指令格式异常，未能继续执行", retryable=True)
+        return "上次工具指令被当作正文，未执行。请通过原生 tool_calls 重新调用所需工具，禁止在正文输出 DSML。"
+    return None
+
+
 class ExecutionMiddleware(AgentMiddleware):
     def wrap_model_call(self, request, handler):
         guard = current_guard.get()
-        if guard is None:
-            return handler(request)
-        prepared = guard.prepare(request)
-        response = guard.finish_model(handler(prepared))
-        if guard.needs_retry(response):
-            response = guard.finish_model(handler(retry_request(prepared)))
-            guard.needs_retry(response)
-        return response
+        prepared = guard.prepare(request) if guard else request
+        retried = False
+        while True:
+            check_cancelled()
+            response = invoke_with_retry(handler, prepared)
+            if guard:
+                response = guard.finish_model(response)
+            correction = _retry_correction(response, guard, retried)
+            if not correction:
+                return response
+            prepared = retry_request(prepared, correction)
+            retried = True
 
     async def awrap_model_call(self, request, handler):
         guard = current_guard.get()
-        if guard is None:
-            return await handler(request)
-        prepared = await asyncio.to_thread(guard.prepare, request)
-        response = await handler(prepared)
-        response = await asyncio.to_thread(guard.finish_model, response)
-        if guard.needs_retry(response):
-            response = await handler(retry_request(prepared))
-            response = await asyncio.to_thread(guard.finish_model, response)
-            guard.needs_retry(response)
-        return response
+        prepared = await asyncio.to_thread(guard.prepare, request) if guard else request
+        retried = False
+        while True:
+            check_cancelled()
+            response = await ainvoke_with_retry(handler, prepared)
+            if guard:
+                response = await asyncio.to_thread(guard.finish_model, response)
+            correction = _retry_correction(response, guard, retried)
+            if not correction:
+                return response
+            prepared = retry_request(prepared, correction)
+            retried = True
 
     def wrap_tool_call(self, request, handler):
         guard = current_guard.get()

@@ -19,6 +19,11 @@ Phase-one backend for the Agent interface described in the attached API and tech
   - When `thread_id` is provided, it must already exist; unknown threads return `404`.
   - Role system prompts are loaded from `app/prompts/roles/*.md`.
 - `GET /v1/threads/{thread_id}/messages` for reverse chronological Q&A pagination.
+  已结束的每轮问答包含按执行顺序排列的 `events`，元素为 `{event, data}`，与 SSE 同名事件格式一致。
+  回放时按顺序处理 `message.delta`（相邻文本已合并）、`tool.call.started/completed/failed`、
+  `artifact.created` 和 `run.failed`。同一轮内用 `tool_call_id` 合并调用与回调。
+  有事件时不要重复追加 `assistant` 或 `tool_messages`。旧记录的 `events` 为空时使用原有字段，
+  运行中的轮次通过事件订阅恢复。
   每轮问答的 `tool_messages` 按执行顺序返回工具调用与回调；每项包含 `role`
   （`tool_call` 或 `tool_callback`）、`content` 和 `created_at`。
   `content` 中的调用记录包含 `tool_call_id`、`tool_name`、`arguments`，回调记录包含
@@ -80,6 +85,22 @@ uvicorn app.main:app --reload
 
 `bash start.sh` uses Conda environment `deepagent_0734` and port `8089` by default. Set `PORT=8083`
 for the other instance, or `AGENT_PYTHON=/path/to/python` to select an interpreter.
+
+### PostgreSQL 并发配置
+
+`start.sh` 和 Docker 默认启动 4 个 Uvicorn 进程。可通过启动环境变量
+`WEB_CONCURRENCY` 调整，例如 `WEB_CONCURRENCY=2 bash start.sh`。开发模式 `--reload` 使用单进程。
+
+| 每个进程的配置 | 默认值 | 用途 |
+| --- | --- | --- |
+| `PG_POOL_MIN` / `PG_POOL_MAX` | 8 / 64 | 业务表和任务队列 |
+| `CHECKPOINT_POOL_MIN` / `CHECKPOINT_POOL_MAX` | 4 / 32 | LangGraph 检查点 |
+| `CHECKPOINT_SAVERS` | 16 | 按存储线程 ID 稳定分配的 Saver 实例，共享检查点连接池 |
+
+默认四进程的两个连接池合计最少 48、最多 384 个连接。每个活动主任务还会独占一个
+RunGuard 连接，估算数据库容量时还需预留启动、管理及其他服务的连接。连接池大小不代表任务吞吐量。
+同一部署的各进程应使用相同的 `SUBAGENT_CONCURRENCY`。变更调度锁版本时先排空运行中任务，
+再统一重启所有进程，避免旧版调度器与新版同时领取任务。
 
 ## React frontend
 
@@ -400,6 +421,8 @@ python scripts/check_video_flow.py --kind s2v --audio /path/to/speech.wav --outp
 `publish_sandbox_files` 发布 PPTX 和可用的 PDF 预览。
 
 支持 16:9 版式、四种主题、文字要点、图片和演讲者备注，每份 1–50 页。
+流式和同步回复均不在正文末尾追加下载链接。使用结构化附件展示下载入口，历史会话从助手消息的文件内容块恢复附件。
+
 前端按 `artifact.created` / `artifacts` 展示文件，直接使用 `metadata.url` 下载、
 `metadata.preview_url` 预览。`preview_status` 为 `ready` 时可预览；转换失败仍保留 PPTX。
 公开接口返回持久路径 `/v1/artifacts/sandbox/{token}/{file_name}`，跨域时按 API 服务地址解析。
@@ -448,11 +471,12 @@ python scripts/check_video_flow.py --kind s2v --audio /path/to/speech.wav --outp
 ```dotenv
 SUBAGENTS_ENABLED=true
 SUBAGENT_CONCURRENCY=4
-SUBAGENT_MAX_PENDING=32
+# 每个 Run 的沙箱操作并发上限（1～32），同一子任务目录读写互斥，Shell 独占
+SANDBOX_MAX_CONCURRENCY=8
 SUBAGENT_TIMEOUT_SECONDS=600
 ```
 
-并行数按 API 工作进程计算；待处理配额按业务 user_id 计算，包含排队、执行和取消中的任务。
+每个 user_id 独享并发额度，跨线程、跨进程共享。运行中和取消中的任务占用额度，排队数量不限。
 主任务和子任务按 `run_id` 汇总用量。启动时自动为 `agent_runs` 增加 `budget_tools`、`budget_tokens` 两列。整轮执行时间默认 3600 秒，由 `RUN_MAX_DURATION_SECONDS` 控制，非正数关闭时间限制。整轮工具调用总数和模型上报的 token 用量仅用于统计。派发 task 计入主任务额度，子任务内部的工具调用计入各自额度。时间在调用边界检查，在途请求和最后的文字交接可能超过阈值。
 
 主任务工具额度或整轮时间剩余 15% 时进入收尾（`RUN_FINALIZE_RESERVE_RATIO`），仅保留读取、保存、合并和发布等工具。连续相同调用返回相同结果默认 3 次提醒、5 次停止，连续相同错误 3 次停止，视频状态与子任务列表轮询除外。重复时已有文件可再用最多 5 次工具收尾。耗尽后仅允许文字交接。相同文件任务复用本轮已有结果，结构化文件任务以子角色、输出 ID 和路径识别单元，初次派发后默认可返工 2 轮（`TASK_MAX_REVISION_ROUNDS`）。

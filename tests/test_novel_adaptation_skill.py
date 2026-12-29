@@ -63,6 +63,38 @@ class NovelAdaptationTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
         return result
 
+    @unittest.skipUnless(importlib.util.find_spec("docx"), "Word library unavailable")
+    def test_docx_fallback(self):
+        from docx import Document
+        self.run_script("check_runtime.py", "docx")
+        doc = Document()
+        source = self.root / "原文.docx"
+        output = self.root / "提取.txt"
+        doc.save(source)
+        self.run_script("extract_docx.py", source, output, success=False)
+        self.assertFalse(output.exists())
+        doc.add_paragraph("第一章")
+        doc.add_table(1, 1).cell(0, 0).text = "线索"
+        doc.add_paragraph("尾声")
+        doc.save(source)
+        self.run_script("extract_docx.py", source, output)
+        self.assertEqual(output.read_text(), "第一章\n线索\n尾声")
+        self.run_script("extract_docx.py", source, output, success=False)
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL") and importlib.util.find_spec("reportlab"), "Graphics libraries unavailable")
+    def test_scene_preview(self):
+        from PIL import Image
+        self.run_script("check_runtime.py", "core")
+        source = self.root / "key_scenes.json"
+        output = self.root / "分类预览.png"
+        self.run_script("generate_scene_type_chart.py", source, output)
+        with Image.open(output) as image:
+            self.assertEqual(image.format, "PNG")
+            image.verify()
+        save(source, {"scenes": []})
+        self.run_script("generate_scene_type_chart.py", source, self.root / "empty.png")
+        self.assertFalse((self.root / "empty.png").exists())
+
     def report(self):
         return {
             "user_intent": {"novel_file": str(self.source), "book_title": "归乡", "author": None, "target_format": "series", "volume_plan": "12集，每集45分钟", "manual_reviews_file": None, "manual_reviews_text": None},
@@ -196,8 +228,8 @@ class NovelAdaptationTest(unittest.TestCase):
         self.assertTrue(any("省略引文" in message for message in warnings))
         output = self.root / "web-delivery"
         self.run_script("export_ai_sources.py", self.root, "--output", output)
-        self.assertIn("非逐字摘录", (output / "04_原著名场面完整摘录.md").read_text())
-        saved = json.loads((output / "json/key_scenes.json").read_text())["scenes"][0]
+        self.assertIn("非逐字摘录", (output / "原著名场面完整摘录.md").read_text())
+        saved = json.loads((self.root / "key_scenes.json").read_text())["scenes"][0]
         self.assertEqual(saved["quote"], "")
         self.assertEqual(saved["quote_omitted_reason"], "data_inspection_failed")
         if importlib.util.find_spec("reportlab") and importlib.util.find_spec("pypdf"):
@@ -252,29 +284,31 @@ class NovelAdaptationTest(unittest.TestCase):
         self.assertTrue(any("终稿与全量提取不一致" in error for error in errors))
         self.assertTrue(any("sample_size" in error for error in errors))
 
-    def test_companion_delivery_keeps_names_all_facts_quotes_and_outlines(self):
-        output = self.root / "底料与AI源文档"
+    def test_export_only_two_complete_lists_preserves_working_data(self):
+        output = self.root / "交付"
         self.run_script("export_ai_sources.py", self.root, "--output", output)
-        self.assertEqual(len(list(output.glob("*.md"))), 4)
-        self.assertEqual(len(list((output / "json").glob("*.json"))), 6)
+        self.assertEqual({p.name for p in output.iterdir()}, {"全书情节点完整清单.md", "原著名场面完整摘录.md"})
         for name, value in self.data.items():
-            self.assertEqual(json.loads((output / "json" / f"{name}.json").read_text()), value)
-        points = (output / "03_全书情节点完整清单.md").read_text()
-        scenes = (output / "04_原著名场面完整摘录.md").read_text()
+            self.assertEqual(json.loads((self.root / f"{name}.json").read_text()), value)
+        points = (output / "全书情节点完整清单.md").read_text()
+        scenes = (output / "原著名场面完整摘录.md").read_text()
         self.assertIn("调查归乡", points)
         for item in self.points:
             self.assertIn(item["text"], points)
         for item in self.scenes:
             for field in ("name", "description", "quote", "why_classic"):
                 self.assertIn(item[field], scenes)
-        self.assertIn("EP12", (output / "02_原著诊断与完整改编方案.md").read_text())
 
     @unittest.skipUnless(importlib.util.find_spec("reportlab") and importlib.util.find_spec("pypdf"), "PDF libraries unavailable")
     def test_pdf_keeps_cover_toc_verdict_five_chapters_and_actual_content(self):
         from pypdf import PdfReader
 
-        pdf = self.root / "归乡影视化改编开发评估报告.pdf"
+        output = self.root / "交付"
+        output.mkdir()
+        pdf = output / "《归乡》影视化改编开发评估报告.pdf"
         self.run_script("generate_pdf_report.py", self.root, "--output", pdf)
+        self.run_script("export_ai_sources.py", self.root, "--output", output)
+        self.assertEqual({p.name for p in output.iterdir()}, {pdf.name, "全书情节点完整清单.md", "原著名场面完整摘录.md"})
         reader = PdfReader(pdf)
         texts = [page.extract_text() for page in reader.pages]
         self.assertIn("影视化改编开发评估报告", texts[0])

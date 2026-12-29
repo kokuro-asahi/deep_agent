@@ -1,0 +1,205 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+from langchain.agents.middleware import ModelResponse
+from langchain_openai import ChatOpenAI
+from openai import APIError, APIStatusError
+from pydantic import SecretStr
+
+from app.agent_execution_guard import ExecutionMiddleware
+from app.credential_redaction import model_credentials
+from app.errors import classify_run_error
+from app.model_retry import retry_delay
+from app.run_cancellation import cancellation_scope
+from app.run_timing import GraphTimings
+
+
+def failure(message="生成失败，请稍后重试", status=None, headers=None):
+    request = httpx.Request("POST", "https://gateway.invalid")
+    if status:
+        response = httpx.Response(status, request=request, headers=headers)
+        return APIStatusError(message, response=response, body=None)
+    return APIError(message, request, body=None)
+
+
+@pytest.mark.parametrize("status,message", [
+    (429, "insufficient_quota"), (500, "context_length_exceeded"),
+    (503, "content_filter"), (401, "bad key"), (403, "forbidden"),
+    (None, "unknown"), (None, "余额不足，请稍后重试"),
+])
+def test_permanent_failure(status, message):
+    error = failure(message, status)
+    assert retry_delay(error) is None
+    assert not classify_run_error(error)["retryable"]
+
+
+def test_delay():
+    assert retry_delay(failure()) == 2
+    assert retry_delay(failure(status=429, headers={"Retry-After": "9"})) == 9
+    assert retry_delay(failure(status=429, headers={"Retry-After": "90"})) is None
+    assert retry_delay(failure(status=503, headers={"Retry-After": "invalid"})) == 2
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_stream_failure(monkeypatch, partial, use_async):
+    monkeypatch.setattr("app.model_retry.DEFAULT_DELAY", 0)
+    timings = GraphTimings(task_id="child" if use_async else None)
+    config = {"callbacks": [timings]}
+    requests = []
+
+    def respond(request):
+        requests.append(request.content)
+        delta = {"role": "assistant", "content": "ok"}
+        frame = {"id": "test", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+        data = "data: " + json.dumps(frame) + "\n\n"
+        if len(requests) == 1:
+            data = (data if partial else "") + 'data: {"error":{"message":"生成失败，请稍后重试"}}\n\n'
+        return httpx.Response(200, text=data + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
+
+    middleware = ExecutionMiddleware()
+    received = []
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            model = ChatOpenAI(model="m", api_key="test", max_retries=0, http_async_client=client)
+
+            async def handle(request):
+                async for chunk in model.astream("hello", config):
+                    received.append(chunk.content)
+                return ModelResponse(result=[])
+            await middleware.awrap_model_call(None, handle)
+
+    def invoke():
+        if use_async:
+            return asyncio.run(run())
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            model = ChatOpenAI(model="m", api_key="test", max_retries=0, http_client=client)
+
+            def handle(request):
+                for chunk in model.stream("hello", config):
+                    received.append(chunk.content)
+                return ModelResponse(result=[])
+            middleware.wrap_model_call(None, handle)
+
+    if partial:
+        with pytest.raises(APIError):
+            invoke()
+        assert len(requests) == 1
+    else:
+        invoke()
+        assert len(requests) == 2 and requests[0] == requests[1]
+        assert timings.rows[-1][4]["retry_of"] == timings.rows[0][4]["model_call_id"]
+        assert timings.rows[-1][5]["retry_count"] == 1
+        assert timings.rows[-1][2] == "completed"
+    assert "".join(received) == "ok"
+    assert "生成失败" in timings.rows[0][5]["upstream_error"]
+
+
+def test_retry_limit_and_redaction(monkeypatch):
+    monkeypatch.setattr("app.model_retry.DEFAULT_DELAY", 0)
+    timings = GraphTimings()
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        error = failure("生成失败，请稍后重试 private-key")
+        timings.on_chat_model_start({}, [], run_id=len(calls))
+        timings.on_llm_error(error, run_id=len(calls))
+        raise error
+
+    with model_credentials(SecretStr("private-key")), pytest.raises(APIError):
+        ExecutionMiddleware().wrap_model_call(None, handle)
+    assert len(calls) == 2
+    assert "private-key" not in str(timings.rows)
+    assert timings.rows[-1][2] == "failed"
+
+
+def test_cancel_before_retry():
+    with cancellation_scope() as signal:
+        def handle(request):
+            signal.set()
+            raise failure()
+        with pytest.raises(asyncio.CancelledError):
+            ExecutionMiddleware().wrap_model_call(None, handle)
+
+
+def test_tool_argument_chunk_blocks_retry():
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+
+    timings = GraphTimings()
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        timings.on_chat_model_start({}, [], run_id="tool")
+        chunk = ChatGenerationChunk(message=AIMessageChunk(
+            content="", tool_call_chunks=[{"name": "execute", "args": "{", "index": 0, "id": "call"}]))
+        timings.on_llm_new_token("", run_id="tool", chunk=chunk)
+        raise failure()
+
+    with pytest.raises(APIError):
+        ExecutionMiddleware().wrap_model_call(None, handle)
+    assert len(calls) == 1
+
+
+def test_cancel_during_retry_wait():
+    async def run():
+        with cancellation_scope() as signal:
+            calls = []
+
+            async def handle(request):
+                calls.append(request)
+                asyncio.get_running_loop().call_soon(signal.set)
+                raise failure(status=429, headers={"Retry-After": "30"})
+
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(ExecutionMiddleware().awrap_model_call(None, handle), 1)
+            assert len(calls) == 1
+
+    asyncio.run(run())
+
+
+def test_graph_retries_only_second_model_call(monkeypatch):
+    from deepagents import create_deep_agent
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from app.runtime import AgentRuntime
+    from test_subagents import ToolModel, settings
+
+    monkeypatch.setattr("app.model_retry.DEFAULT_DELAY", 0)
+    executed = []
+    attempts = []
+
+    def lookup(value: str):
+        """Look up a value."""
+        executed.append(value)
+        return value
+
+    class FlakyModel(ToolModel):
+        def _generate(self, messages, *args, **kwargs):
+            attempts.append(messages[-1].content)
+            if len(attempts) == 2:
+                raise failure()
+            return super()._generate(messages, *args, **kwargs)
+
+    model = FlakyModel(responses=[
+        AIMessage(content="", tool_calls=[dict(name="lookup", args={"value": "saved"}, id="call")]),
+        AIMessage(content="完成"),
+    ])
+    runtime = AgentRuntime(settings())
+    runtime.checkpointer = InMemorySaver()
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [lookup])
+    graph = create_deep_agent(**runtime.deep_agent_kwargs())
+    timings = GraphTimings()
+    result = graph.invoke({"messages": [("user", "查一下")]},
+                          {"callbacks": [timings], "configurable": {"thread_id": "retry"}})
+    assert result["messages"][-1].content == "完成"
+    assert executed == ["saved"]
+    assert attempts[1:] == ["saved", "saved"]
+    assert [row[2] for row in timings.rows if row[1] == "model.call"] == ["completed", "failed", "completed"]

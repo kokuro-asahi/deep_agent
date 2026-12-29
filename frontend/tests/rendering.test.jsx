@@ -142,3 +142,11 @@ describe('React workspace interactions', () => {
     expect(screen.getByRole('button', { name: '配置 Agent' }).getAttribute('aria-expanded')).toBe('false');
   });
 });
+
+it('keeps signed download paths intact and refuses a foreign artifact origin', () => {
+  const path = '/v1/artifacts/sandbox/two_under_scores.' + 'a'.repeat(64) + '/report.pdf';
+  const html = renderMarkdown('[下载](' + path + ') [错误](https://foreign.invalid' + path + ') [来源](https://example.com/a_b_c)');
+  expect(html).toContain('href="/_ui' + path + '"');
+  expect(html).not.toContain('foreign.invalid');
+  expect(html).toContain('href="https://example.com/a_b_c"');
+});

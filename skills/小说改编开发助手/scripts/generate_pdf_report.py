@@ -1082,7 +1082,7 @@ class EditorialPDFBuilder:
                     ]
                     for x in rhythm
                 ]
-                self._draw_paginated_table(["阶段区间", "单元核心定位", "主线推进与追看钩子（完整逐集/分序列见同目录 .md 底料）"], r_rows, [68.0, 118.0, CW - 186.0])
+                self._draw_paginated_table(["阶段区间", "单元核心定位", "主线推进与追看钩子"], r_rows, [68.0, 118.0, CW - 186.0])
 
         self._draw_conclusion_box("本板块核心改编底线与决策结论", str(self.ad.get("section_takeaway") or ""))
 

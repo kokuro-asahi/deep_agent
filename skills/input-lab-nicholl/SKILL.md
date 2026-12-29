@@ -78,14 +78,16 @@ Read [`references/report-template.md`](references/report-template.md) in full be
 长稿顺序分段读完；缺页或未读完时如实限定评估范围，不以摘要代替全文。
 Word 引用场次、内容块或章节，不推测页码；扫描件不可读时索取文字版。
 
-报告 Markdown 和 PDF 均写入 `/workspace/nicholl/`，主 Agent 用 `execute` 运行：
+中文报告文件名使用“片名－剧本评估报告”，每次递增版本号。Markdown 和 PDF 均写入 `/workspace/nicholl/`，主 Agent 用 `execute` 运行：
 
 ```bash
-python3 -X utf8 /skills/input-lab-nicholl/scripts/render_report.py /workspace/nicholl/report.md -o /workspace/nicholl/report.pdf
+python3 -X utf8 /skills/input-lab-nicholl/scripts/render_report.py /workspace/nicholl/剧本评估报告-001.md -o /workspace/nicholl/剧本评估报告-001.pdf
 ```
 
 成功 JSON 包含 `status="succeeded"`、`pages`、`manifest_path` 和两份 `files`。
-检查后调用 `publish_sandbox_files(manifest_path=实际返回的路径)`，用真实下载链接同时交付
+检查后调用 `publish_sandbox_files(manifest_path=实际返回的路径)`，确认发布回执中同时包含
 Markdown 和 PDF。生成器的本地路径不是网页下载链接。
 中文六节模板以外的稿件按原有降级规则处理，不能声称未经验证的格式已排版成功。
 依赖、资源和更新方式见[运行环境](references/environment.md)。
+
+文件发布成功后，只说明交付成果和文件名。系统自动提供下载链接和文件卡片，回复中不得生成、复制或拼接文件地址。

@@ -120,6 +120,9 @@ def test_real_render_keeps_scores_files_and_previous_versions(submissions, kind)
         from pypdf import PdfReader
 
         path = result["path"]
+        assert Path(path).name == data["title"] + "－电影剧本内容合规审核报告.pdf"
+        assert result["files"] == [{"path": path}]
+        assert Path(result["manifest_path"]) == Path(path).with_suffix(".manifest.json")
         pdf = PdfReader(local_path(submissions, path))
         assert len(pdf.pages) == result["pages"] > 1
         text = "".join(page.extract_text() or "" for page in pdf.pages)

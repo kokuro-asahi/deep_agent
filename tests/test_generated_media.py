@@ -145,7 +145,8 @@ def test_child_generated_images_stay_inside_task_directory_and_recheck_lease(med
     active = True
 
     @contextmanager
-    def operation():
+    def operation(path, *, write):
+        assert path == directory + '/generated' and write
         if not active:
             raise PermissionError('Task cancelled')
         yield SimpleNamespace(sandbox=media.handle)

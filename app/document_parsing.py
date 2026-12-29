@@ -17,7 +17,7 @@ WORD_EXTRACTOR = EXTRACTOR.with_name("word_text.py")
 EXCEL_EXTRACTOR = EXTRACTOR.with_name("excel_text.py")
 EXCEL_TYPES = {"xlsx", "xls"}
 PARSER_VERSIONS = {"xlsx": "xlsx-text-v1", "xls": "xls-text-v1",
-                   "pdf": PARSER_VERSION, "docx": "word-text-v1", "doc": "word-doc-text-v1"}
+                   "pdf": PARSER_VERSION, "docx": "word-text-v2", "doc": "word-doc-text-v2"}
 DOCUMENT_MIMES = {
     "application/vnd.ms-excel": "xls",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
@@ -155,7 +155,7 @@ def _parse_one(settings, manager, scope, block, skill_files):
     parsed = dict(status="ready", parser=version, format=kind,
                   markdown_paths=[root + "/document.md"], json_paths=[root + "/" + output_names[1]], resource_dir=root)
     parsed.update({key: output[key] for key in (
-        "total_pages", "success_pages", "failed_pages", "failed_page_count", "block_count", "sheet_count", "cell_count", "warnings") if key in output})
+        "total_pages", "success_pages", "failed_pages", "failed_page_count", "line_count", "sheet_count", "cell_count", "warnings") if key in output})
     cache = dict(status="ready", files=files, parsed=parsed)
     client.put_object(Bucket=bucket, Key=cache_key, Body=json.dumps(cache, ensure_ascii=False).encode(),
                       ACL="private", ContentType="application/json")

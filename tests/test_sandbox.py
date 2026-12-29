@@ -313,3 +313,55 @@ def test_cancelling_sync_invoke_waits_before_releasing_lock():
         assert finished
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("limit,first_write,second_path,second_write,parallel", [
+    (2, False, "/workspace/subtasks/sub_a/file", False, True),
+    (2, True, "/workspace/subtasks/sub_a/file", False, False),
+    (2, True, "/workspace/subtasks/sub_a/file", True, False),
+    (2, True, "/workspace/subtasks", False, False),
+    (2, False, None, True, False),
+    (1, False, "/workspace/subtasks/sub_b/file", False, False),
+])
+def test_sandbox_admission(sandbox, limit, first_write, second_path, second_write, parallel):
+    from concurrent.futures import ThreadPoolExecutor
+
+    sandbox.config.sandbox_max_concurrency = limit
+    scope = dict(user_id="a", thread_id="chat", run_id="run")
+    entered = threading.Event()
+    started = threading.Event()
+
+    def second():
+        started.set()
+        with sandbox.manager.operation(scope, path=second_path, write=second_write):
+            entered.set()
+
+    with ThreadPoolExecutor(1) as pool:
+        with sandbox.manager.operation(scope, path="/workspace/subtasks/sub_a/x", write=first_write):
+            future = pool.submit(second)
+            if parallel:
+                assert entered.wait(3)
+            else:
+                assert started.wait(2)
+                assert not entered.wait(0.1)
+        future.result(timeout=3)
+        assert entered.is_set()
+
+
+def test_finish_waits_and_prevents_reopening_after_failure(sandbox):
+    from concurrent.futures import ThreadPoolExecutor
+
+    scope = dict(user_id="a", thread_id="chat", run_id="run")
+    guard = sandbox.guard(scope)
+    with ThreadPoolExecutor(1) as pool:
+        with pytest.raises(AppError):
+            with sandbox.manager.operation(scope, path="/workspace/subtasks/sub_a/x"):
+                cleanup = pool.submit(sandbox.manager.finish_run, guard)
+                with pytest.raises(TimeoutError):
+                    cleanup.result(timeout=0.1)
+                raise TimeoutError("failed file operation")
+        cleanup.result(timeout=3)
+    assert guard.handle is None
+    with pytest.raises(AppError, match="本次沙箱执行已结束"):
+        with sandbox.manager.operation(scope):
+            pytest.fail("reopened a finished Run")

@@ -111,7 +111,7 @@ python3 -X utf8 /skills/input-lab-novel-adaptation/scripts/render_report.py /wor
 - 本系统所有工作文件位于 `/workspace`。生成器同时输出 `version: 1` 的交付清单，
   成功 JSON 返回 `manifest_path` 及 Markdown、Word 两份 `files`。
   主 Agent 核对后调用 `publish_sandbox_files(manifest_path=实际返回的路径)`，
-  使用发布工具返回的真实链接交付两份文件。
+  核对发布回执中的两份文件。
 
 ## 关键规则
 
@@ -131,3 +131,5 @@ python3 -X utf8 /skills/input-lab-novel-adaptation/scripts/render_report.py /wor
 - `scripts/format_docx.py` — docx 格式后处理脚本（宋体五号 + 标题加粗 + 表格实线边框 + 表格不顶格）
 - `scripts/render_report.py` — 十板块 Markdown 转 Word，自动排版并生成双文件交付清单
 - [运行环境](references/environment.md) — 沙箱依赖、独立诊断和撰写任务的交接方式
+
+文件发布成功后，只说明交付成果和文件名。系统自动提供下载链接和文件卡片，回复中不得生成、复制或拼接文件地址。

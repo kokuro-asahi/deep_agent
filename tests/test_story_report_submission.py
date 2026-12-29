@@ -97,6 +97,7 @@ def test_typed_submission_serializes_chinese_and_renders_real_pdf(submission, re
     assert result["status"] == "succeeded", result
     saved = json.loads(local_path(submission, result["input_path"]).read_text())
     assert saved == StoryReport.model_validate(report_data).renderer_data()
+    assert Path(result["path"]).name == '薄肌_；$(echo 不执行)－电影剧本故事质量评分报告.pdf'
     pdf = PdfReader(local_path(submission, result["path"]))
     assert len(pdf.pages) == result["pages"] > 1
     text = "".join(page.extract_text() or "" for page in pdf.pages)
@@ -173,7 +174,7 @@ def test_native_agent_corrects_invalid_fields_and_finishes_without_json_file_too
     assert len(callbacks) == 2
     assert callbacks[0].status == "error" and "D05" in callbacks[0].text
     assert json.loads(callbacks[1].text)["status"] == "succeeded"
-    files = list(next(iter(submission.provider.handles.values())).directory.glob("story-scoring/*.json"))
+    files = list(next(iter(submission.provider.handles.values())).directory.glob("story-scoring/*/*.json"))
     assert len(files) == 2  # Only the corrected report JSON and renderer manifest.
 
 

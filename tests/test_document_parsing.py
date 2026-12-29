@@ -450,15 +450,18 @@ def test_docx_is_forced_through_program_and_preserves_table_order(parser):
     parser.set_pdf(make_docx("中文WORDCHECK"), "材料.docx")
     block = run(parser)[0]
     parsed = block["parsed_document"]
-    assert parsed["format"] == "docx" and parsed["parser"] == "word-text-v1"
-    assert parsed["block_count"] == 3 and "total_pages" not in parsed
+    assert parsed["format"] == "docx" and parsed["parser"] == "word-text-v2"
+    assert "total_pages" not in parsed
     structure = json.loads(local_path(parser, parsed["json_paths"][0]).read_text())
     assert structure["page_numbers_available"] is False
     assert [b["type"] for b in structure["blocks"]] == ["paragraph", "paragraph", "table"]
     assert structure["blocks"][2]["rows"] == [["Budget", "32000 CNY"]]
     text = local_path(parser, parsed["markdown_paths"][0]).read_text()
+    assert "内容块" not in text and parsed["line_count"] == len(text.splitlines())
     assert text.index("WORD PARSING CHECK") < text.index("中文WORDCHECK") < text.index("32000 CNY")
     message = str(to_model_message("user", [block]))
+    assert "分段读取" not in message and "内容块" not in message
+    assert f"offset=0、limit={len(text.splitlines())}" in message
     assert "Word 结果不提供可靠页码" in message and "无需重新解析原始文件" in message
     assert parser.pdf["path"] not in message and "32000 CNY" not in message
     run(parser)

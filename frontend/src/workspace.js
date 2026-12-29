@@ -92,6 +92,13 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   const progressTools = new Map();
   function set(patch) {
     if (disposed) return;
+    if (patch.threadId !== undefined && patch.threadId !== state.threadId) {
+      // Keep only the selection on this browser history entry, never message content.
+      try {
+        const selected = patch.threadId ? { userId: state.user.user_id, threadId: patch.threadId } : null;
+        window.history.replaceState({ ...window.history.state, selectedConversation: selected }, '');
+      } catch { /* History storage can be disabled. */ }
+    }
     state = { ...state, ...patch };
     listeners.forEach((listener) => listener());
   }
@@ -330,12 +337,14 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       const params = new URLSearchParams({ path });
       const data = await json(`/_ui/v1/threads/${encodeURIComponent(threadId)}/files/preview?${params}`);
       if (!current()) return;
-      if (data.kind === 'docx' || data.kind === 'excel') {
+      if (['docx', 'excel', 'office'].includes(data.kind)) {
         const result = await request(`/_ui/v1/threads/${encodeURIComponent(threadId)}/files/content?${params}`);
         if (!result.response.ok) await readJson(result);
         const buffer = await result.response.arrayBuffer();
         if (!current()) return;
-        if (data.kind === 'excel') {
+        if (data.kind === 'office') {
+          data.pdf = new Blob([buffer], { type: 'application/pdf' });
+        } else if (data.kind === 'excel') {
           const { previewExcel } = await import('./excel.js');
           data.workbook = await previewExcel(buffer);
         } else {
@@ -420,17 +429,23 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       if (version === authVersion && state.user && !state.busy) set({ status: 'offline' });
     }
   }
-  async function enterWorkspace(user) {
+  async function enterWorkspace(user, selected = null) {
     authVersion += 1;
     resetConversation();
     set({ user, checking: false, loginBusy: false, loginError: '', loggingOut: false, status: 'ready' });
+    const view = viewVersion;
     await Promise.all([loadSkills(), loadModels(), loadThreads(), checkHealth(), loadSubagents()]);
+    if (selected?.userId === user.user_id && viewVersion === view && !disposed
+        && !state.busy && !state.prompt && !state.attachments.length) {
+      const thread = state.threads.find((item) => item.thread_id === selected.threadId);
+      if (thread) void openThread(thread);
+    }
   }
   async function start() {
     const version = authVersion;
     try {
       const user = await json('/_ui/v1/auth/me');
-      await enterWorkspace(user);
+      await enterWorkspace(user, globalThis.history?.state?.selectedConversation);
     } catch (error) {
       if (version === authVersion && error.name !== 'AbortError') requireLogin('暂时无法检查登录状态，请重新登录或稍后重试。');
     }
@@ -506,6 +521,31 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
   function markFirstTextRendered(runId) {
     void reportBrowserTiming(runId, 'browser.first_text_rendered');
   }
+  // Mutate only the local replay buffer or a fresh copy of live messages.
+  function applyOperation(messages, runId, event, data, hidden, onProgress) {
+    const index = messages.findIndex((m) => m.runId === runId && m.role === 'tool'
+      && m.toolKey === (data.tool_call_id || data.tool_type || 'unknown_tool'));
+    if (event === 'artifact.created') {
+      messages.push({ id: ++nextId, runId, role: 'assistant', text: '', artifacts: [data.artifact] });
+      if (data.artifact?.type === 'image' && messages[index]?.data.tool_type !== 'task') return true;
+      return data.artifact?.type === 'file' ? false : hidden;
+    }
+    const status = { started: 'running', completed: 'completed', failed: 'failed' }[event.split('.').pop()];
+    if (!status) return hidden;
+    onProgress?.(data, status);
+    if (data.tool_type === 'write_todos') return hidden;
+    if (index >= 0) {
+      const previous = messages[index];
+      messages[index] = { ...previous, data: { ...previous.data, ...data }, status };
+    } else {
+      messages.push({ id: ++nextId, runId, role: 'tool', status, data,
+        toolKey: data.tool_call_id || data.tool_type || 'unknown_tool' });
+    }
+    return status === 'running' && data.tool_type === 'publish_sandbox_files' ? false : hidden;
+  }
+  function failureMessage(data, runId) {
+    return { role: 'error', text: data.error?.message || '任务执行失败，请稍后重试。', error: data.error, runId };
+  }
   function handleEvent(event, data) {
     if (event === 'run.started') {
       progressTools.clear();
@@ -535,27 +575,14 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       if (!progressTools.size && data.text && state.plan.label !== '正在生成回复…')
         set({ plan: { ...state.plan, label: '正在生成回复…' } });
       appendDelta(data.text || '');
-    } else if (event.startsWith('tool.call.')) {
+    } else if (event.startsWith('tool.call.') || event === 'artifact.created') {
       finishAssistant();
-      const status = { started: 'running', completed: 'completed', failed: 'failed' }[event.split('.').pop()];
-      if (!status) return;
-      toolProgress(data, status);
-      if (event === 'tool.call.started' && data.tool_type === 'publish_sandbox_files') suppressText = false;
-      if (data.tool_type === 'write_todos') return;
-      const key = data.tool_call_id || data.tool_type || 'unknown_tool';
-      const previous = state.messages.find((message) => message.toolKey === key);
-      if (previous) set({ messages: state.messages.map((message) => message === previous
-        ? { ...message, data: { ...message.data, ...data }, status } : message) });
-      else append({ role: 'tool', toolKey: key, data, status });
-    } else if (event === 'artifact.created') {
-      finishAssistant();
-      append({ role: 'assistant', text: '', artifacts: [data.artifact] });
+      const messages = [...state.messages];
+      suppressText = applyOperation(messages, state.runId, event, data, suppressText, toolProgress);
+      set({ messages });
       if (data.artifact?.metadata?.path?.startsWith('/workspace/')) {
         set({ workspaceFiles: { ...state.workspaceFiles, refreshVersion: state.workspaceFiles.refreshVersion + 1 } });
       }
-      const delegated = state.messages.some((message) => message.toolKey === data.tool_call_id && message.data?.tool_type === 'task');
-      if (data.artifact?.type === 'image' && !delegated) suppressText = true;
-      if (data.artifact?.type === 'file') suppressText = false;
     } else if (['run.completed', 'run.failed', 'run.cancelled'].includes(event)) {
       finishAssistant();
       const status = event.slice(4);
@@ -563,8 +590,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       setPlan(data.todos || state.plan.todos, status);
       applyRunMeta(data);
       set({ status, cancelError: '', cancelBusy: false });
-      if (status === 'failed') append({ role: 'error', text: data.error?.message || '任务执行失败，请稍后重试。',
-        error: data.error, runId: data.run_id || state.runId });
+      if (status === 'failed') append(failureMessage(data, data.run_id || state.runId));
     }
   }
   function parseEvent(raw, subscription) {
@@ -645,8 +671,10 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
           // snapshot, without appending a second copy of partially seen output.
           const data = await json(`/_ui/v1/threads/${encodeURIComponent(state.threadId)}/messages?page=1&page_size=100`);
           if (view !== viewVersion) return;
-          const messages = [...historyMessages(data), ...state.messages.filter((message) =>
-            message.role === 'error' && message.runId === runId)];
+          const messages = historyMessages(data);
+          if (!messages.some((m) => m.role === 'error' && m.runId === runId)) {
+            messages.push(...state.messages.filter((m) => m.role === 'error' && m.runId === runId));
+          }
           set({ messages });
         }
         return;
@@ -794,6 +822,27 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
         messages.push({ ...structuredMessage('user', conversation.user.content), runId });
       // Active runs replay all their tool events through SSE from the beginning.
       if (runId === activeRunId) return messages;
+      if (conversation.events?.length) {
+        let hidden = false, text = '';
+        const flush = () => {
+          if (text) messages.push({ id: ++nextId, runId, role: 'assistant', text });
+          text = '';
+        };
+        for (const { event, data } of conversation.events) {
+          if (event === 'message.delta') {
+            if (!hidden) text += data.text || '';
+            continue;
+          }
+          flush();
+          if (event === 'run.failed') messages.push({ id: ++nextId, ...failureMessage(data, runId) });
+          else hidden = applyOperation(messages, runId, event, data, hidden);
+        }
+        flush();
+        for (const message of messages) {
+          if (message.status === 'running') message.status = 'interrupted';
+        }
+        return messages;
+      }
       for (const trace of conversation.tool_messages || []) {
         for (const record of trace.content || []) {
           if (!['tool_call', 'tool_callback'].includes(trace.role) || record.tool_name === 'write_todos') continue;

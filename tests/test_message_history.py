@@ -56,6 +56,17 @@ def test_history_returns_ordered_tools_without_changing_qa_pagination(monkeypatc
         if "GROUP BY sequence" in query:
             assert params[2:] == (1, 1)  # Page 2 still selects one Q&A round.
             return SimpleNamespace(fetchall=lambda: [{"sequence": 2}])
+        if "agent_run_events" in query:
+            assert params[2] == ["run-2"]
+            assert "ORDER BY e.run_id, e.sequence" in query
+            return SimpleNamespace(fetchall=lambda: [
+                {"run_id": "run-2", "event": name, "data": data} for name, data in [
+                    ("message.delta", {"text": "正在"}), ("message.delta", {"text": "检索"}),
+                    ("tool.call.started", {"tool_type": "bocha_search", "tool_call_id": "search-1"}),
+                    ("tool.call.completed", {"result": {"base64": "omitted", "results": []}}),
+                    ("message.delta", {"text": "回答"}),
+                ]
+            ])
         assert "'tool_call'" in query and "'tool_callback'" in query
         assert "ORDER BY sequence DESC, message_order ASC, id ASC" in query
         assert params[2] == [2]
@@ -79,7 +90,13 @@ def test_history_returns_ordered_tools_without_changing_qa_pagination(monkeypatc
     assert conversation["tool_messages"] == [
         {**trace, "created_at": "2026-12-09T00:00:00Z"} for trace in traces
     ]
-    assert len(queries) == 3
+    assert len(queries) == 4
+    assert conversation["events"] == [
+        {"event": "message.delta", "data": {"text": "正在检索"}},
+        {"event": "tool.call.started", "data": {"tool_type": "bocha_search", "tool_call_id": "search-1"}},
+        {"event": "tool.call.completed", "data": {"result": {"results": []}}},
+        {"event": "message.delta", "data": {"text": "回答"}},
+    ]
 
 
 @pytest.mark.parametrize("prefix", ["/v1", "/_ui/v1"])

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import re
 import subprocess
 import threading
+from app.sandbox.locks import SandboxOperations
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,7 @@ from app.sandbox.provider import SandboxMissing
 
 def settings(tmp_path):
     return SimpleNamespace(
-        sandbox_enabled=True, sandbox_template="custom-test", sandbox_domain="test.tencentags.com",
+        sandbox_enabled=True, sandbox_max_concurrency=8, sandbox_template="custom-test", sandbox_domain="test.tencentags.com",
         sandbox_api_key="test-only", sandbox_cos_mount="session-files", sandbox_ttl_seconds=120,
         sandbox_command_timeout_seconds=20, sandbox_user="user", agent_backend="deepagents", agent_model="test-model",
         subagents_enabled=False, agent_filesystem_root=str(tmp_path), agent_skills_paths=("skills",),
@@ -151,7 +152,9 @@ class FakeGuard:
     def __init__(self, user, thread, run_id):
         self.user_id, self.thread_id, self.run_id = user, thread, run_id
         self.scope = dict(user_id=user, thread_id=thread, run_id=run_id)
-        self.operations = threading.RLock()
+        self.operations = SandboxOperations()
+        self.lifecycle_lock = threading.Lock()
+        self.handle_users = 0
         self.used_sandbox = False
         self.handle = None
 

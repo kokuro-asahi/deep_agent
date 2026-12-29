@@ -8,9 +8,7 @@ metadata:
 
 # 影谱剧本评估
 
-用户指定尼科尔五维评审或故事质量十维评分时，使用相应体系。仅启用本评估技能且用户泛称“评估剧本”时，说明采用影谱纯剧作加权标准后继续。多套评估技能同时启用时，先按用户指定的标准或报告模板选择。仍有歧义时只问一次评估口径。用户要求对比时分别出分、分别交付，禁止混用权重或换算总分。未启用指定体系时说明限制，不擅自替换。
-
-站在资深电影文学策划与剧本医生的角度，为片方、导演和编剧提供一份纯粹聚焦**电影剧作本体与视听叙事质量**的中文评估报告。
+站在资深电影文学策划与剧本医生的角度，为片方、导演和编剧提供一份纯粹聚焦电影剧作本体与视听叙事质量的中文评估报告。
 
 ## 基本原则
 
@@ -64,16 +62,18 @@ metadata:
 上传消息中 `parsed_document.markdown_paths`，用 `json_paths` 核对原页码或内容块。
 长稿分段连续读完，Word 引用场次或内容块，不推测页码；扫描件无可读正文时说明缺口。
 
-用 Markdown 编写报告，保存到 `/workspace/script-evaluation/`，每次使用新的文件名。
+用 Markdown 编写报告，保存到 `/workspace/script-evaluation/`，文件名优先用“片名－剧本评估报告”，未定片名时用“剧本评估报告-001”，每次递增编号。
 通过 `execute` 运行：
 
 ```bash
-python3 -X utf8 /skills/input-script-evaluation/scripts/render_report.py /workspace/script-evaluation/report-v001.md -o /workspace/script-evaluation/report-v001.pdf
+python3 -X utf8 /skills/input-script-evaluation/scripts/render_report.py /workspace/script-evaluation/剧本评估报告-001.md -o /workspace/script-evaluation/剧本评估报告-001.pdf
 ```
 
 成功 JSON 返回 `status="succeeded"`、`pages`、`total_score`、`grade`、`track`、
 `manifest_path` 和 Markdown、PDF 两份 `files`。核对结果后调用
-`publish_sandbox_files(manifest_path=实际返回的路径)`，用其返回的真实下载链接交付。
+`publish_sandbox_files(manifest_path=实际返回的路径)`，核对发布回执中的文件名。
 生成器负责 JSON 序列化，不让模型手写清单；涉及模型抽取 JSON 时使用
 `with_structured_output` 和明确的类型定义，不以自由文本 JSON 或字符串修补代替。
 依赖、资源预算和更新方式见[运行环境](references/environment.md)。
+
+文件发布成功后，只说明交付成果和文件名。系统自动提供下载链接和文件卡片，回复中不得生成、复制或拼接文件地址。

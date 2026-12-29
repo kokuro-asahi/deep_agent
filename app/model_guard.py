@@ -3,6 +3,7 @@ from asyncio import to_thread
 from typing import Any
 
 from app.config import Settings
+from app.model_retry import invoke_with_retry
 from app.models import ModelConnectionSpec, ThinkingOptions
 
 
@@ -60,7 +61,7 @@ class ModelDisclosureGuard:
             options["thinking_options"] = self.thinking_options
         model = runtime.create_model(**options)
         result = await to_thread(
-            model.invoke,
+            invoke_with_retry, model.invoke,
             [
                 {"role": "system", "content": _CLASSIFIER_SYSTEM_PROMPT},
                 {"role": "user", "content": text},

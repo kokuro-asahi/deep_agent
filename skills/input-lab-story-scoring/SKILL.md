@@ -51,7 +51,9 @@ metadata:
    字段校验错误按工具反馈修改对象；渲染错误按说明处理，不手改 JSON 标点。
 5. 检查工具返回的 `status="succeeded"`、页数、评分和报告内容。
    报告数据路径通过 `input_path` 返回，交付清单路径通过 `manifest_path` 返回。
-   调用 `publish_sandbox_files(manifest_path=实际返回的路径)`，以发布工具返回的真实链接和下载卡片交付 PDF，
+   生成器已按「片名－电影剧本故事质量评分报告.pdf」命名，直接用原清单发布一次，不要改名后重复交付。调用 `publish_sandbox_files(manifest_path=实际返回的路径)`，核对发布回执中的 PDF 文件名，
    并附简短的评估结论。沙箱本地路径本身不算完成网页交付。
 
 部署依赖、字体和会话更新方式见[环境配置](references/environment.md)。
+
+文件发布成功后，只说明交付成果和文件名。系统自动提供下载链接和文件卡片，回复中不得生成、复制或拼接文件地址。

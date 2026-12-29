@@ -25,7 +25,7 @@
     "genre_tags": "悬疑 · 家庭", "synopsis": "250–300字连贯概述，写清处境、冲突、转折与结局"
   },
   "story_arcs": [{"stage": "开端", "title": "重返故乡", "summary": "25–45字说明本阶段目标和处境变化"}],
-  "full_synopsis": "约1500字完整主线梗概，包含关键因果和结局，导出到底料",
+  "full_synopsis": "约1500字完整主线梗概，包含关键因果和结局，仅供内部分析",
   "characters": [{"name": "林舟", "role": "调查者", "faction": "调查方", "bio": "60–110字：出身处境、关键选择、结局"}],
   "relations": [{"from": "林舟", "to": "陈川", "pair": "林舟 — 陈川", "short_label": "阻挠调查→共同追查", "relation_type": "ally", "trajectory": "50–90字说明关系起点、事件转折与终点"}],
   "section_takeaway": "故事资产与人物底色"

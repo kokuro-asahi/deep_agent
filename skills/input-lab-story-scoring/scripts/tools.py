@@ -15,6 +15,7 @@ def create_tools(context):
         若渲染失败，先按错误说明处理依赖或报告内容，再提交。
         """
         report = StoryReport.model_validate(report)
-        return context.render("/workspace/story-scoring", report.renderer_data())
+        return context.render("/workspace/story-scoring", report.renderer_data(),
+                              report_name=(report.project.title, "电影剧本故事质量评分报告"))
 
     return [submit_story_report]

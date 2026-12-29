@@ -18,7 +18,7 @@ python3 /skills/input-lab-screenwriting/scripts/project.py /workspace/screenwrit
 
 `save` 保存不可变版本，并在项目 `deliveries/` 生成新的 `version: 1` 文件清单。
 `publish` 为已有版本生成新清单，不改变文本或确认状态。返回 JSON 中的 `manifest_path`
-交给 `publish_sandbox_files`，以其返回的真实下载链接交付。`file` 本身只是内部路径。
+交给 `publish_sandbox_files`，核对发布回执中的文件名。`file` 本身只是内部路径。
 不要为同一版本重新保存一份内容来获取下载链接；直接用 `publish`。
 
 从上传 PDF、DOCX、DOC 的 `parsed_document` 读取正文，按已有场次、章节或内容块定位，

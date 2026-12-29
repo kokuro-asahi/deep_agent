@@ -1,5 +1,7 @@
 # Shared Skills
 
+[DeepAgent Skill 开发与接入规范](../docs/skill-development.md)
+
 This directory is the single source of truth for reusable, knowledge-oriented
 DeepAgents skills. Copy or mount this whole directory into another project that
 uses the same agent architecture; do not scatter a skill's instructions among
@@ -84,7 +86,9 @@ Keep local computation in standalone CLI scripts inside the sandbox. For model-a
 JSON inputs, register a typed submission tool that validates fields, serializes the data,
 and invokes the CLI. PPT, compliance auditing and story scoring use
 this pattern; the model does not hand-write their report JSON. Publish generated files
-through `publish_sandbox_files` using the renderer's manifest. The current
+through `publish_sandbox_files` using the renderer's manifest. Check the returned
+status and file names. Do not ask the model to write download URLs. The server
+provides links and cards from the published artifacts. The current
 `input-script-evaluation` package uses its Markdown-to-PDF CLI; the retired
 six-seat implementation and its dedicated backend hooks have been removed.
 A skill package is uploaded once per new sandbox instance; live instances reuse its

@@ -20,12 +20,14 @@ class TaskInput(BaseModel):
 
     @field_validator("path")
     @classmethod
-    def workspace_path(cls, value):
+    def input_path(cls, value):
         path = PurePosixPath(value)
-        if (not path.is_absolute() or not path.is_relative_to("/workspace")
+        skill_file = (path.is_relative_to("/skills") and len(path.parts) >= 4
+                      and not value.endswith("/"))
+        if (not (path.is_relative_to("/workspace") or skill_file)
                 or str(path) == "/workspace" or ".." in path.parts or "\\" in value
                 or str(path) != value.rstrip("/") or any(ord(c) < 32 for c in value)):
-            raise ValueError("输入必须是 /workspace 内的明确文件或目录路径")
+            raise ValueError("输入必须是 /workspace 内的文件或目录，或 /skills/<技能ID>/ 下的已启用技能文件")
         return value
 
 

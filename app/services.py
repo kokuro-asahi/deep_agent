@@ -29,6 +29,7 @@ from app.schemas import (
     UserThreadsResponse,
     Usage,
 )
+from app.file_links import DeliveryText, delivered_message, downloads, repair_links
 from app.tool_sse import artifacts_from_tool_trace, tool_trace_sse_event
 from app.usage import add_usage, empty_usage
 import logging
@@ -365,6 +366,7 @@ class RunService:
                     input_summary=_trace_summary(trace_messages),
                 )
                 artifacts = _artifacts_from_trace_messages(trace_messages)
+                result["message"] = delivered_message(result["message"], artifacts)
                 assistant_content = _assistant_content(result["message"], artifacts)
                 await _db_event(
                     "save_assistant_message",
@@ -526,6 +528,7 @@ class RunService:
         yield "run.started", {"run_id": run_id, "user_id": request.user_id, "thread_id": thread_id, "status": "running"}
 
         chunks: list[str] = []
+        delivery_text = DeliveryText()
         trace_messages: list[dict[str, Any]] = []
         artifacts: list[dict[str, Any]] = []
         todos: list[dict[str, str]] = []
@@ -638,7 +641,9 @@ class RunService:
                     )) as agent_events:
                         async for event in agent_events:
                             if event["type"] == "text":
-                                text = event["text"]
+                                text = delivery_text.feed(event["text"])
+                                if not text:
+                                    continue
                                 chunks.append(text)
                                 yield "message.delta", {"run_id": run_id, "text": text}
                             elif event["type"] == "trace":
@@ -648,6 +653,7 @@ class RunService:
                                     yield tool_event
                                 for artifact in artifacts_from_tool_trace(event["message"]):
                                     artifacts.append(artifact)
+                                    delivery_text.files.update(downloads([artifact]))
                                     yield "artifact.created", {
                                         "run_id": run_id,
                                         "tool_call_id": _tool_call_id(event["message"]),
@@ -681,6 +687,10 @@ class RunService:
                     },
                 )
 
+            tail = delivery_text.finish()
+            if tail:
+                chunks.append(tail)
+                yield "message.delta", {"run_id": run_id, "text": tail}
             message = "".join(chunks)
             assistant_content = _assistant_content(message, artifacts)
             with run_context(
@@ -786,6 +796,17 @@ class RunService:
         if not thread:
             raise_thread_not_found()
         rows, total = await to_thread(business_store.paged_conversations, user_id, thread_id, page, page_size)
+        for row in rows:
+            content = (row.get("assistant") or {}).get("content", [])
+            files = downloads(content)
+            if files:
+                for block in content:
+                    if block.get("type") == "text":
+                        block["text"] = repair_links(block.get("text"), files)
+                for event in row.get("events", []):
+                    if event["event"] == "message.delta":
+                        data = event["data"]
+                        data["text"] = repair_links(data["text"], files)
         todos = await to_thread(runtime.get_todos, user_id, thread_id, int(thread["context_version"]))
         from app.run_events import run_event_store
         latest = await to_thread(run_event_store.latest_run, user_id, thread_id)
