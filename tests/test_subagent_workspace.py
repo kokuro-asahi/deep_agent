@@ -464,3 +464,146 @@ def test_parent_and_child_read_same_file_concurrently(sandbox, monkeypatch):
         second = pool.submit(RunnableLambda(lambda _: parent.read(path)).invoke, None, config)
         for future in (first, second):
             assert future.result().file_data["content"] == "shared"
+
+
+@pytest.mark.parametrize("size", [20000, 20001])
+def test_novel_worker_only_preloads_own_bounded_chunk(sandbox, size):
+    sandbox.config.agent_filesystem_root = str(Path(__file__).resolve().parents[1])
+    skill = "小说改编开发助手"
+    source = "/workspace/novel-adaptation/chunks/chunk_001.txt"
+    description = json.dumps({
+        "version": 1, "delivery": "file", "objective": "提取情节点",
+        "inputs": [{"path": source}, {"path": f"/skills/{skill}/references/chunk_extract_card.md"}],
+        "outputs": [{"id": "chunk_001", "path": "chunk_001.json", "acceptance": ["JSON"]}],
+    }, ensure_ascii=False)
+    backend, queue, row = workspace_for(sandbox, instructions=description)
+    row["active_skill_ids"] = [skill]
+    with sandbox.manager.operation(backend.scope) as handle:
+        handle.files.write(source, "甲" * size)
+        handle.files.write(source.replace("001", "002"), "其他块")
+    received = []
+
+    class ChildGraph:
+        async def astream(self, inputs, config, **kwargs):
+            received.extend(inputs["messages"])
+            yield "updates", {"model": {"messages": [AIMessage(content="完成")]}}
+
+    runtime = SimpleNamespace(get_sandbox_manager=lambda: sandbox.manager,
+                              get_subagent=lambda *args, **kwargs: ChildGraph())
+    worker = SubagentWorker(settings(sandbox_enabled=True), queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    assert received, queue.rows[row["task_id"]]["error"]
+    assert len(received) == 2
+    card = (Path(sandbox.config.agent_filesystem_root) / "skills" / skill /
+            "references/chunk_extract_card.md").read_text()
+    assert card.strip() in received[0]["content"]
+    message = received[-1]["content"]
+    assert message.startswith(description)
+    assert "其他块" not in message
+    assert message.count("甲") == (size if size <= 20000 else 0)
+    assert row["instructions"] == description
+
+
+def _edit(call_id, path, old, new, **options):
+    return dict(id=call_id, name="edit_file",
+                args=dict(file_path=path, old_string=old, new_string=new, **options))
+
+
+def test_parent_batch_edit_stream_and_history(sandbox, monkeypatch):
+    config = settings(sandbox_enabled=True, subagents_enabled=False)
+    runtime = AgentRuntime(config)
+    runtime.checkpointer = InMemorySaver()
+    runtime.sandbox_manager = sandbox.manager
+    path = "/workspace/chunk_005.json"
+    other = "/workspace/chunk_009.json"
+    calls = [_edit("a", path, "甲", "乙"), _edit("b", other, "甲", "丁"),
+             _edit("c", "/workspace/./chunk_005.json", "乙", "丙", replace_all=True),
+             _edit("d", path, "丙丙", "完成")]
+    model = ToolModel(responses=[AIMessage(content="", tool_calls=calls), AIMessage(content="完成")])
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    monkeypatch.setattr("app.agent.runtime", runtime)
+    scope = dict(user_id="alice", thread_id="chat", run_id="parent")
+    with sandbox.manager.operation(scope) as handle:
+        handle.files.write(path, "甲乙")
+        handle.files.write(other, "甲")
+
+    async def run():
+        with run_context(run_id="parent"):
+            args = ([{"role": "user", "content": "编辑文件"}], "alice", "chat", 1, [])
+            return [event["message"] async for event in AgentClient(config).astream_events(*args)
+                    if event["type"] == "trace"]
+
+    trace = asyncio.run(run())
+    for role in ("tool_call", "tool_callback"):
+        assert sorted(m["content"][0]["tool_call_id"] for m in trace if m["role"] == role) == ["a", "b"]
+    assert "batch_edit_file" not in model.offered[0]
+    history = model.received[-1]
+    assert [call["id"] for m in history if m.type == "ai" for call in m.tool_calls] == ["a", "b"]
+    assert sorted(m.tool_call_id for m in history if m.type == "tool") == ["a", "b"]
+    with sandbox.manager.operation(scope) as handle:
+        assert handle.files.read(path).decode() == "完成"
+        assert handle.files.read(other).decode() == "丁"
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_child_batch_rollback_and_access_control(sandbox, monkeypatch, missing):
+    backend, _, _ = workspace_for(sandbox)
+    target = backend.directory + "/part.md"
+    assert not backend.write(target, "甲乙乙").error
+    calls = [_edit("one", target, "甲", "丙"), _edit("two", target, "无" if missing else "乙", "丁")]
+    model = ToolModel(responses=[AIMessage(content="", tool_calls=calls), AIMessage(content="检查")])
+    runtime = AgentRuntime(settings(sandbox_enabled=True))
+    runtime.sandbox_manager = sandbox.manager
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    graph = runtime.get_subagent([], "writer", workspace=backend)
+    result = asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "修改"}]}))
+    reply, = [m for m in result["messages"] if m.type == "tool"]
+    assert reply.status == "error" and "第 2 项" in reply.text
+    assert backend.download_files([target])[0].content.decode() == "甲乙乙"
+    assert backend.batch_edit("/workspace/input notes.md", [calls[0]["args"]]).error
+
+
+def test_mixed_file_mutations_keep_framework_protection():
+    from app.sandbox.batch_edit import merge_edits
+    from langchain.agents.middleware import ModelResponse
+    path = "/workspace/output.md"
+    calls = [_edit("a", path, "甲", "乙"), _edit("b", path, "乙", "丙"),
+             dict(name="delete", id="c", args={"file_path": path})]
+    message = AIMessage(content="", tool_calls=calls)
+    response = merge_edits(ModelResponse(result=[message]))
+    assert response.result[0] is message
+
+
+def test_cancel_waits_for_batch_commit(sandbox, monkeypatch):
+    from app.sandbox.batch_edit import batch_tool
+
+    backend, _, _ = workspace_for(sandbox)
+    target = backend.directory + "/part.md"
+    assert not backend.write(target, "原稿").error
+    started, release = threading.Event(), threading.Event()
+    original = backend.batch_edit
+
+    def slow_batch(*args):
+        started.set()
+        assert release.wait(3)
+        return original(*args)
+
+    monkeypatch.setattr(backend, "batch_edit", slow_batch)
+
+    async def run():
+        operation = asyncio.create_task(batch_tool(backend).ainvoke({
+            "file_path": target, "edits": [{"old_string": "原", "new_string": "定"},
+                                          {"old_string": "定稿", "new_string": "终稿"}]}))
+        assert await asyncio.to_thread(started.wait, 3)
+        operation.cancel()
+        await asyncio.sleep(0.01)
+        assert not operation.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+
+    asyncio.run(run())
+    assert backend.download_files([target])[0].content.decode() == "终稿"

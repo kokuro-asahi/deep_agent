@@ -795,6 +795,12 @@ class RunService:
         thread = await to_thread(business_store.get_thread, user_id, thread_id)
         if not thread:
             raise_thread_not_found()
+        # Observe status first so a concurrent completion cannot leave an
+        # incomplete history page with no live subscription.
+        from app.run_events import run_event_store
+        latest = await to_thread(run_event_store.latest_run, user_id, thread_id)
+        run_status = latest["status"] if latest else None
+        active_id = latest["run_id"] if run_status in {"running", "cancelling"} else None
         rows, total = await to_thread(business_store.paged_conversations, user_id, thread_id, page, page_size)
         for row in rows:
             content = (row.get("assistant") or {}).get("content", [])
@@ -808,9 +814,15 @@ class RunService:
                         data = event["data"]
                         data["text"] = repair_links(data["text"], files)
         todos = await to_thread(runtime.get_todos, user_id, thread_id, int(thread["context_version"]))
-        from app.run_events import run_event_store
-        latest = await to_thread(run_event_store.latest_run, user_id, thread_id)
-        run_status = latest["status"] if latest else None
+        active_events = []
+        if active_id and page == 1:
+            # Bound the history payload. SSE delivers the remaining events and
+            # owns terminal handling even if the run finished during this read.
+            prefix = await to_thread(run_event_store.read, user_id, active_id, 0, 1000)
+            for event in prefix:
+                if event["event"] in {"run.completed", "run.failed", "run.cancelled"}:
+                    break
+                active_events.append(event)
         pages = (total + page_size - 1) // page_size if total else 0
         return ThreadMessagesResponse(
             user_id=user_id,
@@ -823,7 +835,8 @@ class RunService:
             messages=_omit_inline_base64(rows),
             todos=todos,
             run_status=run_status,
-            active_run_id=latest["run_id"] if latest and run_status in {"running", "cancelling"} else None,
+            active_run_id=active_id,
+            active_run_events=_omit_inline_base64(active_events),
         )
 
 

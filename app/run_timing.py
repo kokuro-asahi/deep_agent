@@ -123,7 +123,7 @@ class GraphTimings(BaseCallbackHandler):
                 attempt.call_id = str(run_id)
                 if attempt.previous_id:
                     info["retry_of"] = attempt.previous_id
-                    output.update(retry_count=1, retry_wait_ms=attempt.wait_ms)
+                    output.update(retry_count=attempt.retries, retry_wait_ms=attempt.wait_ms)
             self.models[run_id] = (Timing(), info, output)
 
     def on_llm_new_token(self, token, *, run_id, chunk=None, **kwargs):
@@ -133,7 +133,7 @@ class GraphTimings(BaseCallbackHandler):
                 or extra.get("reasoning_content") or extra.get("reasoning") or extra.get("function_call")):
             return
         if attempt := current_attempt.get():
-            attempt.emitted = True
+            attempt.mark_output()
         with self.lock:
             if entry := self.models.get(run_id):
                 clock, _, output = entry

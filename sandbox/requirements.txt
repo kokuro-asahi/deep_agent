@@ -18,3 +18,4 @@ pydantic==2.13.4
 httpx==0.28.1
 # Python must include lzma. Install libreoffice-impress for PPT previews
 # and ffmpeg for final video editing when those features are needed.
+playwright==1.55.0

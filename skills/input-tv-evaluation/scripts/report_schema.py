@@ -43,6 +43,8 @@ class Node(BaseModel):
     name: str
     sub: str
     tier: str
+    x: int | None = Field(default=None, ge=0, le=720)
+    y: int | None = Field(default=None, ge=0, le=450)
 
 
 class Edge(BaseModel):
@@ -51,6 +53,8 @@ class Edge(BaseModel):
     top: str
     bot: str
     primary: bool = False
+    lx: int | None = Field(default=None, ge=0, le=720)
+    ly: int | None = Field(default=None, ge=0, le=450)
 
 
 class Highlight(BaseModel):
@@ -62,7 +66,8 @@ class Highlight(BaseModel):
 class CharacterMap(BaseModel):
     nodes: list[Node]
     edges: list[Edge]
-    highlights: list[Highlight]
+    legend: str = ""
+    highlights: list[Highlight] = Field(max_length=3)
 
 
 class Point(BaseModel):
@@ -146,7 +151,7 @@ class Overview(BaseModel):
     benchmarks_10: list[Benchmark]
     struct_pros: list[Point]
     struct_cons: list[Point]
-    episodes: list[Episode]
+    episodes: list[Episode] = Field(max_length=12)
     comps: list[Comparison]
     market_temp: str
     policy_window: list[str]

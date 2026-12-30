@@ -7,7 +7,7 @@ from shutil import which
 def main():
     failures = []
     for module in ("lzma", "pypdf", "openpyxl", "defusedxml", "xlrd", "reportlab.pdfbase.ttfonts",
-                   "PIL.Image", "pdfrw", "docx", "markdown_it", "pptx", "pydantic", "httpx"):
+                   "PIL.Image", "pdfrw", "docx", "markdown_it", "pptx", "pydantic", "httpx", "playwright.sync_api"):
         try:
             import_module(module)
         except (ImportError, OSError) as exc:

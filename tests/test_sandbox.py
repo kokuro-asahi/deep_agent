@@ -365,3 +365,25 @@ def test_finish_waits_and_prevents_reopening_after_failure(sandbox):
     with pytest.raises(AppError, match="本次沙箱执行已结束"):
         with sandbox.manager.operation(scope):
             pytest.fail("reopened a finished Run")
+
+
+def test_recover_missing_input_path(sandbox):
+    backend = TencentSandboxBackend(sandbox.manager)
+    config = {"configurable": {"sandbox_scope": dict(user_id="a", thread_id="chat", run_id="run")}}
+
+    def exercise(_):
+        key = "1234567890abcdef" * 4
+        path = f"/workspace/parsed/{key}/word-text-v2/result/document.md"
+        assert not backend.write(path, "correct file").error
+        wrong = path.replace(key, key[:52] + key[24:])
+        assert "correct file" in str(backend.read(wrong).file_data)
+        assert backend.ls(wrong.rsplit("/", 1)[0]).entries
+        other = key[:20] + "0" + key[21:]
+        assert not backend.write(path.replace(key, other), "other file").error
+        error = backend.read(wrong).error
+        assert key in error and other in error
+        assert not backend.write("/workspace/inputs/01/document.md", "short file").error
+        assert "short file" in str(backend.read("/workspace/inputs/1/document.md").file_data)
+        assert backend.read("/workspace/inputs/02/document.md").error
+
+    RunnableLambda(exercise).invoke(None, config)

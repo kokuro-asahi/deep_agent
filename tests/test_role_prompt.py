@@ -46,7 +46,7 @@ def _graph(monkeypatch, *, with_middleware=True):
     monkeypatch.setattr(runtime, "create_model", lambda: model)
     monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [echo_tool])
     kwargs = runtime.deep_agent_kwargs()
-    kwargs["system_prompt"] = "Framework tool instructions: use echo_tool when needed."
+    kwargs["system_prompt"] += "\nFramework tool instructions: use echo_tool when needed."
     if not with_middleware:
         kwargs.pop("middleware")
     return create_deep_agent(**kwargs), model
@@ -83,6 +83,7 @@ def test_role_prompt_works_across_turns_and_tool_calls(monkeypatch, stream):
     for messages in model.received:
         assert messages[0].type == "system"
         assert messages[0].text.count("你是美术指导。") == 1
+        assert messages[0].text.count("默认使用简体中文") == 1
         assert "echo_tool" in messages[0].text  # Framework tool instructions survive.
         assert all(message.type != "system" for message in messages[1:])
     state = graph.get_state({"configurable": {"thread_id": "u:multi:v1"}}).values
@@ -121,4 +122,26 @@ def test_no_role_prompt_still_uses_framework_system_message(monkeypatch):
     graph, model = _graph(monkeypatch)
     graph.invoke({"messages": [HumanMessage(content="你好")]}, {"configurable": {"thread_id": "no-role"}})
     assert model.received[0][0].type == "system"
+    assert "默认使用简体中文" in model.received[0][0].text
     assert all(message.type != "system" for message in model.received[0][1:])
+
+
+@pytest.mark.parametrize("child", [False, True])
+def test_language_policy_with_sandbox_enabled(monkeypatch, child):
+    runtime = AgentRuntime(SimpleNamespace(sandbox_enabled=True, sandbox_command_timeout_seconds=35))
+    monkeypatch.setattr(runtime, "create_model", lambda: StrictSystemModel(responses=[]))
+    monkeypatch.setattr(runtime, "get_sandbox_manager", lambda: SimpleNamespace(settings=runtime.settings))
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    prompt = runtime.deep_agent_kwargs(child=child)["system_prompt"]
+    assert "默认使用简体中文" in prompt
+    assert "用户明确指定其他语言时" in prompt
+    if not child:
+        assert "35 秒" in prompt
+
+
+def test_explicit_language_request_reaches_model(monkeypatch):
+    graph, model = _graph(monkeypatch)
+    request = "请用英文回复并撰写报告"
+    graph.invoke({"messages": [HumanMessage(content=request)]}, {"configurable": {"thread_id": "english"}})
+    assert "用户明确指定其他语言时" in model.received[0][0].text
+    assert model.received[0][-1].text == request

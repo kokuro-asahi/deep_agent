@@ -130,6 +130,137 @@ class NovelAdaptationTest(unittest.TestCase):
         for name, value in self.data.items():
             save(self.root / f"{name}.json", value)
 
+    def test_merge_reports_all_invalid_json_files(self):
+        bad = list(self.mapping.values())[:2]
+        self.assertEqual(len(bad), 2)
+        for path in bad:
+            Path(path).write_text('{"points": [{"text": "未转义"信念"文本"}]}', encoding="utf-8")
+        result = self.run_script("workflow.py", "merge", self.root, success=False)
+        for path in bad:
+            self.assertIn(path, result.stderr)
+        self.assertIn("line 1 column", result.stderr)
+
+    def test_span_quote_style_keeps_source_and_rejects_ambiguity(self):
+        from merge_chunks import resolve_quotes
+        source = '他说“回家”，转身离开。'
+        errors = []
+        span = {"quote_span": ["他说「回家」", "离开。"]}
+        scenes = [span.copy()]
+        resolve_quotes(scenes, source, "chunk", errors)
+        self.assertFalse(errors)
+        self.assertEqual(scenes, [{"quote": source}])
+        resolve_quotes([span], '他说"回家"' + source, "chunk", errors)
+        self.assertIn("不唯一", errors[0])
+
+    def test_synopsis_tolerance_and_batch_errors(self):
+        for size in (159, 160, 250, 300, 353, 420, 421):
+            self.data["overview"]["basic_info"]["synopsis"] = "文" * size
+            self.write_report()
+            errors, warnings = validate_workspace(self.root)
+            self.assertEqual(bool(errors), not 160 <= size <= 420, (size, errors))
+            self.assertEqual(bool(warnings), size in (160, 353, 420))
+        self.data["adaptation"]["structure"]["full_episode_outline"][10]["hook"] = ""
+        self.write_report()
+        result = self.run_script("workflow.py", "deliver", self.root, success=False)
+        self.assertIn("421", result.stderr)
+        self.assertIn("outline[10].hook", result.stderr)
+
+    def test_resume_excludes_verified_chunks_and_checks_source(self):
+        self.run_script("workflow.py", "status", self.root)
+        state = self.root / "workflow_state.json"
+        self.assertEqual(json.loads(state.read_text())["pending"], [])
+        digest = (self.root / "analysis_digest.md").read_text()
+        self.assertIn(self.points[0]["text"], digest)
+        self.assertIn(self.scenes[-1]["source_id"], digest)
+        self.assertNotIn(self.quote, digest)
+        bad, missing = list(self.mapping.values())[:2]
+        data = json.loads(Path(bad).read_text())
+        data["scenes"][0]["quote"] = "原文没有这句"
+        save(Path(bad), data)
+        Path(missing).unlink()
+        self.run_script("workflow.py", "status", self.root)
+        self.assertEqual(json.loads(state.read_text())["pending"], ["chunk_002"])
+        self.run_script("workflow.py", "merge", self.root, success=False)
+        self.source.write_text("另一份原文")
+        self.run_script("workflow.py", "status", self.root, success=False)
+
+    def test_task_per_chunk(self):
+        self.run_script("workflow.py", "split", self.root)
+        paths = sorted((self.root / "tasks").glob("*.json"))
+        self.assertEqual(len(paths), len(self.mapping))
+        for path in paths:
+            task = json.loads(path.read_text())
+            self.assertEqual(task["inputs"][0]["path"], str(self.chunks / (path.stem + ".txt")))
+            self.assertEqual([o["path"] for o in task["outputs"]], [path.name])
+            self.assertEqual(set(task["outputs"][0]), {"id", "path", "acceptance"})
+
+    def test_compact_draft_roundtrip_and_resume(self):
+        from preparation import expand_analysis
+        for name in ("overview", "adaptation", "public_opinion", "plot_points", "key_scenes"):
+            (self.root / (name + ".json")).unlink()
+        self.run_script("workflow.py", "merge", self.root)
+        for name in ("overview", "adaptation", "public_opinion"):
+            skeleton = json.loads((self.root / (name + ".json")).read_text())
+            self.assertIn("section_takeaway", skeleton)
+        draft = self.root / "analysis.json"
+        data = json.loads(draft.read_text())
+        data["plot_takeaway"] = self.data["plot_points"]["section_takeaway"]
+        data["scene_takeaway"] = self.data["key_scenes"]["section_takeaway"]
+        segment = self.data["plot_points"]["segments"][0]
+        data["segments"][0].update({k: v for k, v in segment.items() if k != "points"})
+        for note, scene in zip(data["scenes"], self.data["key_scenes"]["scenes"]):
+            note.update(must_keep=scene["must_keep"], shoot_tip=scene["shoot_tip"])
+        save(draft, data)
+        self.run_script("workflow.py", "merge", self.root)
+        self.assertEqual(json.loads(draft.read_text()), data)
+        expanded = expand_analysis(self.root)
+        for name, chapter in expanded.items():
+            self.assertEqual(chapter, self.data[name])
+        for name in ("overview", "adaptation", "public_opinion"):
+            save(self.root / (name + ".json"), self.data[name])
+        if importlib.util.find_spec("reportlab") and importlib.util.find_spec("PIL"):
+            self.run_script("workflow.py", "deliver", self.root)
+            self.assertEqual(len(json.loads((self.root / "delivery_manifest.json").read_text())["files"]), 3)
+            for name, chapter in expanded.items():
+                self.assertEqual(json.loads((self.root / (name + ".json")).read_text()), chapter)
+        data["segments"][0]["end"] = 0
+        save(draft, data)
+        self.run_script("workflow.py", "deliver", self.root, success=False)
+        data["segments"][0]["end"] = len(self.points)
+        data["scenes"][0]["source_id"] = "wrong"
+        save(draft, data)
+        with self.assertRaisesRegex(ValueError, "source_id|顺序"):
+            expand_analysis(self.root)
+
+    def test_workflow_merge_legacy_and_directory(self):
+        raw = {p: p.read_bytes() for p in self.root.glob("*_raw.json")}
+        self.assertEqual(len(raw), 2)
+        for mapped in (True, False):
+            if not mapped:
+                self.map_path.unlink()
+            self.run_script("workflow.py", "split", self.root)
+            if not mapped:
+                for name, path in self.mapping.items():
+                    target = self.root / "extractions" / Path(name).with_suffix(".json")
+                    target.write_bytes(Path(path).read_bytes())
+            for path in raw:
+                path.unlink()
+            self.run_script("workflow.py", "merge", self.root)
+            self.assertEqual({p: p.read_bytes() for p in raw}, raw)
+
+    def test_workflow_web_and_failed_delivery(self):
+        self.data["user_intent"]["execution_profile"] = "web"
+        self.write_report()
+        self.run_script("workflow.py", "split", self.root)
+        manifest = self.root / "web-chunks" / "split_manifest.json"
+        self.assertEqual(json.loads(manifest.read_text())["execution_profile"], "web")
+        delivery = self.root / "delivery_manifest.json"
+        save(delivery, {"version": 1, "files": []})
+        (self.root / "overview.json").unlink()
+        self.run_script("workflow.py", "deliver", self.root, success=False)
+        self.assertFalse(delivery.exists())
+        self.assertFalse((self.root / "交付").exists())
+
     def test_split_is_lossless_and_resume_checks_fingerprint(self):
         normalized = self.source.read_text(encoding="utf-8-sig")
         actual = "".join((self.chunks / entry["file"]).read_text() for entry in self.manifest["chunks"])
@@ -138,6 +269,62 @@ class NovelAdaptationTest(unittest.TestCase):
         self.run_script("split_novel.py", self.source, self.chunks)
         self.source.write_text("另一部小说", encoding="utf-8")
         self.run_script("split_novel.py", self.source, self.chunks, success=False)
+
+    def test_resume_legacy_default_preserves_large_chunk(self):
+        import hashlib
+        source = "文" * 31000
+        self.source.write_text(source)
+        digest = hashlib.sha256(source.encode()).hexdigest()
+        entry = self.manifest["chunks"][0]
+        entry.update(start_char=0, end_char=len(source), char_count=len(source), sha256=digest)
+        self.manifest.update(source_sha256=digest, total_chars=len(source), chunks=[entry],
+                             chunk_count=1, split_params={"target": 30000, "min": 18000, "max": 39000})
+        legacy = self.root / "legacy"
+        legacy.mkdir()
+        (legacy / entry["file"]).write_text(source)
+        save(legacy / "split_manifest.json", self.manifest)
+        self.run_script("split_novel.py", self.source, legacy)
+        self.assertEqual((legacy / entry["file"]).read_text(), source)
+        (legacy / entry["file"]).write_text("改" * len(source))
+        self.run_script("split_novel.py", self.source, legacy, success=False)
+
+    def test_directory_and_quote_span(self):
+        self.source.write_text("序章\n雨停了。她拿起账本，翻到最后一页。\n窗外传来钟声。", encoding="utf-8")
+        self.chunks = self.root / "unique-chunks"
+        self.run_script("split_novel.py", self.source, self.chunks)
+        directory = self.root / "extractions"
+        directory.mkdir()
+        first = directory / "chunk_001.json"
+        value = json.loads(Path(self.mapping["chunk_001.txt"]).read_text())
+        scene = value["scenes"][0]
+        del scene["quote"]
+        source = (self.chunks / "chunk_001.txt").read_text()
+        scene["quote_span"] = ["雨停了。", "传来钟声。"]
+        save(first, value)
+        self.run_script("validate_chunks.py", self.chunks, directory)
+        self.run_script("merge_chunks.py", self.chunks, directory, "--output", self.root)
+        result = json.loads((self.root / "名场面_raw.json").read_text())["scenes"][0]
+        self.assertEqual(result["quote"], source.strip().split("\n", 1)[1])
+        self.assertNotIn("quote_span", result)
+        self.assertEqual(json.loads(first.read_text()), value)
+        first.unlink()
+        self.run_script("validate_chunks.py", self.chunks, directory, success=False)
+
+    def test_quote_span_warns_on_ambiguous_missing_and_reversed(self):
+        path = Path(self.mapping["chunk_001.txt"])
+        value = json.loads(path.read_text())
+        scene = value["scenes"][0]
+        del scene["quote"]
+        source = (self.chunks / "chunk_001.txt").read_text()
+        for span, reason in [(["序章", self.quote], "不唯一"), (["序章", "此处没有"], "未找到"),
+                             ([source[1:43], "序"], "顺序错误")]:
+            scene["quote_span"] = span
+            save(path, value)
+            result = self.run_script("workflow.py", "merge", self.root)
+            self.assertIn(reason, result.stderr)
+            self.assertIn("[WARN]", result.stderr)
+            self.assertNotIn("chunk_001:s", (self.root / "analysis_digest.md").read_text())
+            self.assertIn("chunk_001:p", (self.root / "analysis_digest.md").read_text())
 
     def test_merge_requires_every_chunk_and_verbatim_quotes(self):
         self.assertEqual(self.points[0]["source_id"], "chunk_001:p0001")
@@ -150,8 +337,20 @@ class NovelAdaptationTest(unittest.TestCase):
         value = json.loads(path.read_text())
         value["scenes"][0]["quote"] = "原著没有说过的话"
         save(path, value)
-        with self.assertRaisesRegex(ValueError, "quote"):
-            merge(self.chunks, self.map_path, self.root)
+        result = self.run_script("workflow.py", "merge", self.root)
+        self.assertIn("quote", result.stderr)
+        scenes = json.loads((self.root / "名场面_raw.json").read_text())["scenes"]
+        self.assertEqual(scenes, self.scenes[1:])
+        self.assertEqual(json.loads((self.root / "情节点_raw.json").read_text())["points"], self.points)
+
+    def test_normalized_quote_restores_exact_source(self):
+        from merge_chunks import resolve_quotes
+        source = '他说：“先走!”\n你呢?'
+        scenes = [{"quote_span": ["他说:「先走！」", "你呢？"]}, {"quote": '他说:"先走！" 你呢？'}]
+        errors = []
+        resolve_quotes(scenes, source, "chunk", errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(scenes, [{"quote": source}] * 2)
 
     def web_extractions(self):
         chunks = self.root / "web-chunks"
@@ -169,7 +368,7 @@ class NovelAdaptationTest(unittest.TestCase):
 
     def test_web_profiles_limit_size_without_changing_default_or_losing_text(self):
         normal_sizes = [entry["char_count"] for entry in self.manifest["chunks"]]
-        self.assertGreater(max(normal_sizes), 25_000)
+        self.assertLessEqual(max(normal_sizes), 20_000)
         normalized = self.source.read_text(encoding="utf-8-sig")
         for profile, limit in (("web", 25_000), ("web-recovery", 5_000)):
             directory = self.root / profile
@@ -303,6 +502,9 @@ class NovelAdaptationTest(unittest.TestCase):
     def test_pdf_keeps_cover_toc_verdict_five_chapters_and_actual_content(self):
         from pypdf import PdfReader
 
+        basic = self.data["overview"]["basic_info"]
+        basic["synopsis"] = (basic["synopsis"] * 2)[:353]
+        self.write_report()
         output = self.root / "交付"
         output.mkdir()
         pdf = output / "《归乡》影视化改编开发评估报告.pdf"
@@ -311,6 +513,15 @@ class NovelAdaptationTest(unittest.TestCase):
         self.assertEqual({p.name for p in output.iterdir()}, {pdf.name, "全书情节点完整清单.md", "原著名场面完整摘录.md"})
         reader = PdfReader(pdf)
         texts = [page.extract_text() for page in reader.pages]
+        markdown = {p: p.read_bytes() for p in output.glob("*.md")}
+        for path in [pdf, *markdown]:
+            path.unlink()
+        self.run_script("workflow.py", "deliver", self.root)
+        published = json.loads((self.root / "delivery_manifest.json").read_text())
+        self.assertEqual(published["version"], 1)
+        self.assertCountEqual(published["files"], [{"path": str(p)} for p in [pdf, *markdown]])
+        self.assertEqual({p: p.read_bytes() for p in markdown}, markdown)
+        self.assertEqual([page.extract_text() for page in PdfReader(pdf).pages], texts)
         self.assertIn("影视化改编开发评估报告", texts[0])
         self.assertIn("CONTENTS", texts[1])
         self.assertIn("全篇总评估结论", texts[2])

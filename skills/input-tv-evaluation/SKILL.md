@@ -1,10 +1,12 @@
 ---
 name: input-tv-evaluation
-description: 影谱电视剧项目评估。电视剧或网剧策划案、大纲、部分或全集剧本的百分制评估、市场与政策核查、改稿方案，交付 PDF 及 Markdown 附卷。
+description: 影谱电视剧项目评估。除非用户指定其他语言，从首条回复起，进度、待办、追问及交付说明均用简体中文。电视剧或网剧策划案、大纲、部分或全集剧本的百分制评估、市场与政策核查、改稿方案，交付 PDF 及 Markdown 附卷。
 metadata:
+  delivery_dir: /workspace/tv-evaluation/
+  delivery_files: pdf,md
   display_name: 影谱电视剧项目评估
   requires: sandbox_enabled
-  version: 2.2.0
+  version: 2.2.2
 ---
 
 
@@ -15,6 +17,14 @@ metadata:
 > **严格边界**：仅处理电视剧 / 网剧项目。若用户提交的是**电影剧本**，改用 `input-script-evaluation`；若为**小说原著改编评估**，改用 `小说改编开发助手`；若仅需**人物专题评估**，改用 `input-character-evaluation`；若为**竖屏微短剧**，须先告知体系差异。
 
 ---
+
+## 对话语言与进度
+
+除非用户明确指定其他语言，所有用户可见内容均用简体中文，包括首次回应、工具调用前后的说明、待办、阶段小结、异常提示、最终回复、主报告及附卷。读取英文工具结果或参考资料后继续使用中文。文件名、专有名词、链接和代码可保留原文。
+
+直接执行评估，无需逐步复述思考过程、材料分类或工具操作。需要同步进度时，用一两句话说明已核实的范围和下一步。遇到报错，中文概括影响及处理办法，避免直接粘贴英文日志。发送前检查首句、标题和列表，改写其中的英文叙述。
+
+例如，确认已读取《招惹》前十集后，可写“已读完《招惹》第 1–10 集，接下来会核对人物动机和分集节奏。未提供的后续剧情会在报告里单独标明。”
 
 ## 一、执行顺序
 
@@ -69,6 +79,8 @@ metadata:
 
 ## 本项目执行与交付
 
+报告仅使用镜像预装的 Playwright 和无头 Chromium。禁止运行 pip install、playwright install 或自行制作简化 PDF。若缺少依赖或浏览器无法启动，保留 parts，停止渲染并说明环境错误，提示核对 v6 镜像和沙盒实例。排版溢出只需精简对应分段。
+
 资源只读目录为 `/skills/input-tv-evaluation/`。PDF、DOCX、DOC 优先按上传消息的 `parsed_document.markdown_paths` 顺序读取，用 `json_paths` 核对页码或内容块。未提供场号时引用可核对的集数、场景和行动。扫描件无可读正文时说明缺口，不虚构。只用已启用的技能，人物专题与全剧评估分开处理。
 
 用 execute 运行 `python3 -X utf8 /skills/input-tv-evaluation/scripts/analyze_tv_script.py "实际输入路径" --out /workspace/tv-evaluation/本次任务目录/stats.json --split-dir /workspace/tv-evaluation/本次任务目录/slices`，每次换新目录。机械统计仅辅助定位，核对原文。
@@ -76,9 +88,9 @@ metadata:
 ### 分段保存和发布
 
 1. 每次评估创建独立任务目录，例如 `/workspace/tv-evaluation/task-001`，下述命令使用本次实际目录。先读 [分段清单](references/report-spec.md) 和 [字段定义](scripts/report_schema.py)。用 execute 创建任务目录下的 parts 子目录。
-2. 每完成一个分析阶段就用 write_file 在 parts 下逐个写文件。单次只写一个分段，长附卷分批追加。中断后检查原目录，保留已通过的分段。不得一次性输出完整报告 JSON。
-3. 每阶段执行 `python3 -X utf8 /skills/input-tv-evaluation/scripts/build_report.py /workspace/tv-evaluation/task-001 --check`。按文件名和字段定位错误，用 edit_file 修正对应文件。missing 列出仍需撰写的分段。
+2. 每完成一个分析阶段就用 write_file 在 parts 下逐个写文件。单次只写一个分段，长附卷按顺序追加，每次等上一次写入成功后再发起下一次编辑。同一轮内不得对同一路径多次写入或编辑。中断后检查原目录，保留已通过的分段。不得一次性输出完整报告 JSON。
+3. 每阶段执行 `python3 -X utf8 /skills/input-tv-evaluation/scripts/build_report.py /workspace/tv-evaluation/task-001 --check`。按文件名和字段定位错误，用 edit_file 修正对应文件。同一文件的多处错误尽量合并修正，若发生并行编辑冲突，先读回文件，只补遗漏的修改，再重新校验。missing 列出仍需撰写的分段。
 4. 分段齐全后执行 `python3 -X utf8 /skills/input-tv-evaluation/scripts/build_report.py /workspace/tv-evaluation/task-001`。程序合并并复核全报告，每次渲染使用独立输出目录。失败时修正对应分段后重跑。
-5. 仅在返回 succeeded、pages 大于零、files 包含主报告 PDF 与附卷 Markdown 后，调用 `publish_sandbox_files(manifest_path=实际返回的 manifest_path)`。核对发布回执中的两个文件名后再将交付标记完成。发布失败优先复用清单重试，仍失败则说明未交付的原因。禁止发布草稿、统计文件、切片、JSON、SVG 或清单本身。见 [运行环境](references/environment.md)。
+5. 仅在返回 succeeded、pages 等于 15、files 包含主报告 PDF 与附卷 Markdown 后，调用 `publish_sandbox_files(manifest_path=实际返回的 manifest_path)`。核对发布回执中的两个文件名后再将交付标记完成。发布失败优先复用清单重试，仍失败则说明未交付的原因。禁止发布草稿、统计文件、切片、JSON、SVG 或清单本身。见 [运行环境](references/environment.md)。
 
 文件发布成功后，只说明交付成果和文件名。系统自动提供下载链接和文件卡片，回复中不得生成、复制或拼接文件地址。

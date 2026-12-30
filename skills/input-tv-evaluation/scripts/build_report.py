@@ -15,7 +15,7 @@ def sections():
         if key not in {"overview_report", "appendix_tables", "companion_md"}:
             yield f"{key}.json", None, key, field.rebuild_annotation()
     for key, field in Overview.model_fields.items():
-        yield f"{key}.json", "overview_report", key, field.annotation
+        yield f"{key}.json", "overview_report", key, field.rebuild_annotation()
     for key in ("ip", "story", "char", "struct"):
         yield f"appendix_{key}.json", "appendix_tables", key, Appendix
     for key in Companion.model_fields:
@@ -65,7 +65,7 @@ def build(directory):
     output = directory / f"report-{uuid4().hex}"
     output.mkdir()
     source = output / "report.json"
-    source.write_text(report.model_dump_json(), encoding="utf-8")
+    source.write_text(report.model_dump_json(exclude_none=True), encoding="utf-8")
     render(source, output / f"{title}－电视剧项目评估报告")
 
 

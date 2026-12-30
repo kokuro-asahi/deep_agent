@@ -118,3 +118,27 @@ it('a terminal snapshot restores the saved result and artifacts once', async () 
     { status: 'completed', data: { arguments: { file_path: '/draft.md' }, result: '文档内容' } },
   ]);
 });
+
+it('shows saved text before SSE arrives and continues the same reply exactly once', async () => {
+  const output = streamResponse();
+  let url;
+  const app = makeWorkspace({ routes: {
+    '/_ui/v1/threads/chat/messages': () => jsonResponse({
+      active_run_id: 'r1', run_status: 'running', messages: [],
+      active_run_events: [
+        { sequence: 1, event: 'run.started', data: { run_id: 'r1' } },
+        { sequence: 2, event: 'message.delta', data: { text: '前文' } },
+      ],
+    }),
+    '/_ui/v1/runs/r1/events': (path) => { url = path; return output.response; },
+  } });
+  await app.workspace.start();
+  const opening = app.workspace.openThread({ thread_id: 'chat' });
+  await vi.waitFor(() => expect(url).toContain('after=2'));
+  expect(app.state().messages.map(m => m.text)).toEqual(['前文']);
+  output.push(event(2, 'message.delta', { text: '前文' })
+    + event(3, 'message.delta', { text: '后文' }) + event(4, 'run.completed', {}));
+  output.close();
+  await opening;
+  expect(app.state().messages.map(m => m.text)).toEqual(['前文后文']);
+});

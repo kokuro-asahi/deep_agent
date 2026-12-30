@@ -50,6 +50,10 @@ class _FileTransport(BaseSandbox):
         result = self.manager.provider.run(self.sandbox, command, timeout=limit)
         return ExecuteResponse(output=result.stdout + result.stderr, exit_code=result.exit_code, truncated=False)
 
+    def batch_edit(self, file_path, edits):
+        from app.sandbox.batch_edit import apply_edits
+        return apply_edits(self, file_path, edits)
+
     def upload_files(self, files):
         responses = []
         for path, content in files:
@@ -77,6 +81,7 @@ class SubagentWorkspaceBackend(BackendProtocol):
         self.directory = task_directory(row["task_id"])
         contract = parse_task_contract(row["instructions"])
         self.active_skill_ids = tuple(row.get("active_skill_ids") or ())
+        self.novel_card = None
         self.reply_only = contract is not None and contract.delivery == "reply"
         self.inputs = (tuple(item.path for item in contract.inputs) if contract is not None
                        else material_paths(row["instructions"]))
@@ -96,7 +101,13 @@ class SubagentWorkspaceBackend(BackendProtocol):
                 from app.sandbox.backend import skill_catalog
                 from app.sandbox.skill_packages import selected_sources
                 catalog = skill_catalog(selected_sources(self.manager.settings, self.active_skill_ids))
-            if catalog.read(item.path.removeprefix("/skills"), limit=1).error:
+            skill_path = item.path.removeprefix("/skills")
+            if skill_path == "/小说改编开发助手/references/chunk_extract_card.md":
+                card = catalog.read(skill_path, limit=2000)
+                if not card.error and card.file_data and card.file_data.get("content"):
+                    self.novel_card = card.file_data["content"]
+                    continue
+            if catalog.read(skill_path, limit=1).error:
                 raise ValueError(f"必读输入不可用：{item.path}；技能文件不存在或不可读取")
 
         failure = None
@@ -205,6 +216,9 @@ class SubagentWorkspaceBackend(BackendProtocol):
         if len(new_string.encode()) > MAX_FILE_BYTES:
             return EditResult(error="单个任务文件不能超过 10 MiB")
         return self._call("edit", EditResult, file_path, old_string, new_string, replace_all, write=True)
+
+    def batch_edit(self, file_path, edits):
+        return self._call("batch_edit", EditResult, file_path, edits, write=True)
 
     def delete(self, file_path):
         return DeleteResult(error="子任务文件不提供删除操作")

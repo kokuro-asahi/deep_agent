@@ -9,7 +9,7 @@ from merge_chunks import collect_chunks
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("chunks_dir", type=Path)
-    parser.add_argument("results", type=Path, nargs="?", help="默认读取分块目录上一级的 extractions.json")
+    parser.add_argument("results", type=Path, nargs="?", help="可传提取目录或映射文件，默认读取分块目录上一级的 extractions.json")
     args = parser.parse_args()
     try:
         count, points, scenes = collect_chunks(args.chunks_dir, args.results or args.chunks_dir.parent / "extractions.json")

@@ -4,13 +4,111 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from split_novel import _resume_status
 from validate_final import load_object, require_rows, validate_scenes
 
 
-def collect_chunks(chunks_dir, results_path):
+# Every mapping must remain one character so we can restore the original excerpt.
+PUNCTUATION = str.maketrans({
+    **{chr(code): chr(code - 0xFEE0) for code in range(0xFF01, 0xFF5F)
+       if not chr(code - 0xFEE0).isalnum()},
+    **{c: '"' for c in "“”「」『』"}, "‘": "'", "’": "'", "。": ".", "【": "[", "】": "]",
+})
+
+
+def compact(text):
+    return "".join(text.translate(PUNCTUATION).split())
+
+
+def load_extraction(path):
+    # Accept a single fenced JSON document, never guess missing or broken content.
+    text = Path(path).read_text(encoding="utf-8-sig").strip()
+    lines = text.splitlines()
+    if len(lines) >= 3 and lines[0].lower() in ("```json", "```") and lines[-1] == "```":
+        text = "\n".join(lines[1:-1])
+    result = json.loads(text)
+    if not isinstance(result, dict):
+        raise ValueError(f"{Path(path).name}: 顶层必须是对象")
+    return result
+
+
+def resolve_quotes(scenes, source, name, errors, *, skip_unmatched=False):
+    """Expand unique, ordered anchors using only the verified chunk text."""
+    if not isinstance(scenes, list):
+        return
+    normalized = offsets = None
+    skipped = set()
+    for index, scene in enumerate(scenes):
+        if not isinstance(scene, dict):
+            continue
+        label = f"{name}.scenes[{index}]"
+        single = "quote_span" not in scene
+        if single:
+            quote = scene.get("quote")
+            if not isinstance(quote, str) or not quote.strip() or quote in source:
+                continue
+            start = end = quote
+        else:
+            label += ".quote_span"
+            span = scene.pop("quote_span")
+            if "quote" in scene or "quote_omitted_reason" in scene:
+                errors.append(f"{label}: 不可同时提交 quote 或省略标记")
+                continue
+            if not (isinstance(span, list) and len(span) == 2
+                    and all(isinstance(x, str) and x.strip() for x in span)):
+                errors.append(f"{label}: 需要非空的首尾两段原文")
+                continue
+            start, end = span
+        search = source
+        use_offsets = single or start not in source or end not in source
+        if use_offsets:
+            if normalized is None:
+                normalized = compact(source)
+                offsets = [i for i, char in enumerate(source) if not char.isspace()]
+            search = normalized
+            start, end = compact(start), compact(end)
+        left = search.find(start)
+        right = search.find(end)
+        if left < 0 or right < 0:
+            if single:
+                mismatch = f"{label}.quote 不在对应原文中，请按从 0 开始的下标核对"
+            else:
+                mismatch = f"{label}: {'开头' if left < 0 else '结尾'}未找到，请核对原文"
+        elif search.find(start, left + 1) >= 0 or search.find(end, right + 1) >= 0:
+            mismatch = f"{label}: 定位不唯一，请延长首尾片段"
+        elif not single and right < left + len(start):
+            mismatch = f"{label}: 首尾顺序错误或重叠"
+        else:
+            stop = right + len(end)
+            if use_offsets:
+                left, stop = offsets[left], offsets[stop - 1] + 1
+            scene["quote"] = source[left:stop]
+            continue
+        if skip_unmatched:
+            print(f"[WARN] {mismatch}，已跳过该场面，保留本块其他内容", file=sys.stderr)
+            skipped.add(index)
+        else:
+            errors.append(mismatch)
+    if skipped:
+        scenes[:] = [scene for i, scene in enumerate(scenes) if i not in skipped]
+
+
+def validate_chunk(result, source, name, profile):
+    errors = []
+    if set(result) != {"points", "scenes"}:
+        errors.append(f"{name}: 只接受 points / scenes 两个顶层字段")
+    points = require_rows(result.get("points"), ("chapter", "text"), name + ".points", errors, minimum=0)
+    resolve_quotes(result.get("scenes"), source, name, errors, skip_unmatched=profile == "default")
+    scenes = validate_scenes(result.get("scenes"), name + ".scenes", errors, web=profile in ("web", "web-recovery"))
+    if errors:
+        raise ValueError("\n".join(errors))
+    return points, scenes
+
+
+def collect_chunks(chunks_dir, results_path, *, pending=None, issues=None):
     """Shared, read-only check for the two extraction modules."""
     chunks_dir, results_path = map(Path, (chunks_dir, results_path))
     manifest = load_object(chunks_dir / "split_manifest.json")
@@ -27,7 +125,16 @@ def collect_chunks(chunks_dir, results_path):
     valid, reason = _resume_status(str(chunks_dir), "".join(sources.values()), profile)
     if not valid:
         raise ValueError(reason)
-    mapping = load_object(results_path)
+    if results_path.is_dir():
+        # Only inspect the explicitly selected book's extraction directory.
+        mapping = {path.stem + ".txt": str(path.absolute())
+                   for path in results_path.glob("chunk_*.json") if path.is_file()}
+    else:
+        mapping = load_object(results_path)
+    # Resume uses the same quote and schema checks as a full merge.
+    if pending is not None:
+        pending.extend(name for name in expected if name not in mapping)
+        expected = [name for name in expected if name in mapping]
     if set(mapping) != set(expected):
         raise ValueError(f"提取覆盖不完整：缺失 {sorted(set(expected) - set(mapping))}；多余 {sorted(set(mapping) - set(expected))}")
     if any(not isinstance(path, str) or not Path(path).is_absolute() for path in mapping.values()):
@@ -37,17 +144,21 @@ def collect_chunks(chunks_dir, results_path):
 
     errors, points, scenes = [], [], []
     for name in expected:
-        source = sources[name]
-        result = load_object(mapping[name])
-        if set(result) != {"points", "scenes"}:
-            errors.append(f"{name}: 只接受 points / scenes 两个顶层字段")
-        extracted_points = require_rows(result.get("points"), ("chapter", "text"), name + ".points", errors, minimum=0)
-        extracted_scenes = validate_scenes(result.get("scenes"), name + ".scenes", errors, web=profile in ("web", "web-recovery"))
-        for items, merged, prefix in ((extracted_points, points, "p"), (extracted_scenes, scenes, "s")):
-            for index, item in enumerate(items, 1):
-                if prefix == "s" and isinstance(item.get("quote"), str) and item["quote"] not in source:
-                    errors.append(f"{name}.scenes[{index}]: quote 不在对应原文中")
-                merged.append({**item, "source_id": f"{Path(name).stem}:{prefix}{index:04d}"})
+        try:
+            result = load_extraction(mapping[name])
+            rows = validate_chunk(result, sources[name], name, profile)
+        except (OSError, ValueError) as exc:
+            if pending is not None:
+                pending.append(name)
+                if issues is not None:
+                    issues[Path(name).stem] = str(exc)
+            else:
+                errors.append(f"{name} → {mapping[name]}: {exc}")
+            continue
+        if pending is None:
+            for items, merged, prefix in ((rows[0], points, "p"), (rows[1], scenes, "s")):
+                for index, item in enumerate(items, 1):
+                    merged.append({**item, "source_id": f"{Path(name).stem}:{prefix}{index:04d}"})
     if errors:
         raise ValueError("\n".join(errors))
     return len(expected), points, scenes
@@ -59,13 +170,21 @@ def merge(chunks_dir, results_path, output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
     for filename, key, items in (("情节点_raw.json", "points", points), ("名场面_raw.json", "scenes", scenes)):
         (output_dir / filename).write_text(json.dumps({key: items, "total": len(items)}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # Keep every event and scene ID in order, omit long verbatim excerpts.
+    lines = ["# 全书分析索引（情节点序号对应 segments.end）"]
+    for i, item in enumerate(points, 1):
+        lines.append(f"{i} {item['source_id']} {item['chapter']} {item['text']}")
+    lines.append("## 名场面")
+    for item in scenes:
+        lines.append(f"{item['source_id']} {item['chapter']} {item['name']} {item['description']}")
+    (output_dir / "analysis_digest.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"已核对 {count} 个分块；合并 {len(points)} 个情节点、{len(scenes)} 个名场面")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("chunks_dir", type=Path)
-    parser.add_argument("results", type=Path, help="分块名到提取文件绝对路径的 JSON 对象")
+    parser.add_argument("results", type=Path, help="本书提取目录或分块路径映射 JSON")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:

@@ -154,13 +154,16 @@ def test_repeated_tool_error_across_modified_arguments_stops():
 
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.parametrize("recover", [True, False])
-def test_dsml_retries_once_without_executing_text(monkeypatch, stream, recover):
+@pytest.mark.parametrize("leaked", [
+    '<｜DSML｜ calls>\n<｜DSML｜ invoke name="execute">bad</｜DSML｜ calls>',
+    '</tool_call>',
+])
+def test_dsml_retries_without_executing_text(monkeypatch, stream, recover, leaked):
     from app.errors import AppError
 
     config = settings()
     runtime = AgentRuntime(config)
     runtime.checkpointer = InMemorySaver()
-    leaked = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="execute">bad</｜DSML｜ calls>'
     model = ToolModel(responses=[AIMessage(content=leaked), AIMessage(content="完成" if recover else leaked)])
     monkeypatch.setattr(runtime, "create_model", lambda: model)
     graph = create_deep_agent(**runtime.deep_agent_kwargs())
@@ -184,7 +187,7 @@ def test_dsml_retries_once_without_executing_text(monkeypatch, stream, recover):
         with pytest.raises(AppError, match="工具指令格式异常"):
             asyncio.run(run())
         assert not chunks
-    assert len(model.received) == 2
+    assert len(model.received) == (2 if recover else 4)
 
 
 def test_report_requires_both_downloads():
@@ -212,6 +215,36 @@ def test_child_repeated_writes_with_interleaved_reads():
         guard.observe(write, ToolMessage(content="saved", tool_call_id=str(index)))
     assert guard.admit(write)
     assert guard.admit(dict(name="edit_file", args={"file_path": "/workspace/subtasks/sub_1/progress.json"})) is None
+
+
+@pytest.mark.parametrize("marker", [
+    "<tool_call>", "</tool_call>",
+    "<｜DSML｜calls>", "<｜DSML｜function_calls>", "<｜DSML｜tool_calls>",
+    '<｜DSML｜invoke name="lookup">', '<｜DSML｜ parameter name="value">',
+    "</｜DSML｜invoke>", "<|DSML| calls>", "</|DSML|parameter>", "<｜DSML|invoke>",
+])
+def test_dsml_variants_reject_batch_and_filter_split_chunks(marker):
+    from langchain_core.messages import AIMessageChunk
+    from app.agent_execution_guard import _format_error
+    from app.agent import _StreamTextFilter
+
+    message = AIMessage(content="开始" + marker, tool_calls=[call(1)])
+    assert _format_error(message)[0] == "dsml"
+    stream = _StreamTextFilter()
+    chunks = ["开始", *marker, "隐藏"]
+    assert "".join(stream.feed(AIMessageChunk(content=c, id="a")) for c in chunks) == "开始"
+    assert stream.feed(AIMessageChunk(content="完成", id="b")) == "完成"
+
+
+def test_dsml_near_matches_preserve_text():
+    from langchain_core.messages import AIMessageChunk
+    from app.agent_execution_guard import _format_error
+    from app.agent import _StreamTextFilter
+
+    text = "DSML <invoke>1 < 2</invoke> <|DSMLX|> <｜DSML示例>"
+    assert _format_error(AIMessage(content=text)) is None
+    stream = _StreamTextFilter()
+    assert "".join(stream.feed(AIMessageChunk(content=c, id="a")) for c in text) == text
 
 
 def test_split_dsml_does_not_leak_or_hide_retry():
@@ -307,7 +340,7 @@ def test_invalid_report_call_retries_whole_batch(fail_again):
     else:
         response = ExecutionMiddleware().wrap_model_call(request, handler)
         assert [c["name"] for c in response.result[0].tool_calls] == ["submit_tv_report"]
-    assert len(attempts) == 2
+    assert len(attempts) == (4 if fail_again else 2)
     assert "有效 JSON" in attempts[1].system_message.text
 
 
@@ -330,3 +363,148 @@ def test_parallel_chunks_with_same_output_have_independent_revision_limits():
     assert dispatch(4, 1) is None
     assert "返工上限" in dispatch(4, 2)
     assert dispatch(5, 1) is None
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("publish", [True, False])
+def test_tv_report_retries_unpublished_answer(monkeypatch, stream, publish):
+    def publish_sandbox_files(manifest_path: str):
+        """Publish the validated report."""
+        return json.dumps({"status": "succeeded", "files": [
+            {"file_name": name, "url": "https://example.com/" + name} for name in ("tv.pdf", "tv.md")]})
+
+    config = settings()
+    runtime = AgentRuntime(config)
+    runtime.checkpointer = InMemorySaver()
+    responses = [AIMessage(content="", tool_calls=[dict(
+        name="write_file", id="save", args={"file_path": "/workspace/tv-evaluation/test/parts/meta.json",
+                                            "content": "{}"})]), AIMessage(content="虚假交付")]
+    if publish:
+        responses += [AIMessage(content="", tool_calls=[dict(
+            name="publish_sandbox_files", id="publish", args={"manifest_path": "/workspace/manifest.json"})]),
+            AIMessage(content="已交付两个文件")]
+    else:
+        responses += [AIMessage(content="虚假交付") for _ in range(3)]
+    model = ToolModel(responses=responses)
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [publish_sandbox_files])
+    graph = create_deep_agent(**runtime.deep_agent_kwargs())
+    monkeypatch.setattr(runtime, "get_agent", lambda skills: graph)
+    monkeypatch.setattr("app.agent.runtime", runtime)
+    client = AgentClient(config)
+    chunks = []
+
+    async def run():
+        args = ([{"role": "user", "content": "评估"}], "user", "thread", 1, ["input-tv-evaluation"])
+        if stream:
+            async for event in client.astream_events(*args):
+                if event["type"] == "text":
+                    chunks.append(event["text"])
+        else:
+            chunks.append((await client.ainvoke(*args))["message"])
+
+    if publish:
+        asyncio.run(run())
+        assert "".join(chunks) == "已交付两个文件"
+    else:
+        with pytest.raises(AppError, match="尚未完整发布"):
+            asyncio.run(run())
+        assert not chunks
+    assert len(model.received) == len(responses)
+
+
+def test_execute_failed_exit_status():
+    guard = ExecutionGuard(settings(), None)
+    message = ToolMessage(content="missing\n[Command failed with exit code 2]", tool_call_id="run")
+    guard.observe(dict(name="execute", args={"command": "ls missing"}), message)
+    assert message.status == "error"
+
+
+def test_report_plan_requires_publication_before_first_write():
+    guard = ExecutionGuard(settings(), None, active_skill_ids=["input-tv-evaluation"])
+    guard.check_delivery()
+    guard.observe(dict(name="write_todos", args={"todos": [
+        {"status": "pending", "content": "渲染PDF主报告并发布"}]}),
+        ToolMessage(content="updated", tool_call_id="plan"))
+    with pytest.raises(AppError, match="尚未完整发布"):
+        guard.check_delivery()
+
+
+def test_format_streak_resets_but_total_survives(caplog):
+    from langchain.agents.middleware import ModelResponse
+
+    guard = ExecutionGuard(settings(max_consecutive_format_errors=1, max_total_format_errors=2), None)
+    errors = guard.format_errors
+    mixed = ModelResponse(result=[AIMessage(content="<｜DSML｜ calls>" + "private-text",
+                                            tool_calls=[call(1, "private-args")])])
+    valid = ModelResponse(result=[AIMessage(content="", tool_calls=[call(2)])])
+    for _ in range(2):
+        assert "原生 tool_calls" in errors.correction(mixed, guard)
+        assert errors.correction(valid, guard) is None
+    with pytest.raises(AppError, match="工具指令格式异常"):
+        errors.correction(mixed, guard)
+    assert "kind=dsml consecutive=1 total=3 stop=True" in caplog.text
+    assert "private-" not in caplog.text
+
+
+def test_novel_repeated_edit_and_masked_workflow_failure():
+    guard = ExecutionGuard(settings(), None, active_skill_ids=["小说改编开发助手"])
+    edit = dict(name="execute", args={"command": "json.dump(d,open('overview.json','w'))"})
+    for _ in range(2):
+        assert guard.admit(edit) is None
+        guard.observe(edit, ToolMessage(content="353", tool_call_id="write"))
+        guard.observe(dict(name="read_file", args={}), ToolMessage(content="read", tool_call_id="read"))
+    assert "相同结果" in guard.admit(edit)
+    changed = dict(name="execute", args={"command": "json.dump(new,open('overview.json','w'))"})
+    assert guard.admit(changed) is None
+    guard.observe(changed, ToolMessage(content="280", tool_call_id="changed"))
+    assert guard.admit(edit) is None
+    command = dict(name="execute", args={"command": "python workflow.py deliver | tail -40"})
+    for skills, status in [(["小说改编开发助手"], "error"), ([], "success")]:
+        message = ToolMessage(content="[FAIL] bad hook\n[Command succeeded with exit code 0]", tool_call_id="run")
+        ExecutionGuard(settings(), None, active_skill_ids=skills).observe(command, message)
+        assert message.status == status
+
+
+def test_novel_dsml_recovery_preserves_progress():
+    from langchain.agents.middleware import ModelResponse
+
+    guard = ExecutionGuard(settings(), None, active_skill_ids=["小说改编开发助手"])
+    response = ModelResponse(result=[AIMessage(content="<｜DSML｜ calls>")])
+    correction = guard.format_errors.correction(response, guard)
+    assert "原生 tool_calls" in correction and "保留已验证的分块" in correction
+
+
+def test_novel_delivery_requires_distinct_files_in_one_receipt():
+    from langchain.agents.middleware import ModelResponse
+
+    guard = ExecutionGuard(settings(), None, active_skill_ids=["小说改编开发助手"])
+    def command(text):
+        guard.observe(dict(name="execute", args={"command": text}), ToolMessage(content="ok", tool_call_id="cmd"))
+
+    command("python3 /skills/小说改编开发助手/scripts/check_runtime.py core")
+    command("cd /workspace/novel-adaptation && python3 workflow.py status")
+    guard.check_delivery()
+    command("cd /workspace/novel-adaptation && python3 workflow.py split")
+    assert "publish_sandbox_files" in guard.retry_delivery(ModelResponse(result=[AIMessage(content="结束")]))
+    pdf, points, scenes = "《书》影视化改编开发评估报告.pdf", "全书情节点完整清单.md", "原著名场面完整摘录.md"
+
+    def receipt(names):
+        files = [dict(file_name=n, url=f"https://example.com/{i}") for i, n in enumerate(names)]
+        guard.observe(dict(name="publish_sandbox_files", args={"manifest_path": "/workspace/novel-adaptation/delivery_manifest.json"}),
+                      ToolMessage(content="ok", artifact=dict(status="succeeded", files=files), tool_call_id="publish"))
+
+    for names in ([pdf, points, points], [scenes], [pdf, points, "其他.md"], ["其他.pdf", points, scenes]):
+        receipt(names)
+        with pytest.raises(AppError, match="尚未完整发布"):
+            guard.check_delivery()
+    receipt([pdf, points, scenes])
+    guard.check_delivery()
+
+
+def test_novel_pause_and_child_do_not_require_publication():
+    for options in (dict(child=True), dict(user_text="请暂停，保存当前进度")):
+        guard = ExecutionGuard(settings(), None, active_skill_ids=["小说改编开发助手"], **options)
+        guard.observe(dict(name="write_file", args={"file_path": "/workspace/novel-adaptation/PROGRESS.md"}),
+                      ToolMessage(content="ok", tool_call_id="save"))
+        guard.check_delivery()

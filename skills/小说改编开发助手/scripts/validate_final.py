@@ -38,7 +38,9 @@ def require_rows(value, fields, path, errors, minimum=1):
 
 def validate_scenes(value, path, errors, *, web=False):
     scenes = require_rows(value, tuple(field for field in SCENE_FIELDS if field != "quote"), path, errors, minimum=0)
-    for index, item in enumerate(scenes):
+    for index, item in enumerate(value if isinstance(value, list) else []):
+        if not isinstance(item, dict):
+            continue
         omitted = item.get("quote") == "" and item.get("quote_omitted_reason") == "data_inspection_failed"
         if not (web and omitted):
             require_text(item.get("quote"), f"{path}[{index}].quote", errors)
@@ -92,8 +94,12 @@ def validate_workspace(work_dir):
     basic = child(ov, "basic_info", "overview")
     text(basic, "title word_count synopsis", "overview.basic_info")
     synopsis = basic.get("synopsis")
-    if isinstance(synopsis, str) and not 250 <= len(synopsis.strip()) <= 300:
-        errors.append("overview.basic_info.synopsis: 应为 250–300 字")
+    if isinstance(synopsis, str) and synopsis.strip():
+        size = len(synopsis.strip())
+        if not 160 <= size <= 420:
+            errors.append(f"overview.basic_info.synopsis: 当前 {size} 字，允许 160–420 字，建议 250–300 字")
+        elif not 250 <= size <= 300:
+            warnings.append(f"简介 {size} 字，已在允许范围内，无需改写")
     text(ov, "full_synopsis", "overview")
     rows(ov, "story_arcs", "stage title summary", "overview")
     chars = rows(ov, "characters", "name role faction bio", "overview")

@@ -5,6 +5,7 @@ import json
 from inspect import signature
 from pathlib import PurePosixPath
 import shlex
+import re
 
 from deepagents.backends.composite import CompositeBackend
 from deepagents.backends.filesystem import FilesystemBackend
@@ -157,15 +158,45 @@ class TencentSandboxBackend(BaseSandbox):
                 responses.append(FileDownloadResponse(path=path, error="File download failed"))
         return responses
 
+    def _recover_input(self, path, result, retry):
+        """Only retry missing, read-only document paths in this session."""
+        if not result.error or not result.error.endswith(("file_not_found", "path_not_found")):
+            return result
+        match = re.fullmatch(
+            r"(/workspace/parsed)/([a-f0-9]{12,160})(/[a-z-]+-v[0-9]+/result(?:/(?:document\.md|structure\.json|pages\.json))?/?)"
+            r"|(/workspace/inputs)/([0-9]{1,10})(/(?:document\.md|structure\.json|pages\.json)|/?)", path)
+        if not match:
+            return result
+        root, key, suffix = match.groups()[:3] if match[1] else match.groups()[3:]
+        listing = super().ls(root)
+        ids = [PurePosixPath(item["path"]).name for item in listing.entries or [] if item.get("is_dir")]
+        if match[1]:
+            ids = [i for i in ids if re.fullmatch("[0-9a-f]{64}", i)]
+            candidates = [i for i in ids if key.startswith(i[:12]) and key.endswith(i[-8:])]
+        else:
+            ids = [i for i in ids if re.fullmatch("[0-9]{2,10}", i)]
+            candidates = [i for i in ids if int(i) == int(key)]
+        if key in ids:
+            return result
+        if len(candidates) == 1:
+            return retry(root + "/" + candidates[0] + suffix)
+        if ids:
+            result.error += "，请核对会话中的输入目录：" + ", ".join(
+                root + "/" + i for i in sorted(candidates or ids)[:10])
+        return result
+
     # BaseSandbox file helpers consist of several execute/upload round trips.
     # Reserve the directory across all round trips, including nested execute.
     @session_operation
     def read(self, sandbox, file_path, offset=0, limit=2000):
-        return super().read(file_path, offset, limit)
+        read = super().read
+        return self._recover_input(file_path, read(file_path, offset, limit),
+                                   lambda corrected: read(corrected, offset, limit))
 
     @session_operation
     def ls(self, sandbox, path):
-        return super().ls(path)
+        ls = super().ls
+        return self._recover_input(path, ls(path), ls)
 
     @session_operation
     def glob(self, sandbox, pattern, path=None):
@@ -203,6 +234,15 @@ class TencentSandboxBackend(BaseSandbox):
             return EditResult(error=str(exc))
         return super().edit(file_path, old_string, new_string, replace_all)
 
+    @session_operation
+    def batch_edit(self, sandbox, file_path, edits):
+        from app.sandbox.batch_edit import apply_edits
+        try:
+            _workspace_path(file_path)
+        except ValueError as exc:
+            return EditResult(error=str(exc))
+        return apply_edits(self, file_path, edits)
+
     async def awrite(self, file_path, content):
         return await _run_file_tool(self.write, file_path, content)
 
@@ -226,6 +266,9 @@ def _workspace_path(path):
 
 SANDBOX_PROMPT = """
 主 Agent 的 execute、工作文件操作在独立 AGS 沙箱运行，默认工作目录 /workspace。
+同一轮中同一工作文件的多次 edit_file 会按顺序合并，任一项匹配失败则整批不写入。不要混用同一路径的创建、编辑或删除。不同文件可以并行。
+同一文件需改多处时，合并成一次编辑或等上次返回后再改。遇到 parallel file mutations 错误时，
+先用 read_file 核对当前内容，只补未生效的修改，禁止原样重发整批操作。
 需要跨 Run 或实例重建保留的脚本、输入和输出必须写到 /workspace；该目录挂载 Session 专属 COS。
 在 /workspace 复制文件时只复制内容（如 shutil.copyfile），不复制权限或时间戳；
 本挂载已出现 chmod 不支持的错误，shutil.copy/copy2 可能在内容写入后仍报失败。

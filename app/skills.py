@@ -27,11 +27,15 @@ class SkillDefinition:
     path: str
     enabled_by_default: bool = False
     requires: tuple[str, ...] = ()
+    delivery_dir: str = ""
+    delivery_files: tuple[str, ...] = ()
 
     def public_dict(self) -> dict[str, str | bool]:
         result = asdict(self)
         result.pop("path")
         result.pop("requires")
+        result.pop("delivery_dir")
+        result.pop("delivery_files")
         return result
 
 
@@ -111,6 +115,16 @@ class SkillRegistry:
         requires = tuple(key.strip().lower() for key in raw.split(",") if key.strip())
         if set(requires) - CAPABILITIES:
             raise ValueError(f"Unknown capability in {skill_file}")
+        delivery_dir = ui_metadata.get("delivery_dir", "")
+        files = ui_metadata.get("delivery_files", "")
+        if not isinstance(delivery_dir, str) or not isinstance(files, str):
+            raise ValueError("Invalid delivery metadata")
+        extensions = tuple(ext.strip().lower() for ext in files.split(",") if ext.strip())
+        if delivery_dir or files:
+            if (not delivery_dir.startswith("/workspace/") or not delivery_dir.endswith("/")
+                    or len(Path(delivery_dir).parts) < 3 or ".." in Path(delivery_dir).parts
+                    or not extensions or not all(ext.isalnum() for ext in extensions)):
+                raise ValueError("Invalid delivery directory or extensions")
         directory = skill_file.parent.resolve()
         virtual_path = "/" + directory.relative_to(root).as_posix().strip("/") + "/"
         return SkillDefinition(
@@ -119,6 +133,8 @@ class SkillRegistry:
             description=description.strip(),
             path=virtual_path,
             requires=requires,
+            delivery_dir=delivery_dir,
+            delivery_files=extensions,
         )
 
 

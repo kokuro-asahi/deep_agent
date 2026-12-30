@@ -151,6 +151,8 @@ class Settings:
     sandbox_skills_max_bytes: int = max(1, _int_env("SANDBOX_SKILLS_MAX_BYTES", 64 * 1024 * 1024))
     sandbox_user: str = getenv("SANDBOX_USER", "user")
     sandbox_artifact_prefix: str = getenv("SANDBOX_ARTIFACT_PREFIX", "sandbox-artifacts")
+    max_consecutive_format_errors: int = _int_env("MAX_CONSECUTIVE_FORMAT_ERRORS", 3)
+    max_total_format_errors: int = _int_env("MAX_TOTAL_FORMAT_ERRORS", 10)
     max_tool_calls: int = _int_env("MAX_TOOL_CALLS", 10)
     run_max_duration_seconds = _int_env("RUN_MAX_DURATION_SECONDS", 3600)
     task_max_revision_rounds = max(0, _int_env("TASK_MAX_REVISION_ROUNDS", 2))

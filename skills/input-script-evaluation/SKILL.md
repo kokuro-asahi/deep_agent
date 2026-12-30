@@ -2,6 +2,8 @@
 name: input-script-evaluation
 description: 影谱剧本评估（v2.2 纯剧作加权版）。用于电影剧本、大纲或策划案的视听叙事诊断、百分制加权定档和编剧级改稿方案，交付中文 Markdown 和 PDF。
 metadata:
+  delivery_dir: /workspace/script-evaluation/
+  delivery_files: pdf,md
   display_name: 影谱剧本评估
   version: 2.2.1
 ---

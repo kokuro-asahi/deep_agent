@@ -53,7 +53,8 @@ def api(monkeypatch):
                         {"run_id": run, "user_id": user, "status": "completed"}
                         if user == state.user_id and run == "run_external" else None)
 
-    async def subscribe(user, run, after):
+    async def subscribe(user, run, after, *, replay):
+        assert replay == {}
         state.calls.append(("events", user, run, after))
         yield 'event: run.snapshot\ndata: {"status":"completed"}\n\n'
 

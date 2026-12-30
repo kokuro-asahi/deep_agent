@@ -195,7 +195,8 @@ def test_run_observation_is_owned_and_cursor_is_validated(auth_client, monkeypat
     def get_run(user_id, run_id):
         return {"run_id": run_id, "status": "completed"} if user_id == "user_alice" and run_id == "mine" else None
 
-    async def subscribe(user_id, run_id, after):
+    async def subscribe(user_id, run_id, after, *, replay):
+        assert replay == {}
         observed.append((user_id, run_id, after))
         yield 'id: 8\nevent: run.completed\ndata: {"status":"completed"}\n\n'
 

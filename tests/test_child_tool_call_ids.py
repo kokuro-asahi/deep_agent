@@ -59,7 +59,8 @@ def test_empty_name_retries_whole_batch_before_dispatch(child, recover):
         ])
 
     valid = AIMessage(content="", tool_calls=[dict(name="lookup", args={"value": "ok"}, id=None)])
-    model = ToolModel(responses=[malformed(), valid if recover else malformed(), AIMessage(content="done")])
+    responses = [malformed(), valid, AIMessage(content="done")] if recover else [malformed() for _ in range(4)]
+    model = ToolModel(responses=responses)
     middleware = [ExecutionMiddleware()]
     if child:
         middleware.append(SubagentToolBudgetMiddleware(1))
@@ -73,7 +74,7 @@ def test_empty_name_retries_whole_batch_before_dispatch(child, recover):
         if not recover:
             with pytest.raises(AppError, match="缺少工具名称"):
                 invoke()
-            assert len(model.received) == 2
+            assert len(model.received) == 4
             assert executed == []
             return
         messages = invoke()["messages"]

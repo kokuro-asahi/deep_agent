@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Split a long novel text into ~30k-character chunks at chapter boundaries.
+"""Split a long novel text into ~15k-character chunks at chapter boundaries.
 
 Usage: python split_novel.py <input.txt> <output_dir>
 
 Split strategy:
 1. Detect chapter boundaries via common heading patterns
-2. Greedily pack chapters into chunks of ~30k characters (range: 18k-39k)
+2. Greedily pack chapters into chunks of ~15k characters (range: 10k-20k)
 3. Output chunk_001.txt, chunk_002.txt, etc. + split_manifest.json
 """
 
@@ -40,12 +40,12 @@ CHAPTER_PATTERNS: list[str] = [
 CHAPTER_RE = re.compile("|".join(f"(?:{p})" for p in CHAPTER_PATTERNS), re.MULTILINE)
 
 # Chunk size parameters (in characters)
-TARGET_CHUNK_SIZE: int = 30_000   # ideal size
-MIN_CHUNK_SIZE: int = 18_000       # won't flush a chunk smaller than this
-MAX_CHUNK_SIZE: int = 39_000       # will flush before exceeding this
+TARGET_CHUNK_SIZE: int = 15_000   # ideal size
+MIN_CHUNK_SIZE: int = 10_000       # won't flush a chunk smaller than this
+MAX_CHUNK_SIZE: int = 20_000       # will flush before exceeding this
 MANIFEST_VERSION: int = 2
 SPLIT_PROFILES = {
-    "default": {"target": 30_000, "min": 18_000, "max": 39_000},
+    "default": {"target": 15_000, "min": 10_000, "max": 20_000},
     "web": {"target": 22_000, "min": 15_000, "max": 25_000},
     "web-recovery": {"target": 4_000, "min": 3_000, "max": 5_000},
 }
@@ -314,7 +314,9 @@ def _resume_status(output_dir: str, text: str, profile: str = "default") -> tupl
     expected_params = SPLIT_PROFILES.get(profile)
     if expected_params is None or manifest.get("execution_profile", "default") != profile:
         return False, "现有 manifest 的执行模式与当前请求不一致"
-    if params != expected_params:
+    # Resume verified existing chunks without changing their numbering or boundaries.
+    legacy_default = profile == "default" and params == {"target": 30_000, "min": 18_000, "max": 39_000}
+    if params != expected_params and not legacy_default:
         return False, "现有 manifest 的切分参数与当前脚本不一致"
     chunks = manifest.get("chunks")
     if not isinstance(chunks, list) or manifest.get("chunk_count") != len(chunks):
@@ -338,7 +340,7 @@ def _resume_status(output_dir: str, text: str, profile: str = "default") -> tupl
             return False, f"{expected_name} 无法读取：{exc}"
         if item.get("char_count") != char_count:
             return False, f"{expected_name} 的 char_count 与文件不一致"
-        if char_count > expected_params["max"]:
+        if char_count > params["max"]:
             return False, f"{expected_name} 超过当前模式的单块上限"
         if item.get("end_char") != cursor + char_count:
             return False, f"{expected_name} 的 end_char 与文件不一致"

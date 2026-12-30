@@ -5,7 +5,7 @@ from asyncio import to_thread
 from contextlib import closing
 from typing import Any
 
-from app.agent_execution_guard import DSML_CALLS, ExecutionGuard, current_guard
+from app.agent_execution_guard import ExecutionGuard, current_guard, dsml_offset, is_partial_dsml_prefix
 from app.config import Settings
 from app.models import ModelConnectionSpec, ThinkingOptions
 from app.errors import AppError, ErrorCode
@@ -62,7 +62,8 @@ class AgentClient:
         timings = GraphTimings()
         config["callbacks"] = [*config.get("callbacks", []), timings]
         status = "completed"
-        guard = ExecutionGuard(self.settings, run_id_var.get())
+        guard = ExecutionGuard(self.settings, run_id_var.get(), active_skill_ids=active_skill_ids,
+                               user_text=_last_user_text(messages))
         token = current_guard.set(guard)
         try:
             result = await join_thread(_invoke_agent, agent, messages, config, usage)
@@ -109,11 +110,15 @@ class AgentClient:
         config["callbacks"] = [*config.get("callbacks", []), timings]
         stream = agent.stream({"messages": messages}, config, stream_mode=["messages", "updates"])
         status = "completed"
-        guard = ExecutionGuard(self.settings, run_id_var.get())
+        guard = ExecutionGuard(self.settings, run_id_var.get(), active_skill_ids=active_skill_ids,
+                               user_text=_last_user_text(messages))
         token = current_guard.set(guard)
         try:
             tool_call_chunks: dict[str, dict[str, Any]] = {}
             emitted_tool_calls: set[str] = set()
+            # Raw deltas contain the pre-merge IDs. Publish edits only from
+            # the accepted model update, exactly as stored in the checkpoint.
+            deferred = {"edit_file", "batch_edit_file"} if getattr(self.settings, "sandbox_enabled", False) else set()
             tool_callbacks = 0
             total_usage = empty_usage()
             text_filter = _StreamTextFilter()
@@ -123,6 +128,19 @@ class AgentClient:
                     break
                 mode, event = event
                 if mode == "updates":
+                    # Raw model chunks include rejected middleware attempts. Only the
+                    # accepted graph update may supply a report's final answer.
+                    if deferred and isinstance(event.get("model"), dict):
+                        for message in event["model"].get("messages") or []:
+                            for record in _tool_call_records(message):
+                                if record["tool_name"] in deferred and _trace_key(record) not in emitted_tool_calls:
+                                    emitted_tool_calls.add(_trace_key(record))
+                                    yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
+                    if guard.deliveries and isinstance(event.get("model"), dict):
+                        for message in event["model"].get("messages") or []:
+                            if not getattr(message, "tool_calls", None) and (text := _extract_stream_text(message)):
+                                guard.check_delivery()
+                                yield {"type": "text", "text": text}
                     for update in event.values():
                         if isinstance(update, dict) and "todos" in update:
                             yield {"type": "plan", "todos": normalize_todos(update["todos"])}
@@ -132,12 +150,12 @@ class AgentClient:
                 if has_reported_usage(usage):
                     add_usage(total_usage, usage)
                     yield {"type": "usage", "usage": usage}
-                text = text_filter.feed(candidate)
+                text = "" if guard.deliveries else text_filter.feed(candidate)
                 if text:
                     yield {"type": "text", "text": text}
                 for record in _extract_stream_tool_calls(candidate, tool_call_chunks):
                     key = _trace_key(record)
-                    if key in emitted_tool_calls:
+                    if record["tool_name"] in deferred or key in emitted_tool_calls:
                         continue
                     emitted_tool_calls.add(key)
                     yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
@@ -150,7 +168,7 @@ class AgentClient:
                     if tool_call_id:
                         record = _tool_call_record_from_chunks(tool_call_chunks, tool_call_id)
                         key = _trace_key(record) if record else ""
-                        if record and key not in emitted_tool_calls:
+                        if record and record["tool_name"] not in deferred and key not in emitted_tool_calls:
                             emitted_tool_calls.add(key)
                             yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
                     yield {"type": "trace", "message": {"role": "tool_callback", "content": [callback]}}
@@ -160,7 +178,7 @@ class AgentClient:
                 yield {"type": "text", "text": text_filter.pending}
             for record in _flush_tool_call_chunks(tool_call_chunks):
                 key = _trace_key(record)
-                if key in emitted_tool_calls:
+                if record["tool_name"] in deferred or key in emitted_tool_calls:
                     continue
                 emitted_tool_calls.add(key)
                 yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
@@ -284,12 +302,13 @@ class _StreamTextFilter:
             return ""
         text = self.pending + text
         self.pending = ""
-        if DSML_CALLS in text:
+        offset = dsml_offset(text)
+        if offset >= 0:
             self.message_id = message_id
             self.suppressed = getattr(candidate, "chunk_position", None) != "last"
-            return text.split(DSML_CALLS, 1)[0]
+            return text[:offset]
         start = text.rfind("<")
-        if start >= 0 and DSML_CALLS.startswith(text[start:]):
+        if start >= 0 and is_partial_dsml_prefix(text[start:]):
             self.pending = text[start:]
             return text[:start]
         return text

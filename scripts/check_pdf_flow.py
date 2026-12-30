@@ -147,7 +147,7 @@ def main():
             rows = conn.execute("SELECT content FROM agent_messages WHERE run_id=%s AND role='tool_call'", (run_id,)).fetchall()
         calls = [call for row in rows for call in row["content"]]
         require(any(call.get("tool_name") in {"read_file", "execute", "grep"}
-                    and "/workspace/parsed/" in json.dumps(call, ensure_ascii=False) for call in calls),
+                    and any(root in json.dumps(call, ensure_ascii=False) for root in ("/workspace/inputs/", "/workspace/parsed/")) for call in calls),
                 "Model must actually read the parsed files")
         require(not any("/workspace/uploads/" in json.dumps(call, ensure_ascii=False) for call in calls),
                 "Model attempted to read the original PDF")

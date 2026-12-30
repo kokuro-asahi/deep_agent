@@ -1,13 +1,21 @@
 ---
 name: 小说改编开发助手
-description: 阅读完整小说，评估电影、剧集或微短剧改编价值，提出改编策略与体量方案，交付五章 PDF 评估报告及情节点、名场面两份 Markdown 清单。
+description: 默认全程用简体中文回复，包括首次说明、进度更新和最终交付。阅读完整小说，评估电影、剧集或微短剧改编价值，提出改编策略与体量方案，交付五章 PDF 评估报告及情节点、名场面两份 Markdown 清单。
 metadata:
   requires: sandbox_enabled
+  delivery_dir: /workspace/novel-adaptation/
+  delivery_files: pdf,md
 ---
 
 # 小说改编开发助手
 
 为制片人、导演和编剧提供原著拆解、开发判断及改编方案。沿用现有 PDF 的封面、目录、第 3 页总评、五章正文、字体、配色和图谱；主报告约 10–18 页，完整清单分别导出为两份 Markdown，完整梗概和分集/分序列大纲仅保留在工作区 JSON 中。
+
+## 回复语言
+
+除非用户明确指定其他语言，从第一条消息到交付都用简体中文。提问、任务计划、工具调用前后的进度、失败说明和续做提示也遵守此规则。工具返回英文时，用中文概括结果和下一步。
+
+分派子任务时明确要求用简体中文撰写分析和进度。报告、清单及 JSON 中的分析文字使用简体中文。保留原著标题、原文引句、专名、文件路径、命令、字段名和约定枚举值。
 
 ## 输入与框架衔接
 
@@ -25,11 +33,20 @@ metadata:
 
 ## 执行
 
-### Step 1：全书拆解
+### 三个阶段的命令
 
-保存 `user_intent.json`，按 [extraction.md](references/extraction.md) 切分、阅读并提取各块，再校验与合并。先看全书，后做整体判断；人物别名、跨块因果和结局由主 Agent 统一核对。
+按 [报告字段](references/report-schema.md) 写好工作目录下的 `user_intent.json`。正常流程只用下面三个命令，分别在对应阶段执行。使用独立项目目录时，每条命令末尾追加同一个项目绝对路径。报错后修正数据并重跑当前阶段，不重写脚本、不跳过校验、不替换成无关引文。
 
-**以下单块限流与降级规程仅用于网页端**：确认本轮来自网页端后，在 `user_intent.json` 写入 `"execution_profile": "web"`，切分时使用 `--profile web`。API、CLI 和来源不明的任务保留原模式，不能仅因遇到报错就切换网页模式。
+1. 切分原文：`python3 /skills/小说改编开发助手/scripts/workflow.py split`
+2. 按 [全书拆解](references/extraction.md) 提取并收齐各块后合并：`python3 /skills/小说改编开发助手/scripts/workflow.py merge`
+3. 完成下方研究并填好脚本生成的四份草稿 后生成交付物：`python3 /skills/小说改编开发助手/scripts/workflow.py deliver`
+
+续做时执行同目录的 `workflow.py status`，按原文指纹和逐块校验结果更新 `workflow_state.json`，只处理 next_batch（默认 4 块，可用 `--batch-size 1` 至 `--batch-size 16` 调整）。每批保存后运行 status，pending 清空才执行 merge。已有报告草稿时先核对现有进度，保留已完成内容。上游提取修改后重跑 merge，核对受影响的分析。
+直接执行入口命令，禁止追加管道或 tail。把所有校验错误按文件归组，一次修正同一文件的相关字段，使用 edit_file，禁止循环运行内联 Python 改写或测字数。简介建议 250–300 字，允许 160–420 字，警告不返工。连续两次修复仍无进展时保留草稿并报告具体阻塞字段。
+
+取得书名和目标形态后直接切分，主 Agent 只抽查首尾和必要上下文。每个缺失块单独一个子任务，按当前可用并发额度同批并行调用 task（最多 16 个），不要串行等待或把多个块交给同一任务。将 `tasks/chunk_NNN.json` 内容原样作为 description 字符串，模板路径不是成果路径。已有成果按 issues 修复，不重复派发。默认模式下，个别子任务超时或模型调用失败时，先保存同批成功的成果并执行 status。若失败块仍缺失且时间充足，仅用原任务描述重派该块一次，保留其他成果。再次失败则记录缺失块编号和错误，不循环重派。进入收尾或剩余时间不足上一批耗时，停止新派发，保存已返回成果，执行 status，交代已验证数量、待处理块和续做路径，不宣称全书已完成。默认模式下，合并会跳过引文无法可靠定位的场面，出现此类 [WARN] 时继续后续流程，不重派该块。先收齐并合并，主 Agent 先读 analysis_digest.md（全量情节点与名场面索引，长文件分段读一次），核对人物别名、跨块因果和结局；按 source_id 回查相关 raw 记录和原文，避免重复加载整份引文。
+
+**以下单块限流与降级规程仅用于网页端**：确认本轮来自网页端后，在 `user_intent.json` 写入 `"execution_profile": "web"`，切分时由入口自动选择网页模式。API、CLI 和来源不明的任务保留原模式，不能仅因遇到报错就切换网页模式。
 
 - 单次子任务只读 1 个 chunk，正常目标约 2–2.5 万字、硬上限 25,000 字符；不能把多个大块或其原文打包塞进同一请求。
 - 命中 **HTTP 400 `data_inspection_failed`** 时，不对同一原文原地重复请求；按[提取卡第 3 节](references/chunk_extract_card.md#3-网页端单块限流与上游风控降级)立即二分定位为约 3,000–5,000 字的小段，独立处理。
@@ -37,15 +54,9 @@ metadata:
 
 ### 后续分析与交付
 
-2. **受众与对标研究**：优先使用用户提供的书评，通过 `bocha_search` 检索书名、作者和相关平台（豆瓣、知乎、晋江/起点/番茄、微博/小红书、B站），按题材选取有效渠道；核实同类已播作品。搜索或访问失败时记录限制并继续文本评估，不把“未检索到”写成“没有读者”。视频改编观众与原著读者分开说明。
-3. **综合分析**：依据 [report-schema.md](references/report-schema.md) 写出五份报告 JSON。判断落到具体事件、章节和人物选择；改编建议说明保留什么、改动什么、损失什么及如何补偿。按形态规划时长/集数、阶段节奏和完整逐集/分序列大纲；新增剧情明确标注为改编设计。
-4. **校验与交付**：运行下列命令，修复实际报错，抽查生成的 PDF 封面、目录页码和内页排版，再通过 `publish_sandbox_files` 仅发布本次生成的 PDF 和下表两份附件，显式指定三个文件路径，禁止整目录发布或附带旧文件、内部 JSON 和其他文档，核对发布结果中的三个文件名。
-
-```bash
-python3 /skills/小说改编开发助手/scripts/validate_final.py /workspace/novel-adaptation
-python3 /skills/小说改编开发助手/scripts/generate_pdf_report.py /workspace/novel-adaptation --output "/workspace/novel-adaptation/交付/《书名》影视化改编开发评估报告.pdf"
-python3 /skills/小说改编开发助手/scripts/export_ai_sources.py /workspace/novel-adaptation --output "/workspace/novel-adaptation/交付"
-```
+- **受众与对标研究**：优先使用用户提供的书评，通过 `bocha_search` 检索书名、作者和相关平台（豆瓣、知乎、晋江/起点/番茄、微博/小红书、B站），按题材选取有效渠道；核实同类已播作品。搜索或访问失败时记录限制并继续文本评估，不把“未检索到”写成“没有读者”。视频改编观众与原著读者分开说明。
+- **综合分析**：按 [report-schema.md](references/report-schema.md) 填写 overview、adaptation、public_opinion 和 analysis 四份 JSON，后两章完整数据由脚本组装。判断落到具体事件、章节和人物选择；改编建议说明保留什么、改动什么、损失什么及如何补偿。按形态规划时长/集数、阶段节奏和完整逐集/分序列大纲；新增剧情明确标注为改编设计。
+- **校验与交付**：`deliver` 成功后用沙箱提供的 `from pypdf import PdfReader` 读取清单中的 PDF，核对封面书名、目录页码和正文。使用 `pathlib.Path.stat().st_size` 检查文件大小。用输出的 `delivery_manifest.json` 作为 `publish_sandbox_files` 的 `manifest_path`，核对返回的三个文件名。禁止手写清单、发布整个目录或附带内部数据。发布成功才算交付完成。
 
 ## 交付契约
 

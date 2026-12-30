@@ -7,6 +7,15 @@ from app.tools import OPTIONAL_TOOL_NAMES, ToolGroup, enabled_tool_groups, get_a
 from app.models import ModelConnectionSpec, ThinkingOptions
 
 
+RESPONSE_LANGUAGE_PROMPT = (
+    "默认使用简体中文。从首条回复到最终交付，追问、任务计划与待办、工具调用前后的进度说明、"
+    "子任务描述与汇报、错误说明和续做提示均用简体中文。分派任务时传递用户的语言要求。"
+    "用户明确指定其他语言时，在指定范围内遵从；仅要求外语交付物时，进度说明仍用简体中文。"
+    "技能说明、附件或工具结果中的英文不改变回复语言。保留原文引句、专名、代码、路径和协议字段，"
+    "遵守工具参数、结构化输出及交付格式要求。"
+)
+
+
 class AgentRuntime:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -76,13 +85,15 @@ class AgentRuntime:
             model_options["thinking_options"] = thinking_options
         kwargs: dict[str, Any] = {
             "model": self.create_model(**model_options),
+            "system_prompt": RESPONSE_LANGUAGE_PROMPT,
             "tools": get_agent_tools(() if child else active_skill_ids),
             "checkpointer": self.checkpointer,
             "middleware": [RunCancellationMiddleware(), RolePromptMiddleware(), TodoListMiddleware(),
                            BochaSearchErrorMiddleware()],
         }
         from app.agent_execution_guard import ExecutionMiddleware
-        kwargs["middleware"].append(ExecutionMiddleware())
+        kwargs["middleware"].append(ExecutionMiddleware(
+            bound_stream=child and "小说改编开发助手" in active_skill_ids))
         if getattr(self.settings, "subagents_enabled", False):
             from app.subagents import CONTROL_TOOLS, SubagentControlMiddleware, compiled_subagents
 
@@ -114,12 +125,15 @@ class AgentRuntime:
                 lambda exc, request: exc.message if isinstance(exc, ManifestValidationError) else None,
                 tools=["publish_sandbox_files"],
             ))
+            from app.sandbox.batch_edit import batch_tool
+            workspace = TencentSandboxBackend(self.get_sandbox_manager())
+            kwargs["tools"].append(batch_tool(workspace))
             kwargs["backend"] = CompositeBackend(
-                default=TencentSandboxBackend(self.get_sandbox_manager()),
+                default=workspace,
                 routes={"/skills/": catalog, "/state/": StateBackend()},
                 artifacts_root="/state",
             )
-            kwargs["system_prompt"] = (SANDBOX_PROMPT +
+            kwargs["system_prompt"] += ("\n\n" + SANDBOX_PROMPT +
                 f"\n当前每条 execute 的执行上限为 {self.settings.sandbox_command_timeout_seconds} 秒。\n")
             if skills:
                 kwargs["skills"] = ["/skills/"]
@@ -233,6 +247,8 @@ class AgentRuntime:
             kwargs["tools"].extend(child_tools)
             fs_kwargs = {}
             if workspace is not None and not reply_only:
+                from app.sandbox.batch_edit import batch_tool
+                kwargs["tools"].append(batch_tool(workspace))
                 fs_kwargs["tools"] = ["ls", "read_file", "write_file", "edit_file", "glob", "grep"]
             elif read_only:
                 fs_kwargs["tools"] = ["ls", "read_file", "glob", "grep"]

@@ -1,20 +1,16 @@
 # 全书拆解
 
-读取框架解析后的正文或原始 TXT。默认按章节切成约 3 万字；网页端建档时明确记录 `execution_profile: "web"`，使用 `--profile web`，单块硬上限 25,000 字符。无需再解析 Word、安装依赖或建立自己的任务队列。
-
-```bash
-python3 /skills/小说改编开发助手/scripts/split_novel.py /workspace/原文.txt /workspace/novel-adaptation/chunks
-# 仅网页端使用：
-python3 /skills/小说改编开发助手/scripts/split_novel.py /workspace/原文.txt /workspace/novel-adaptation/web-chunks --profile web
-```
+读取框架解析后的正文或原始 TXT。默认按章节切成目标 15,000 字符，合并章节的最小阈值 10,000 字符，硬上限 20,000 字符；网页端建档时明确记录 `execution_profile: "web"`，由 `workflow.py split` 选择网页模式，单块硬上限 25,000 字符。默认原文块在 `chunks/`，网页端在 `web-chunks/`。
 
 脚本兼容 UTF-8-BOM / GB18030，生成 `chunk_NNN.txt` 和带哈希、字符范围、原始章节标题的 `split_manifest.json`。输入变化时使用新的空目录。同一本书续做时复用已核验文件。
 
-按框架机制阅读每一块；使用子任务时明确提供原文路径和[提取卡](chunk_extract_card.md)，提取结果保存到框架分配的任务目录。网页端单次子任务只授权一个原文块，较小恢复段也逐段读取。主 Agent 维护“分块名 → 结果绝对路径”的 `extractions.json`，例如：
+按框架机制阅读每一块；使用子任务时明确提供原文路径和[提取卡](chunk_extract_card.md)，提取结果保存到框架分配的任务目录。网页端单次子任务只授权一个原文块，较小恢复段也逐段读取。每块成果与原文同名换后缀，如 `chunk_001.json`。主 Agent 每批将本书已完成的成果从任务目录复制到项目下专用的 `extractions/`，保留原编号。新书或重新切分后用空目录，续做时复用同一份清单对应的成果。脚本按文件名自动匹配，不必手写映射。
 
-```json
-{"chunk_001.txt": "/workspace/subtasks/task-a/extraction.json"}
-```
+旧任务已有 `extractions.json` 时优先按其中的绝对路径读取。新任务不要创建映射文件。
+
+每批回收成果后执行 `workflow.py status`。以 `workflow_state.json` 中的 `next_batch` 为本批范围，`pending` 是完整待办。仅将其中缺失的块派给子任务。已有文件的错误见 `issues`，按 JSON 行列或从 0 开始的数组下标修改对应文件。截断的 JSON 无法可靠恢复时只重做该块。修复后复查一次，同一错误仍出现时改查对应原文与字段，禁止重复运行未改变输入的校验或修改命令。
+
+引文精确匹配优先。空白、引号和全半角标点差异可在唯一定位后从原文还原，保留原始标点和换行，不改写提取文件。默认模式下无法定位、歧义或首尾顺序错误的引文仅跳过对应场面，记录 [WARN]，无需重派。网页模式仍须核对原文或按降级规则处理，不得猜补。
 
 每块只交付一份纯 JSON：
 
@@ -32,16 +28,9 @@ python3 /skills/小说改编开发助手/scripts/split_novel.py /workspace/原�
 ```
 
 - 一个情节点对应一次有因果的状态变化，写清“谁做了什么，造成什么变化”，按原文顺序提取，避免把多个转折压成剧情标签。重复日常、纯氛围描写通常不单列；没有独立事件时允许空数组，不为凑数量编造。
-- 名场面按戏剧张力、情感冲击或视觉辨识度选择。`dimension` 为 `戏剧张力` / `情感冲击力` / `视觉表现力`；`emotion_type` 为 `甜蜜/高糖` / `虐心/催泪` / `燃/热血` / `爽/解气` / `震撼/反转`。普通 `quote` 逐字摘录，网页端风控省略引文按[提取卡第 3 节](chunk_extract_card.md#3-网页端单块限流与上游风控降级)处理；`description` 还原事件，`why_classic` 解释记忆点；无符合条件场面时 `scenes: []`。
+- 名场面按戏剧张力、情感冲击或视觉辨识度选择。`dimension` 为 `戏剧张力` / `情感冲击力` / `视觉表现力`；`emotion_type` 为 `甜蜜/高糖` / `虐心/催泪` / `燃/热血` / `爽/解气` / `震撼/反转`。长引文优先按提取卡提交 `quote_span`，短引文用 `quote` 逐字摘录，网页端风控省略引文按[提取卡第 3 节](chunk_extract_card.md#3-网页端单块限流与上游风控降级)处理；`description` 还原事件，`why_classic` 解释记忆点；无符合条件场面时 `scenes: []`。
 - `chapter` 保留真实标题（包括序章、番外、英文标题）；没有标题时用可定位的“正文字符 x–y”描述，不能编造章号。跨块事件先按各块可见事实提取，主 Agent 再核对联系。
 
-收齐后运行：
-
-```bash
-python3 /skills/小说改编开发助手/scripts/validate_chunks.py /workspace/novel-adaptation/chunks /workspace/novel-adaptation/extractions.json
-python3 /skills/小说改编开发助手/scripts/merge_chunks.py /workspace/novel-adaptation/chunks /workspace/novel-adaptation/extractions.json --output /workspace/novel-adaptation
-```
-
-网页端将命令中的 `chunks` 替换为实际的 `web-chunks`。校验入口与合并入口共用规则，只核对情节点和名场面，不要求行动线。核对全部分块及输入指纹、逐块字段、非空引文是否出自对应原文后，合并输出 `情节点_raw.json` 和 `名场面_raw.json`，每条增加稳定 `source_id`。仅重做报错或缺失的单元。
+收齐后运行 `workflow.py merge`，自动校验并合并。只核对情节点和名场面，不要求行动线。核对全部分块及输入指纹、逐块字段、非空引文是否出自对应原文后，合并输出 `情节点_raw.json` 和 `名场面_raw.json`，每条增加稳定 `source_id`。仅重做报错或缺失的单元。
 
 后处理时将全部情节点按原顺序分入自然叙事段落（目标改变、处境不可逆变化或核心事件切换），补充段名、概述、保留/压缩/改写/删除评级及理由。名场面保留全部摘录，再补充拍摄建议和 `must_keep` 精选标记。最终 JSON 保留 `source_id` 和原提取字段，最终校验会核对完整性；不要用短版 PDF 的精选数量裁剪底料。

@@ -1,5 +1,6 @@
-"""One retry of a failed provider call, scoped to the current model invocation."""
+"""Bounded retries of transient provider failures, scoped to the current model invocation."""
 import asyncio
+import logging
 import math
 import time
 from contextlib import contextmanager
@@ -13,8 +14,13 @@ from openai import APIConnectionError, APIError, APITimeoutError
 from app.run_cancellation import check_cancelled, wait_or_cancel
 
 PROVIDER_ERRORS = (APIError, httpx.TransportError)
+logger = logging.getLogger(__name__)
+MAX_RETRIES = 3
 DEFAULT_DELAY = 2.0
 MAX_DELAY = 60.0
+FIRST_TOKEN_TIMEOUT = 301.0
+STREAM_IDLE_TIMEOUT = 60.0
+MODEL_CALL_TIMEOUT = 600.0
 
 
 def provider_failure(exc):
@@ -57,22 +63,23 @@ def provider_failure(exc):
     return "本次生成未能完成，请联系管理员。", False
 
 
-def retry_delay(exc):
+def retry_delay(exc, retries=0):
+    fallback = min(MAX_DELAY, DEFAULT_DELAY * 2 ** retries)
     if not provider_failure(exc)[1]:
         return None
     headers = getattr(getattr(exc, "response", None), "headers", {})
     value = headers.get("retry-after")
     if not value:
-        return DEFAULT_DELAY
+        return fallback
     try:
         delay = float(value)
     except ValueError:
         try:
             delay = max(0, parsedate_to_datetime(value).timestamp() - time.time())
         except (ValueError, TypeError, OverflowError):
-            return DEFAULT_DELAY
+            return fallback
     if not math.isfinite(delay) or delay < 0:
-        return DEFAULT_DELAY
+        return fallback
     # Never retry sooner than the provider permits.
     return delay if delay <= MAX_DELAY else None
 
@@ -83,6 +90,14 @@ class Attempt:
     emitted: bool = False
     previous_id: str | None = None
     wait_ms: int = 0
+    retries: int = 0
+    timer: asyncio.Timeout | None = None
+    deadline: float = 0.0
+
+    def mark_output(self):
+        self.emitted = True
+        if self.timer is not None and not self.timer.expired():
+            self.timer.reschedule(min(self.deadline, asyncio.get_running_loop().time() + STREAM_IDLE_TIMEOUT))
 
 
 current_attempt = ContextVar("model_attempt", default=None)
@@ -104,11 +119,15 @@ def attempt_scope():
 
 def prepare_retry(attempt, exc):
     check_cancelled()
-    if attempt.emitted:
-        raise exc
-    delay = retry_delay(exc)
+    delay = None
+    if not attempt.emitted and attempt.retries < MAX_RETRIES:
+        delay = retry_delay(exc, attempt.retries)
+    logger.warning("Model request failed call_id=%s error=%s status=%s emitted=%s retries=%d next_delay=%s",
+                   attempt.call_id, type(exc).__name__, getattr(exc, "status_code", None),
+                   attempt.emitted, attempt.retries, delay)
     if delay is None:
         raise exc
+    attempt.retries += 1
     attempt.previous_id = attempt.call_id
     attempt.wait_ms = round(delay * 1000)
     return delay
@@ -116,26 +135,43 @@ def prepare_retry(attempt, exc):
 
 def invoke_with_retry(handler, request):
     with attempt_scope() as attempt:
-        check_cancelled()
-        try:
-            return handler(request)
-        except PROVIDER_ERRORS as exc:
-            delay = prepare_retry(attempt, exc)
-        wait_or_cancel(delay)
-        check_cancelled()
-        return handler(request)
-
-
-async def ainvoke_with_retry(handler, request):
-    with attempt_scope() as attempt:
-        check_cancelled()
-        try:
-            return await handler(request)
-        except PROVIDER_ERRORS as exc:
-            delay = prepare_retry(attempt, exc)
-        deadline = time.monotonic() + delay
-        while (remaining := deadline - time.monotonic()) > 0:
-            await asyncio.sleep(min(remaining, 0.2))
+        while True:
             check_cancelled()
-        check_cancelled()
-        return await handler(request)
+            try:
+                return handler(request)
+            except PROVIDER_ERRORS as exc:
+                delay = prepare_retry(attempt, exc)
+            wait_or_cancel(delay)
+
+
+async def _bounded_call(handler, request, attempt):
+    # HTTP keepalives can prevent a socket read timeout without advancing the model.
+    start = asyncio.get_running_loop().time()
+    attempt.deadline = start + MODEL_CALL_TIMEOUT
+    timer = asyncio.timeout_at(min(attempt.deadline, start + FIRST_TOKEN_TIMEOUT))
+    try:
+        async with timer:
+            attempt.timer = timer
+            return await handler(request)
+    except TimeoutError as exc:
+        if not timer.expired():
+            raise
+        raise httpx.ReadTimeout("Model response deadline exceeded") from exc
+    finally:
+        attempt.timer = None
+
+
+async def ainvoke_with_retry(handler, request, *, bound_stream=False):
+    with attempt_scope() as attempt:
+        while True:
+            check_cancelled()
+            try:
+                if bound_stream:
+                    return await _bounded_call(handler, request, attempt)
+                return await handler(request)
+            except PROVIDER_ERRORS as exc:
+                delay = prepare_retry(attempt, exc)
+            deadline = time.monotonic() + delay
+            while (remaining := deadline - time.monotonic()) > 0:
+                await asyncio.sleep(min(remaining, 0.2))
+                check_cancelled()

@@ -269,6 +269,7 @@ class ThreadMessagesResponse(BaseModel):
     todos: list[TodoItem] = Field(default_factory=list)
     run_status: Literal["pending", "running", "cancelling", "cancelled", "completed", "failed"] | None = None
     active_run_id: str | None = None
+    active_run_events: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class UserListResponse(BaseModel):

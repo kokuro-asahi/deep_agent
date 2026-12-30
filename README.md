@@ -453,6 +453,10 @@ python scripts/check_video_flow.py --kind s2v --audio /path/to/speech.wav --outp
 返回摘要和经核验的 `files` 清单；研究与评审也可写自己的报告，但不能修改原稿。
 子 agent 不提供 Shell，PPT 渲染和最终发布由主 agent 执行；沙箱关闭时保持原有文本返回方式。
 子任务工具预算默认继承 `MAX_TOOL_CALLS`，可用 `SUBAGENT_MAX_TOOL_CALLS` 单独设置，0 表示不限额。
+工具指令泄漏到正文、参数 JSON 无效或工具名缺失时，整批工具暂停执行，要求模型重新提交。
+`MAX_CONSECUTIVE_FORMAT_ERRORS`（默认 3）限制连续纠正次数，格式正常后清零。
+`MAX_TOTAL_FORMAT_ERRORS`（默认 10）限制单次 Agent 执行的累计纠正次数，主任务与各子任务独立计数。任一值为 0 时不纠正。
+模型请求尚未输出任何片段时，临时网络或服务异常最多重试 3 次，默认等待 2、4、8 秒。有效的 Retry-After 优先，超过 60 秒则停止重试。
 预算在工具执行前检查，每轮提示剩余额度；用尽后关闭工具并保留纯文本交接机会。
 每次工具请求和结果记录到 `agent_event_logs` 的 `subagent.tool.call` 事件，可按 `task_id` 排查重复操作或失败重试。
 

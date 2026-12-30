@@ -113,7 +113,8 @@ def test_retry_limit_and_redaction(monkeypatch):
 
     with model_credentials(SecretStr("private-key")), pytest.raises(APIError):
         ExecutionMiddleware().wrap_model_call(None, handle)
-    assert len(calls) == 2
+    assert len(calls) == 4
+    assert timings.rows[-1][5]["retry_count"] == 3
     assert "private-key" not in str(timings.rows)
     assert timings.rows[-1][2] == "failed"
 
@@ -203,3 +204,61 @@ def test_graph_retries_only_second_model_call(monkeypatch):
     assert executed == ["saved"]
     assert attempts[1:] == ["saved", "saved"]
     assert [row[2] for row in timings.rows if row[1] == "model.call"] == ["completed", "failed", "completed"]
+
+
+def test_gateway_backoff(monkeypatch, caplog):
+    waits = []
+    monkeypatch.setattr("app.model_retry.wait_or_cancel", waits.append)
+
+    def handle(request):
+        if len(waits) < 3:
+            raise failure("private-response", status=502)
+        return ModelResponse(result=[])
+
+    ExecutionMiddleware().wrap_model_call(None, handle)
+    assert waits == [2, 4, 8]
+    assert "status=502" in caplog.text
+    assert "private-response" not in caplog.text
+
+
+def test_novel_stalled_first_token_retries_same_request(monkeypatch):
+    monkeypatch.setattr("app.model_retry.FIRST_TOKEN_TIMEOUT", 0.03)
+    monkeypatch.setattr("app.model_retry.DEFAULT_DELAY", 0)
+    calls = []
+    timings = GraphTimings(task_id="child")
+
+    async def handle(request):
+        calls.append(request)
+        if len(calls) == 1:
+            # Empty streaming frames should not reset the deadline.
+            while True:
+                timings.on_llm_new_token("", run_id="empty")
+                await asyncio.sleep(0.005)
+        return ModelResponse(result=[])
+
+    async def run():
+        await asyncio.wait_for(ExecutionMiddleware(bound_stream=True).awrap_model_call(None, handle), 1)
+
+    asyncio.run(run())
+    assert calls == [None, None]
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+def test_novel_partial_stream_timeout_never_replays(monkeypatch, continuous):
+    monkeypatch.setattr("app.model_retry.STREAM_IDLE_TIMEOUT", 0.03)
+    monkeypatch.setattr("app.model_retry.MODEL_CALL_TIMEOUT", 0.12)
+    calls = []
+    timings = GraphTimings(task_id="child")
+
+    async def handle(request):
+        calls.append(request)
+        while True:
+            timings.on_llm_new_token("x", run_id="partial")
+            await asyncio.sleep(0.005 if continuous else 2)
+
+    async def run():
+        with pytest.raises(httpx.ReadTimeout):
+            await asyncio.wait_for(ExecutionMiddleware(bound_stream=True).awrap_model_call(None, handle), 1)
+
+    asyncio.run(run())
+    assert len(calls) == 1

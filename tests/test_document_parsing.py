@@ -161,10 +161,11 @@ def test_text_extracted_in_sandbox_with_private_outputs_before_model(parser):
     assert "LOCALCHECK123" in text and "32000" in text and "第 1 页" in text
     pages = json.loads(local_path(parser, parsed["json_paths"][0]).read_text())
     assert pages["pages"][0]["page"] == 1 and "32000" in pages["pages"][0]["text"]
-    assert len(parser.acls) == 2 and all(acl["ACL"] == "private" for acl in parser.acls)
+    assert len(parser.acls) == 4 and all(acl["ACL"] == "private" for acl in parser.acls)
     assert cache(parser)["status"] == "ready"
     message = str(to_model_message("user", [block]))
-    assert parsed["markdown_paths"][0] in message
+    assert "/workspace/inputs/01/document.md" in message and "/workspace/parsed/" not in message
+    assert local_path(parser, parsed["input_dir"] + "/document.md").read_text() == text
     assert parser.pdf["path"] not in message and "LOCALCHECK123" not in message
     assert "不包含图片" in message
     assert parser.extracts == 1
@@ -602,3 +603,12 @@ def test_excel_invalid(parser):
     parser.set_pdf(b"broken", "bad.xlsx")
     with pytest.raises(AppError, match="Excel 无法读取"):
         run(parser)
+
+
+def test_short_inputs_are_unique_across_turns(parser):
+    first = run(parser)[0]["parsed_document"]
+    parser.set_pdf(make_pdf("SECOND"))
+    second = run(parser)[0]["parsed_document"]
+    assert second["input_dir"] == "/workspace/inputs/02"
+    assert "LOCALCHECK123" in local_path(parser, first["input_dir"] + "/document.md").read_text()
+    assert "SECOND" in local_path(parser, second["input_dir"] + "/document.md").read_text()

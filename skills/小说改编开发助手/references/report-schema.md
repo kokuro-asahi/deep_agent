@@ -1,6 +1,6 @@
 # 报告数据契约
 
-在工作根目录写出以下六份 UTF-8 JSON 对象；字段名与渲染、导出脚本一致。下面是字段示例，实际数组按全书内容填写。每章的 `section_takeaway` 用 60–110 字说明该章对开发决策的意义；所有主要字段均应有实际内容。
+以下是最终六份 UTF-8 JSON 的字段约定。字段名与渲染、导出脚本一致。下面是字段示例，实际数组按全书内容填写。每章的 `section_takeaway` 用 60–110 字说明该章对开发决策的意义；所有主要字段均应有实际内容。
 
 ## user_intent.json
 
@@ -22,7 +22,7 @@
 {
   "basic_info": {
     "title": "书名", "author": null, "word_count": "约23万字", "chapter_count": 46,
-    "genre_tags": "悬疑 · 家庭", "synopsis": "250–300字连贯概述，写清处境、冲突、转折与结局"
+    "genre_tags": "悬疑 · 家庭", "synopsis": "建议250–300字（允许160–420字，范围内无需返工）的连贯概述，写清处境、冲突、转折与结局"
   },
   "story_arcs": [{"stage": "开端", "title": "重返故乡", "summary": "25–45字说明本阶段目标和处境变化"}],
   "full_synopsis": "约1500字完整主线梗概，包含关键因果和结局，仅供内部分析",
@@ -90,6 +90,15 @@
 `sentiment` 为 `positive` / `neutral` / `negative`，`tier` 为 1–3。只有可计数、去重并明确口径的样本才填写 `sentiment_ratio: {"positive": 40, "neutral": 20, "negative": 40}`，并附 `sample_size` 和 `methodology`；否则保持 `null`，仍可绘制标签墙。比例只代表该样本。
 
 无有效书评时设置 `has_public_feedback: false`，解释未发表、未检索到或渠道不可访问的实际原因，`sentiment_ratio: null`，其余四个数组为空；保留本章说明卡。用户导入书评也可构成有效样本，需说明它不是已验证的公开声量。
+
+## analysis.json（新任务只填这份后两章草稿）
+
+merge 自动创建前三章骨架和 analysis.json，已有草稿不覆盖。按需增删数组行，示例数量不是上限。前三章每章都要填 section_takeaway。无书评时按上方无样本分支填写。
+
+- `plot_takeaway`、`scene_takeaway` 分别是第四、五章结论。
+- 按 analysis_digest.md 中的全书情节点序号，按自然段落填写 segments，每段填 name、chapter_range、summary、rating、reason 和 end。end 是该段最后一条情节点在全书中的序号，从 1 开始，严格递增，末段等于总条数。例如共 12 条分两段，end 为 5、12。不要写 points。
+- 对照 analysis_digest.md 名场面索引，按需核查名场面_raw.json，保留 scenes 全部 source_id 及顺序，逐条填写 must_keep 布尔值和 shoot_tip。不得统一套用泛化建议。无需复制原文。
+- deliver 自动生成以下两个文件，禁止直接编辑。旧项目无 analysis.json 时沿用原五章完整文件。
 
 ## plot_points.json
 

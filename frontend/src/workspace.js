@@ -661,8 +661,8 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       reader.releaseLock();
     }
   }
-  async function observeRun(runId, view, signal) {
-    const subscription = { runId, cursor: 0, failures: 0, signal, snapshot: false };
+  async function observeRun(runId, view, signal, cursor = 0) {
+    const subscription = { runId, cursor, failures: 0, signal, snapshot: false };
     while (view === viewVersion && !signal.aborted) {
       try {
         await runStream(subscription, view);
@@ -680,7 +680,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
         return;
       } catch (error) {
         if (view !== viewVersion || signal.aborted || error.name === 'AbortError') return;
-        finishAssistant();
+        flushAssistant();
         subscription.failures += 1;
         set({ streamError: subscription.failures > 3
           ? '暂时无法连接进度，请重新连接查看任务状态。关闭页面不会停止后台任务。' : STREAM_INTERRUPTED });
@@ -820,7 +820,7 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       const messages = [], tools = new Map(), runId = conversation.run_id;
       if (conversation.user?.content?.length)
         messages.push({ ...structuredMessage('user', conversation.user.content), runId });
-      // Active runs replay all their tool events through SSE from the beginning.
+      // Active runs use the saved event prefix followed by live SSE.
       if (runId === activeRunId) return messages;
       if (conversation.events?.length) {
         let hidden = false, text = '';
@@ -890,8 +890,15 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
       setPlan(data.todos || [], data.run_status || '');
       if (data.active_run_id) {
         activeUserMessageId = messages.find((message) => message.role === 'user' && message.runId === data.active_run_id)?.id;
+        let cursor = 0;
+        for (const { sequence, event, data: payload } of data.active_run_events || []) {
+          if (!Number.isSafeInteger(sequence) || sequence !== cursor + 1) break;
+          handleEvent(event, payload);
+          cursor = sequence;
+        }
+        flushAssistant();
         controller = new AbortController();
-        try { await observeRun(data.active_run_id, view, controller.signal); }
+        try { await observeRun(data.active_run_id, view, controller.signal, cursor); }
         finally { finishObservation(view); }
       }
     } catch (error) {

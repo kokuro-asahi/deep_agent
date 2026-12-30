@@ -21,6 +21,11 @@ def to_model_message(role: str, content: list[dict[str, Any]]) -> dict[str, Any]
                     "format", "markdown_paths", "json_paths", "resource_dir", "total_pages", "success_pages",
                     "failed_pages", "failed_page_count", "line_count", "sheet_count", "cell_count", "warnings")
                     if key in parsed}
+                if directory := parsed.get("input_dir"):
+                    descriptor["resource_dir"] = directory
+                    for key in ("markdown_paths", "json_paths"):
+                        descriptor[key] = [directory + "/" + path.rsplit("/", 1)[-1]
+                                           for path in parsed.get(key, [])]
                 is_word = parsed.get("format") in {"doc", "docx"}
                 reading = "使用文件工具或 execute 按需搜索、分段读取 Markdown 正文。"
                 description = "已由程序提取 PDF 文字层，各页文字和从 1 开始的原始 PDF 页码可查 JSON。"

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from collections import Counter
 from contextvars import ContextVar
 from threading import Lock
@@ -14,6 +15,7 @@ from langchain.agents.middleware import AgentMiddleware, ModelResponse
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
 from app.config import Settings
+from app.skills import SkillRegistry
 from app.model_retry import ainvoke_with_retry, invoke_with_retry
 from app.run_cancellation import check_cancelled
 from app.errors import AppError, ErrorCode
@@ -22,7 +24,18 @@ from app.task_contract import parse_task_contract
 from app.usage import usage_from_messages
 
 
-DSML_CALLS = "<｜DSML｜ calls>"
+_DSML_PREFIXES = ("<|DSML|", "</|DSML|", "<tool_call>", "</tool_call>")
+
+
+def dsml_offset(text: str) -> int:
+    """Detect leaked DSML and XML tool tags, preserving original offsets."""
+    normalized = text.replace("｜", "|")
+    return min((pos for prefix in _DSML_PREFIXES if (pos := normalized.find(prefix)) >= 0), default=-1)
+
+
+def is_partial_dsml_prefix(text: str) -> bool:
+    normalized = text.replace("｜", "|")
+    return any(prefix.startswith(normalized) for prefix in _DSML_PREFIXES)
 
 
 logger = logging.getLogger(__name__)
@@ -44,8 +57,11 @@ PLAN_GUIDANCE = (
     "未开始的项保留 pending。不要等到最终交付时集中更新。"
     "以实际结果为准，失败或尚未核实的项不得标为完成。"
 )
+NOVEL_DIR = "/workspace/novel-adaptation/"
+NOVEL_PDF_SUFFIX = "影视化改编开发评估报告.pdf"
+NOVEL_FILES = {NOVEL_PDF_SUFFIX, "全书情节点完整清单.md", "原著名场面完整摘录.md"}
 POLL_TOOLS = {"get_video_status", "list_subagent_tasks"}
-DELIVERY_TOOLS = {"write_file", "edit_file", "execute", "publish_sandbox_files", "write_todos",
+DELIVERY_TOOLS = {"write_file", "edit_file", "batch_edit_file", "execute", "publish_sandbox_files", "write_todos",
                   "read_file", "ls", "download_video"}
 
 
@@ -71,7 +87,7 @@ def task_units(args):
 
 
 class ExecutionGuard:
-    def __init__(self, settings, run_id, *, child=False):
+    def __init__(self, settings, run_id, *, child=False, active_skill_ids=None, user_text=""):
         self.child = child
         self.run_id = run_id
         self.lock = Lock()
@@ -89,14 +105,26 @@ class ExecutionGuard:
         self.units = Counter()
         self.last = None
         self.recent_child_writes = []
+        self.novel = "小说改编开发助手" in (active_skill_ids or ())
+        self.novel_paused = bool(re.search(
+            r"^(?:请|麻烦)?(?:先)?(?:暂停|停止|取消|停一下|不要继续|别继续|只看进度|只查进度|不用生成报告)",
+            user_text.strip()))
+        self.novel_edit = None
+        self.novel_edit_count = 0
         self.progress_path = None
         self.output_paths = set()
         self.repeats = 0
         self.denials = 0
         self.reason = ""
         self.saved = set()
-        self.report_pending = False
-        self.retried_dsml = False
+        self.deliveries = {}
+        if not child and (active_skill_ids is None or active_skill_ids):
+            for skill in SkillRegistry(settings).list():
+                if skill.delivery_files and (active_skill_ids is None or skill.id in active_skill_ids):
+                    self.deliveries[skill.delivery_dir] = (skill.path, set(skill.delivery_files))
+        self.pending_files = set()
+        self.delivery_retries = 0
+        self.format_errors = FormatErrors(settings)
         self.completed_tasks = {}
         self.pending_tasks = set()
         self.interrupted = False
@@ -183,8 +211,8 @@ class ExecutionGuard:
                 text += f"主任务工具剩余 {self.local_limit - self.calls}/{self.local_limit} 次。"
         if self.progress_path and self.output_paths <= self.saved and self.progress_path not in self.saved:
             text += f"交付文件已保存，请核对后立即用 edit_file 更新 {self.progress_path}，避免重复写入成果。"
-        if self.report_pending:
-            text += "评估报告尚未发布，请合并章节、渲染并通过 publish_sandbox_files 交付 Markdown 和 PDF。"
+        if self.pending_files:
+            text += self.delivery_reminder()
         if self.repeats >= self.warning:
             text += "连续调用产生相同结果，请复用已有结果，改变处理方式。"
         tools = request.tools
@@ -205,21 +233,27 @@ class ExecutionGuard:
             "content": [*system.content_blocks, {"type": "text", "text": "\n\n" + text}],
         }), tools=tools, tool_choice=request.tool_choice if tools else None)
 
-    def needs_retry(self, response):
-        for message in response.result:
-            if isinstance(message, AIMessage) and DSML_CALLS in message.text:
-                if self.retried_dsml or message.tool_calls or self.reason:
-                    raise AppError(ErrorCode.MODEL_PROVIDER_FAILED, "模型工具指令格式异常，未能继续执行", retryable=True)
-                self.retried_dsml = True
-                return True
-        return False
-
     def check_delivery(self):
         if self.forced_handoff:
             raise AppError(ErrorCode.TOOL_CALL_FAILED,
                            self.reason + "，本轮未完成交付，请从已有进度继续。", retryable=True)
-        if self.report_pending:
-            raise AppError(ErrorCode.TOOL_CALL_FAILED, "剧本评估报告尚未完整发布，请继续合并并交付 Markdown 和 PDF", retryable=True)
+        if self.pending_files:
+            raise AppError(ErrorCode.TOOL_CALL_FAILED, "成果尚未完整发布，缺少有效发布回执：" +
+                           ", ".join(sorted(self.pending_files)), retryable=True)
+
+    def delivery_reminder(self):
+        return ("成果尚未完整发布，需要同一次 publish_sandbox_files 成功回执包含 " +
+                ", ".join(sorted(self.pending_files)) +
+                "。复用已完成的步骤，按技能要求补齐、校验、渲染并发布文件。禁止声称已交付。"
+                "已保存路径：" + ", ".join(sorted(self.saved)[:20]))
+
+    def retry_delivery(self, response):
+        if not self.pending_files or any(getattr(m, "tool_calls", None) for m in response.result):
+            return None
+        if self.reason or self.fraction() >= 1 or self.delivery_retries >= 3:
+            self.check_delivery()
+        self.delivery_retries += 1
+        return self.delivery_reminder()
 
     def finish_model(self, response):
         tokens = usage_from_messages(response.result)["total_tokens"]
@@ -242,6 +276,9 @@ class ExecutionGuard:
         with self.lock:
             if self.reason or self.fraction() >= 1:
                 return self.reason or "本轮执行预算已用尽"
+            if (self.novel and name == "execute" and self.novel_edit_count >= 2
+                    and self.novel_edit[0] == digest(args)):
+                return "同一报告修改已两次返回相同结果，请核对现有字段并改用 edit_file 批量修正，仅处理未解决的错误"
             if self.delivery_until is not None:
                 if self.calls >= self.delivery_until or self.stop_signature == digest([name, call["args"]]):
                     return "已停止重复调用，请用已有成果收尾"
@@ -277,6 +314,61 @@ class ExecutionGuard:
                            name=call["name"], tool_call_id=call["id"],
                            additional_kwargs={"execution_blocked": True})
 
+    def _starts_novel_delivery(self, name, args):
+        # A plan, input inspection, preflight or status check may be the whole request.
+        if self.novel_paused or NOVEL_DIR not in self.deliveries:
+            return False
+        if name == "publish_sandbox_files":
+            return str(args.get("manifest_path", "")).startswith(NOVEL_DIR)
+        if name in {"write_file", "edit_file", "batch_edit_file"}:
+            path = str(args.get("file_path", ""))
+            return path.startswith(NOVEL_DIR) and not path.endswith("/user_intent.json")
+        if name == "task":
+            return NOVEL_DIR in str(args.get("description", ""))
+        if name == "execute":
+            command = str(args.get("command", ""))
+            skill_path, _ = self.deliveries[NOVEL_DIR]
+            return ((NOVEL_DIR.rstrip("/") in command or skill_path + "scripts/" in command)
+                    and bool(re.search(r"""workflow[.]py["']?\s+(split|merge|deliver)\b""", command)))
+        return False
+
+    def track_delivery(self, name, args, message, payload, error):
+        if self._starts_novel_delivery(name, args):
+            self.pending_files.update(NOVEL_FILES)
+        if name == "publish_sandbox_files" and not error:
+            record = {"tool_name": name, "result": getattr(message, "artifact", None) or payload}
+            files = file_artifacts_from_tool_trace({"role": "tool_callback", "content": [record]})
+            names = [str(item["metadata"]["file_name"]).lower() for item in files]
+            confirmed = {n.rsplit(".", 1)[1] for n in names if "." in n}
+            # Require both distinct appendices and the generated PDF in a single receipt.
+            if NOVEL_FILES & self.pending_files:
+                confirmed.update(n for n in names if n in NOVEL_FILES)
+                if any(n.endswith(NOVEL_PDF_SUFFIX) for n in names):
+                    confirmed.add(NOVEL_PDF_SUFFIX)
+            if self.pending_files <= confirmed:
+                self.pending_files.clear()
+            return
+
+        for directory, (skill_path, extensions) in self.deliveries.items():
+            if directory == NOVEL_DIR:
+                continue
+            if name in {"write_file", "edit_file", "batch_edit_file"}:
+                started = str(args.get("file_path", "")).startswith(directory)
+            elif name == "execute":
+                command = str(args.get("command", ""))
+                started = directory in command or skill_path + "scripts/" in command
+            elif name == "write_todos" and not error:
+                # A declared export can precede the first file write. Completed
+                # steps stay in later snapshots after a successful publication.
+                steps = [str(t.get("content", "")).lower() for t in args.get("todos", [])
+                         if isinstance(t, dict) and t.get("status") in {"pending", "in_progress"}]
+                started = any(re.search(r"渲染|交付|发布|导出|生成|publish|render|export", step)
+                              and any(ext in step for ext in extensions) for step in steps)
+            else:
+                continue
+            if started:
+                self.pending_files.update(extensions)
+
     def observe(self, call, result):
         name = call["name"]
         message = result
@@ -284,6 +376,14 @@ class ExecutionGuard:
         if isinstance(update, dict) and update.get("messages"):
             message = update["messages"][-1]
         content = getattr(message, "content", None)
+        if name == "execute" and isinstance(message, ToolMessage) and isinstance(content, str):
+            failure = r"(?m)^\[Command failed with exit code -?[1-9]\d*\]"
+            # A trailing shell pipeline can hide the workflow exit status.
+            workflow_failed = (self.novel and "workflow.py" in call["args"].get("command", "")
+                               and re.search(r"(?m)^\[FAIL\] ", content))
+            if (workflow_failed or re.search(failure + r"(?:\n\[Output was truncated due to size limits\])?\s*\Z", content)
+                    or content.startswith("Tool result too large,") and re.search(failure, content)):
+                message.status = "error"
         error = getattr(message, "status", None) == "error"
         payload = None
         if name in {"task", "publish_sandbox_files"} and isinstance(content, str):
@@ -296,6 +396,17 @@ class ExecutionGuard:
         signature = digest([name, None if error else call["args"], content])
         with self.lock:
             self.denials = 0
+            if self.novel and name in {"execute", "write_file", "edit_file", "batch_edit_file"}:
+                command = call["args"].get("command", "")
+                if (not error and name == "execute" and isinstance(content, str)
+                        and re.search(r"(?:overview|adaptation|analysis|public_opinion)\.json", command)
+                        and re.search(r"json\.dump\(|write_text\(|\.write\(", command)):
+                    edit = (digest(call["args"]), signature)
+                    self.novel_edit_count = self.novel_edit_count + 1 if self.novel_edit == edit else 1
+                    self.novel_edit = edit
+                else:
+                    self.novel_edit_count = 0
+                    self.novel_edit = None
             if name == "task":
                 key = digest(call["args"])
                 self.pending_tasks.discard(key)
@@ -309,21 +420,12 @@ class ExecutionGuard:
             if name in POLL_TOOLS or content is None:
                 self.last, self.repeats = None, 0
                 return result
-            if name in {"write_file", "edit_file"} and not error:
+            if name in {"write_file", "edit_file", "batch_edit_file"} and not error:
                 path = call["args"].get("file_path")
                 if isinstance(path, str):
                     self.saved.add(path)
-                    if not self.child and path.startswith("/workspace/script-evaluation/") and path.endswith(".md"):
-                        self.report_pending = True
-            if (not self.child and name == "execute"
-                    and "/skills/input-script-evaluation/scripts/render_report.py" in str(call["args"].get("command", ""))):
-                self.report_pending = True
-            if name == "publish_sandbox_files" and self.report_pending and not error:
-                record = {"tool_name": name, "result": getattr(message, "artifact", None) or payload}
-                files = file_artifacts_from_tool_trace({"role": "tool_callback", "content": [record]})
-                names = [str(item["metadata"]["file_name"]).lower() for item in files]
-                if any(name.endswith(".md") for name in names) and any(name.endswith(".pdf") for name in names):
-                    self.report_pending = False
+            if self.deliveries:
+                self.track_delivery(name, call["args"], message, payload, error)
             self.repeats = self.repeats + 1 if signature == self.last else 1
             self.last = signature
             # Interleaved reads used to reset detection of identical subtask writes.
@@ -341,70 +443,115 @@ class ExecutionGuard:
         return result
 
 
-def _retry_correction(response, guard, retried):
-    # Validate the complete batch before dispatch or budget hooks see any call.
-    for message in response.result:
-        if not isinstance(message, AIMessage):
-            continue
-        if message.invalid_tool_calls:
-            logger.warning("Invalid tool arguments: message_id=%s count=%d retried=%s",
-                           message.id, len(message.invalid_tool_calls), retried)
-            if retried:
-                raise AppError(ErrorCode.MODEL_PROVIDER_FAILED,
-                               "模型重试后工具参数仍无效，本批工具未执行，请重试", retryable=True)
-            return ("上次工具参数不是有效 JSON，整批未执行。请通过原生 tool_calls 重新提交完整调用，"
-                    "核对对象与数组的闭合、字段层级和字符串转义。工具成功前不得标记任务完成。")
-        for index, call in enumerate(message.tool_calls):
-            name = call.get("name")
-            if not isinstance(name, str) or not name.strip():
-                logger.warning("Missing tool name: message_id=%s index=%d retried=%s",
-                               message.id, index, retried)
-                if retried:
-                    raise AppError(ErrorCode.MODEL_PROVIDER_FAILED,
-                                   "模型重试后仍缺少工具名称，本批工具未执行，请重试", retryable=True)
-                return "上次工具名称为空，整批未执行。请通过原生 tool_calls 重新提交完整调用，填写工具名称、ID 和参数。"
-            # Use the same ID for persisted calls, tool results and rejections.
-            key = call.get("id")
-            if not isinstance(key, str) or not key.strip():
-                logger.warning("Missing tool ID: message_id=%s index=%d", message.id, index)
-                call["id"] = f"call_{uuid4().hex}"
-    if guard and guard.needs_retry(response):
-        if retried:
-            raise AppError(ErrorCode.MODEL_PROVIDER_FAILED, "模型工具指令格式异常，未能继续执行", retryable=True)
-        return "上次工具指令被当作正文，未执行。请通过原生 tool_calls 重新调用所需工具，禁止在正文输出 DSML。"
+class FormatErrors:
+    def __init__(self, settings=Settings):
+        self.limit = getattr(settings, "max_consecutive_format_errors", Settings.max_consecutive_format_errors)
+        self.total_limit = getattr(settings, "max_total_format_errors", Settings.max_total_format_errors)
+        self.consecutive = self.total = 0
+
+    def correction(self, response, guard):
+        for message in response.result:
+            if not isinstance(message, AIMessage):
+                continue
+            error = _format_error(message)
+            if not error:
+                continue
+            kind, failure, prompt = error
+            self.consecutive += 1
+            self.total += 1
+            stop = (self.consecutive > self.limit or self.total > self.total_limit
+                    or bool(guard and (guard.reason or guard.fraction() >= 1)))
+            logger.warning(
+                "Tool format error run_id=%s child=%s kind=%s consecutive=%d total=%d "
+                "stop=%s text_length=%d calls=%d invalid_calls=%d dsml_offset=%d",
+                guard.run_id if guard else None, bool(guard and guard.child), kind,
+                self.consecutive, self.total, stop, len(message.text), len(message.tool_calls),
+                len(message.invalid_tool_calls), dsml_offset(message.text),
+            )
+            if stop:
+                raise AppError(ErrorCode.MODEL_PROVIDER_FAILED, failure, retryable=True)
+            if kind == "dsml" and guard and guard.novel:
+                prompt += ("本次只提交一个原生工具调用。保留已验证的分块和草稿，"
+                           "按最近一次校验错误继续，已通过的简介无需改写。")
+            return prompt
+        self.consecutive = 0
+        return guard.retry_delivery(response) if guard else None
+
+
+def _format_error(message):
+    # Reject the entire batch, including any native calls mixed with leaked DSML.
+    if dsml_offset(message.text) >= 0:
+        return ("dsml", "模型工具指令格式异常，未能继续执行",
+                "上次工具指令被当作正文，整批未执行。请通过原生 tool_calls 重新调用所需工具，禁止在正文输出 DSML 或 XML 工具标签。")
+    if message.invalid_tool_calls:
+        return ("invalid_arguments", "模型工具参数仍无效，本批工具未执行，请重试",
+                "上次工具参数不是有效 JSON，整批未执行。请通过原生 tool_calls 重新提交完整调用，"
+                "核对对象与数组的闭合、字段层级和字符串转义。工具成功前不得标记任务完成。")
+    for index, call in enumerate(message.tool_calls):
+        name = call.get("name")
+        if name == "batch_edit_file":
+            return ("internal_tool", "模型调用了内部工具", "请仅使用 edit_file 提交编辑，系统会自动合并。")
+        if not isinstance(name, str) or not name.strip():
+            return ("missing_name", "模型缺少工具名称，本批工具未执行，请重试",
+                    "上次工具名称为空，整批未执行。请通过原生 tool_calls 重新提交完整调用，填写工具名称、ID 和参数。")
+        key = call.get("id")
+        if not isinstance(key, str) or not key.strip():
+            logger.warning("Missing tool ID: index=%d", index)
+            call["id"] = f"call_{uuid4().hex}"
     return None
 
 
 class ExecutionMiddleware(AgentMiddleware):
+    def __init__(self, *, bound_stream=False):
+        self.bound_stream = bound_stream
+
+    @staticmethod
+    def _prepare_edits(request):
+        # The internal tool is registered with ToolNode only. The provider keeps
+        # using edit_file and never needs to learn a second editing schema.
+        tools = getattr(request, "tools", None) or []
+        visible = [t for t in tools if getattr(t, "name", None) != "batch_edit_file"]
+        if len(visible) == len(tools):
+            return request, False
+        return request.override(tools=visible), True
+
     def wrap_model_call(self, request, handler):
         guard = current_guard.get()
         prepared = guard.prepare(request) if guard else request
-        retried = False
+        prepared, batch = self._prepare_edits(prepared)
+        base = prepared
+        errors = guard.format_errors if guard else FormatErrors()
         while True:
             check_cancelled()
             response = invoke_with_retry(handler, prepared)
             if guard:
                 response = guard.finish_model(response)
-            correction = _retry_correction(response, guard, retried)
+            correction = errors.correction(response, guard)
             if not correction:
+                if batch:
+                    from app.sandbox.batch_edit import merge_edits
+                    return merge_edits(response)
                 return response
-            prepared = retry_request(prepared, correction)
-            retried = True
+            prepared = retry_request(base, correction)
 
     async def awrap_model_call(self, request, handler):
         guard = current_guard.get()
         prepared = await asyncio.to_thread(guard.prepare, request) if guard else request
-        retried = False
+        prepared, batch = self._prepare_edits(prepared)
+        base = prepared
+        errors = guard.format_errors if guard else FormatErrors()
         while True:
             check_cancelled()
-            response = await ainvoke_with_retry(handler, prepared)
+            response = await ainvoke_with_retry(handler, prepared, bound_stream=self.bound_stream)
             if guard:
                 response = await asyncio.to_thread(guard.finish_model, response)
-            correction = _retry_correction(response, guard, retried)
+            correction = errors.correction(response, guard)
             if not correction:
+                if batch:
+                    from app.sandbox.batch_edit import merge_edits
+                    return merge_edits(response)
                 return response
-            prepared = retry_request(prepared, correction)
-            retried = True
+            prepared = retry_request(base, correction)
 
     def wrap_tool_call(self, request, handler):
         guard = current_guard.get()

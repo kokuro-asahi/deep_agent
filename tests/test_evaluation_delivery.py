@@ -1,6 +1,7 @@
 """Also runnable as a standalone offline sandbox smoke test."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -103,7 +104,12 @@ def smoke(tmp_path):
 
     character = module.create_tools(Context())[0](sample("character"))
     write_parts(tmp_path, sample("tv"))
-    tv = json.loads(subprocess.check_output([sys.executable, TV / "build_report.py", tmp_path]))
+    # AGS may omit image environment variables on individual commands.
+    env = os.environ.copy()
+    if Path("/opt/ms-playwright").is_dir():
+        env.pop("PLAYWRIGHT_BROWSERS_PATH", None)
+        env["XDG_CACHE_HOME"] = str(tmp_path / "empty-cache")
+    tv = json.loads(subprocess.check_output([sys.executable, TV / "build_report.py", tmp_path], env=env))
     for result, suffixes in [(character, [".pdf"]), (tv, [".pdf", ".md"])]:
         assert result["status"] == "succeeded"
         assert result["pages"] >= 4
@@ -114,6 +120,7 @@ def smoke(tmp_path):
         assert all(f.is_file() for f in files)
         assert "归途" in PdfReader(files[0]).pages[0].extract_text()
         if result is tv:
+            assert result["pages"] == 15
             assert "第一场见面" in files[1].read_text(encoding="utf-8")
             subprocess.check_output([sys.executable, TV / "analyze_tv_script.py", files[0]])
         print(files, result["pages"])
@@ -123,6 +130,7 @@ def test_delivery(tmp_path):
     import pytest
     pytest.importorskip("pypdf")
     pytest.importorskip("reportlab")
+    pytest.importorskip("playwright.sync_api")
     smoke(tmp_path)
 
 
@@ -146,3 +154,13 @@ def test_selected_packages():
             assert not target.endswith((".ttf", ".ttf.gz", ".otf", ".ttc"))
     tools = SkillToolRegistry(settings).tools_for(ids)
     assert {tool.__name__ for tool in tools} == {"submit_character_report"}
+
+def test_tv_layout_limits(tmp_path):
+    data = sample("tv")
+    data["overview_report"]["episodes"] *= 13
+    data["character_map"]["highlights"] *= 4
+    write_parts(tmp_path, data)
+    result = subprocess.run([sys.executable, TV / "build_report.py", tmp_path, "--check"],
+                            capture_output=True, text=True)
+    assert result.returncode
+    assert "episodes.json" in result.stderr and "character_map.json" in result.stderr

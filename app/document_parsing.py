@@ -95,6 +95,18 @@ def _outputs_visible(manager, scope, skill_files, files):
     return not result.exit_code and result.stdout.strip() == "True"
 
 
+def _short_inputs(manager, scope, skill_files, files):
+    script = EXTRACTOR.with_name("input_alias.py").read_text(encoding="utf-8")
+    command = shlex.join(["python3", "-c", script, json.dumps(files)])
+    with manager.operation(scope, skill_files) as sandbox:
+        result = manager.provider.run(sandbox, command, timeout=30)
+        index = result.stdout.strip()
+        if result.exit_code or not re.fullmatch(r"[0-9]{2,10}", index):
+            return None
+        manager.provider.flush(sandbox)
+    return "/workspace/inputs/" + index
+
+
 def _parse_one(settings, manager, scope, block, skill_files):
     kind = document_type(block)
     version = PARSER_VERSIONS[kind]
@@ -111,11 +123,33 @@ def _parse_one(settings, manager, scope, block, skill_files):
     owner = hashlib.sha256((scope["user_id"] + ":" + scope["thread_id"]).encode()).hexdigest()
     cache_prefix = "pdf-text-cache" if kind == "pdf" else "document-text-cache"
     cache_key = f"{cache_prefix}/{owner}/{sha}/{version}.json"
+
+    def persist(parsed, files):
+        directory = _short_inputs(manager, scope, skill_files, files)
+        if directory:
+            parsed["input_dir"] = directory
+            files.update({directory + "/" + PurePosixPath(path).name: meta for path, meta in files.items()})
+        for path, metadata in files.items():
+            key = mounted_object_key(settings, storage_key, path)
+            head = client.head_object(Bucket=bucket, Key=key)
+            if int(head["Content-Length"]) != metadata["size_bytes"]:
+                raise parse_error("文档提取结果持久化校验失败，请重试", True)
+            client.put_object_acl(Bucket=bucket, Key=key, ACL="private")
+        if not _outputs_visible(manager, scope, skill_files, files):
+            raise parse_error("文档提取结果暂时无法读取，请重试", True)
+        cache = dict(status="ready", files=files, parsed=parsed)
+        client.put_object(Bucket=bucket, Key=cache_key, Body=json.dumps(cache, ensure_ascii=False).encode(),
+                          ACL="private", ContentType="application/json")
+        return parsed
+
     cache = _load_cache(client, bucket, cache_key)
     if cache.get("status") == "ready":
         files = cache["files"]
         if _outputs_visible(manager, scope, skill_files, files):
-            return cache["parsed"]
+            parsed = cache["parsed"]
+            if not parsed.get("input_dir"):
+                return persist(parsed, files)
+            return parsed
 
     # Only trusted code, an owned path and limits cross the sandbox boundary.
     # Normal extraction returns metadata only, never body text to the API worker.
@@ -144,22 +178,11 @@ def _parse_one(settings, manager, scope, block, skill_files):
             raise parse_error(EXTRACTION_ERRORS.get(output.get("error"), "沙箱文档文字提取失败，请检查文件后重试"))
         files = {root + "/" + name: output["files"][name] for name in output_names}
         manager.provider.flush(sandbox)
-    for path, metadata in files.items():
-        key = mounted_object_key(settings, storage_key, path)
-        head = client.head_object(Bucket=bucket, Key=key)
-        if int(head["Content-Length"]) != metadata["size_bytes"]:
-            raise parse_error("文档提取结果持久化校验失败，请重试", True)
-        client.put_object_acl(Bucket=bucket, Key=key, ACL="private")
-    if not _outputs_visible(manager, scope, skill_files, files):
-        raise parse_error("文档提取结果暂时无法读取，请重试", True)
     parsed = dict(status="ready", parser=version, format=kind,
                   markdown_paths=[root + "/document.md"], json_paths=[root + "/" + output_names[1]], resource_dir=root)
     parsed.update({key: output[key] for key in (
         "total_pages", "success_pages", "failed_pages", "failed_page_count", "line_count", "sheet_count", "cell_count", "warnings") if key in output})
-    cache = dict(status="ready", files=files, parsed=parsed)
-    client.put_object(Bucket=bucket, Key=cache_key, Body=json.dumps(cache, ensure_ascii=False).encode(),
-                      ACL="private", ContentType="application/json")
-    return parsed
+    return persist(parsed, files)
 
 
 def parse_document_attachments(settings, manager, scope, content, skill_files=()):

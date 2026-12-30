@@ -156,3 +156,18 @@ def test_history_without_tools_is_backwards_compatible():
     conversation = ConversationMessage(message_id="conversation_001", run_id="run-1", sequence=1)
     assert conversation.model_dump()["tool_messages"] == []
 
+
+
+def test_active_history_leaves_concurrent_completion_for_sse(monkeypatch, history_client):
+    monkeypatch.setattr(run_event_store, "latest_run", lambda *args: {"run_id": "r1", "status": "running"})
+    monkeypatch.setattr(business_store, "paged_conversations", lambda *args: ([], 0))
+    prefix = [{"sequence": 1, "event": "message.delta", "data": {"text": "前文"}}]
+
+    def read(user, run, after, limit):
+        assert (user, run, after) == ("alice", "r1", 0)
+        return prefix + [{"sequence": 2, "event": "run.completed", "data": {}}]
+
+    monkeypatch.setattr(run_event_store, "read", read)
+    response = history_client.get("/_ui/v1/threads/chat/messages", params={"user_id": "alice"})
+    assert response.status_code == 200
+    assert response.json()["active_run_events"] == prefix
