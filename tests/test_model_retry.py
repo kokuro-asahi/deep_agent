@@ -16,6 +16,78 @@ from app.run_cancellation import cancellation_scope
 from app.run_timing import GraphTimings
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_model_http_timing_starts_at_dispatch_and_updates_same_event(monkeypatch, retry):
+    from datetime import datetime, timezone
+
+    from app.business_store import business_store
+    from app.config import Settings
+    from app.model_retry import current_attempt
+    from app.observability import run_context
+    from app.runtime import AgentRuntime
+
+    starts, finishes = [], []
+
+    def start(*args):
+        starts.append(args)
+        return len(starts)
+
+    monkeypatch.setattr("app.model_retry.DEFAULT_DELAY", 0)
+    monkeypatch.setattr(business_store, "start_model_call", start)
+    monkeypatch.setattr(business_store, "finish_model_call", lambda *args: finishes.append(args))
+    monkeypatch.setattr("app.models.model_connection", lambda *args: {
+        "model": "m", "base_url": "https://gateway.invalid/v1", "api_key": "test",
+    })
+    timings = GraphTimings(task_id="child")
+    model = AgentRuntime(Settings()).create_model()
+
+    async def respond(client, request):
+        number = current_attempt.get().retries + 1
+        async with asyncio.timeout(2):
+            while len(starts) < number:
+                await asyncio.sleep(0.005)
+        assert len(finishes) < number
+        if retry and number == 1:
+            raise httpx.ReadTimeout("model timed out", request=request)
+        return httpx.Response(200, request=request, json={
+            "id": "test", "model": "m", "object": "chat.completion", "created": 1,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}],
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "_send_single_request", respond)
+
+    async def handle(request):
+        attempt = current_attempt.get()
+        before = attempt.timer.when()
+        await asyncio.sleep(0.02)
+        ready = datetime.now(timezone.utc)
+        await model.ainvoke("hello", {"callbacks": [timings]})
+        assert attempt.timer.when() > before
+        assert starts[-1][4] >= ready
+        return ModelResponse(result=[])
+
+    async def run():
+        with run_context(run_id="run-test", user_id="user", thread_id="thread"):
+            await ExecutionMiddleware(bound_stream=True).awrap_model_call(None, handle)
+            await timings.save("completed")
+
+    asyncio.run(run())
+    assert len(starts) == len(finishes) == (2 if retry else 1)
+    finishes.sort()
+    if retry:
+        assert finishes[0][:2] == (1, "failed")
+        assert starts[1][5]["retry_of"] == starts[0][5]["model_call_id"]
+    _, run_id, user, thread, timestamp, details = starts[-1]
+    assert (run_id, user, thread) == ("run-test", "user", "thread")
+    assert details["task_id"] == "child" and details["started_at"] == timestamp.isoformat()
+    event_id, status, elapsed, updated, output = finishes[-1]
+    assert (event_id, status) == (len(starts), "completed")
+    assert output["retry_count"] == int(retry)
+    assert updated == {**details, "ended_at": updated["ended_at"]}
+    assert elapsed >= 0 and not timings.rows
+
+
 def failure(message="生成失败，请稍后重试", status=None, headers=None):
     request = httpx.Request("POST", "https://gateway.invalid")
     if status:

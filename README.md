@@ -776,8 +776,12 @@ tool calls, retry attempts, durations, summaries, and error payloads.
 ### 按运行查看耗时
 
 用 `run_id` 关联整轮记录。后端计时事件把毫秒耗时写入 `agent_event_logs.duration_ms`，把 UTC 开始和结束时间写入
-`input_summary.started_at` 和 `input_summary.ended_at`。`created_at` 是写入日志的时间，
-模型、工具和计划事件在本段执行退出时批量写入。新计时字段只记录时间、状态和关联标识。
+`input_summary.started_at` 和 `input_summary.ended_at`。
+当 `model.call` 的 `input_summary.timing_source` 为 `http_request` 时，`created_at` 和
+`started_at` 都取应用将请求交给 HTTP 传输层前的时间，包含后续等待连接的耗时。
+每次请求（包括重试）开始时异步插入一行 `running`，结束时更新同一行的状态、耗时和结束时间。
+按 `run_id`、`event_name = 'model.call'` 和 `created_at` 可查请求时间。其他事件的
+`created_at` 为写入时间，工具和计划事件在本段执行退出时批量写入。
 
 | 要看的时间 | PostgreSQL 位置与口径 |
 | --- | --- |

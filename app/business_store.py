@@ -464,17 +464,37 @@ class BusinessStore:
             )
             conn.commit()
 
+    def start_model_call(self, request_id, run_id, user_id, thread_id, started_at, details):
+        with self.connection() as conn:
+            row = conn.execute("""
+                INSERT INTO agent_event_logs (
+                    request_id, run_id, user_id, thread_id, event_type, event_name,
+                    status, created_at, input_summary
+                ) VALUES (%s, %s, %s, %s, 'model', 'model.call', 'running', %s, %s)
+                RETURNING id
+            """, (request_id, run_id, user_id, thread_id, started_at, Jsonb(details))).fetchone()
+            return row["id"]
+
+    def finish_model_call(self, event_id, status, duration_ms, details, output):
+        with self.connection() as conn:
+            conn.execute("""
+                UPDATE agent_event_logs
+                SET status = %s, duration_ms = %s, input_summary = %s, output_summary = %s
+                WHERE id = %s AND event_name = 'model.call'
+            """, (status, duration_ms, Jsonb(details), Jsonb(output), event_id))
+
     def record_run_timings(self, request_id, run_id, user_id, thread_id, rows):
         with self.connection() as conn:
             with conn.cursor() as cursor:
                 cursor.executemany("""
                     INSERT INTO agent_event_logs (
                         request_id, run_id, user_id, thread_id, event_type, event_name,
-                        status, duration_ms, input_summary, output_summary
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        status, duration_ms, input_summary, output_summary, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, now()))
                 """, [
                     (request_id, run_id, user_id, thread_id, event_type, event_name,
-                     status, elapsed, Jsonb(details), Jsonb(output) if output else None)
+                     status, elapsed, Jsonb(details), Jsonb(output) if output else None,
+                     details.get("started_at") if event_name == "model.call" and details.get("timing_source") == "http_request" else None)
                     for event_type, event_name, status, elapsed, details, output in rows
                 ])
             conn.commit()

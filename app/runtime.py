@@ -309,12 +309,13 @@ class AgentRuntime:
 
     def create_model(self, *, temperature: float = 0.2, model_id: str | None = None, model_spec: ModelConnectionSpec | None = None, thinking_options: ThinkingOptions | None = None) -> Any:
         from langchain_openai import ChatOpenAI
+        from app.model_retry import async_model_request_started, model_request_started
         from app.models import model_connection, spec_connection
 
         options = {"temperature": temperature}
         if thinking_options is not None:
             options.update(thinking_options.model_kwargs())
-        return ChatOpenAI(
+        model = ChatOpenAI(
             **(spec_connection(model_spec, self.settings) if model_spec is not None
                else model_connection(model_id, self.settings)),
             **options,
@@ -322,6 +323,13 @@ class AgentRuntime:
             max_retries=0,
             timeout=60,
         )
+        # LangChain can share the same HTTPX client across models and runs.
+        for attr, hook in (("root_client", model_request_started),
+                           ("root_async_client", async_model_request_started)):
+            client = getattr(getattr(model, attr, None), "_client", None)
+            if client is not None and hook not in client.event_hooks["request"]:
+                client.event_hooks["request"].append(hook)
+        return model
 
     def build_database_uri(self) -> str:
         user = quote_plus(self.settings.pg_user)

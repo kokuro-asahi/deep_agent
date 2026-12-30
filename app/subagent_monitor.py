@@ -30,11 +30,16 @@ class SubagentMonitor(AsyncCallbackHandler):
     async def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
         self.model_run = run_id
         attempt = current_attempt.get()
+        if attempt:
+            attempt.on_monitor_start = self._request_started
         if attempt and attempt.previous_id:
             self.state["retries"] += 1
         self.state.update(phase="waiting", model_calls=self.state["model_calls"] + 1,
                           model_started_at_ms=now_ms(), model_ended_at_ms=None,
                           first_chunk_at_ms=None, last_chunk_at_ms=None, chunks=0)
+
+    def _request_started(self):
+        self.state["model_started_at_ms"] = now_ms()
 
     async def on_llm_new_token(self, token, *, run_id, chunk=None, **kwargs):
         if run_id != self.model_run:

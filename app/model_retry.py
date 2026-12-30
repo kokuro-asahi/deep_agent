@@ -5,6 +5,7 @@ import math
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 
@@ -18,7 +19,7 @@ logger = logging.getLogger(__name__)
 MAX_RETRIES = 3
 DEFAULT_DELAY = 2.0
 MAX_DELAY = 60.0
-FIRST_TOKEN_TIMEOUT = 301.0
+FIRST_TOKEN_TIMEOUT = 500.0
 STREAM_IDLE_TIMEOUT = 60.0
 MODEL_CALL_TIMEOUT = 600.0
 
@@ -93,6 +94,13 @@ class Attempt:
     retries: int = 0
     timer: asyncio.Timeout | None = None
     deadline: float = 0.0
+    on_dispatch: Callable[[], None] | None = None
+    on_monitor_start: Callable[[], None] | None = None
+
+    def start_stream_timer(self):
+        start = asyncio.get_running_loop().time()
+        self.deadline = start + MODEL_CALL_TIMEOUT
+        self.timer.reschedule(min(self.deadline, start + FIRST_TOKEN_TIMEOUT))
 
     def mark_output(self):
         self.emitted = True
@@ -101,6 +109,23 @@ class Attempt:
 
 
 current_attempt = ContextVar("model_attempt", default=None)
+
+
+def model_request_started(request: httpx.Request):
+    # HTTPX runs this hook immediately before handing the request to the transport.
+    attempt = current_attempt.get()
+    if attempt is None or request.method != "POST":
+        return
+    if attempt.timer is not None:
+        attempt.start_stream_timer()
+    if attempt.on_monitor_start:
+        attempt.on_monitor_start()
+    if attempt.on_dispatch:
+        attempt.on_dispatch()
+
+
+async def async_model_request_started(request: httpx.Request):
+    model_request_started(request)
 
 
 @contextmanager
@@ -129,6 +154,8 @@ def prepare_retry(attempt, exc):
         raise exc
     attempt.retries += 1
     attempt.previous_id = attempt.call_id
+    attempt.on_dispatch = None
+    attempt.on_monitor_start = None
     attempt.wait_ms = round(delay * 1000)
     return delay
 
@@ -146,12 +173,12 @@ def invoke_with_retry(handler, request):
 
 async def _bounded_call(handler, request, attempt):
     # HTTP keepalives can prevent a socket read timeout without advancing the model.
-    start = asyncio.get_running_loop().time()
-    attempt.deadline = start + MODEL_CALL_TIMEOUT
-    timer = asyncio.timeout_at(min(attempt.deadline, start + FIRST_TOKEN_TIMEOUT))
+    timer = asyncio.timeout(None)
     try:
         async with timer:
             attempt.timer = timer
+            # Also bound handlers that stall before they reach the HTTP client.
+            attempt.start_stream_timer()
             return await handler(request)
     except TimeoutError as exc:
         if not timer.expired():

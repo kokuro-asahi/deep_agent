@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from threading import Lock
@@ -15,6 +16,32 @@ from app.credential_redaction import redact_credentials
 from app.observability import (
     current_request_id, logger, run_id_var, thread_id_var, user_id_var,
 )
+
+# Sync and async HTTP hooks must both return without waiting for a DB connection.
+_model_writes = ThreadPoolExecutor(max_workers=4, thread_name_prefix="model-timing")
+
+
+def _start_model_event(context, started_at, details):
+    from app.business_store import business_store
+
+    try:
+        return business_store.start_model_call(*context, started_at, details)
+    except Exception:
+        logger.warning("Could not start model timing for %s", context[1], exc_info=True)
+        return None
+
+
+def _finish_model_event(start, context, row):
+    from app.business_store import business_store
+
+    try:
+        event_id = start.result()
+        if event_id is None:
+            business_store.record_run_timings(*context, [row])
+        else:
+            business_store.finish_model_call(event_id, *row[2:])
+    except Exception:
+        logger.warning("Could not finish model timing for %s", context[1], exc_info=True)
 
 
 class Timing:
@@ -111,6 +138,8 @@ class GraphTimings(BaseCallbackHandler):
     def __init__(self, task_id=None):
         self.task_id = task_id
         self.models = {}
+        self.model_starts = {}
+        self.model_finishes = []
         self.tools = {}
         self.rows = []
         self.lock = Lock()
@@ -121,10 +150,25 @@ class GraphTimings(BaseCallbackHandler):
             output = {"retry_count": 0, "retry_wait_ms": 0}
             if attempt := current_attempt.get():
                 attempt.call_id = str(run_id)
+                attempt.on_dispatch = lambda: self._model_dispatched(run_id)
                 if attempt.previous_id:
                     info["retry_of"] = attempt.previous_id
                     output.update(retry_count=attempt.retries, retry_wait_ms=attempt.wait_ms)
             self.models[run_id] = (Timing(), info, output)
+
+    def _model_dispatched(self, run_id):
+        with self.lock:
+            if run_id not in self.models or str(run_id) in self.model_starts:
+                return
+            _, info, output = self.models[run_id]
+            clock = Timing()
+            info["timing_source"] = "http_request"
+            self.models[run_id] = (clock, info, output)
+            if run_id_var.get():
+                context = (current_request_id(), run_id_var.get(), user_id_var.get(), thread_id_var.get())
+                details = {**self._identifiers(), **info, "started_at": clock.started_at.isoformat()}
+                start = _model_writes.submit(_start_model_event, context, clock.started_at, details)
+                self.model_starts[str(run_id)] = (start, context)
 
     def on_llm_new_token(self, token, *, run_id, chunk=None, **kwargs):
         message = getattr(chunk, "message", None)
@@ -198,11 +242,17 @@ class GraphTimings(BaseCallbackHandler):
             if entry := pending.pop(run_id, None):
                 self._append(entry, event_type, event_name, status)
 
+    def _identifiers(self):
+        return {"agent": "main"} if self.task_id is None else {"agent": "subagent", "task_id": self.task_id}
+
     def _append(self, entry, event_type, event_name, status):
         clock, info, output = entry
-        identifiers = {"agent": "main"} if self.task_id is None else {"agent": "subagent", "task_id": self.task_id}
-        self.rows.append(clock.record(event_type, event_name, status, input_summary={**identifiers, **info},
-                                      output_summary=output or None))
+        row = clock.record(event_type, event_name, status, input_summary={**self._identifiers(), **info},
+                           output_summary=output or None)
+        if event_type == "model" and (pending := self.model_starts.pop(info["model_call_id"], None)):
+            self.model_finishes.append(_model_writes.submit(_finish_model_event, *pending, row))
+        else:
+            self.rows.append(row)
 
     async def save(self, status):
         with self.lock:
@@ -214,4 +264,7 @@ class GraphTimings(BaseCallbackHandler):
                     self._append(entry, event_type, name, "interrupted" if status == "completed" else status)
                 pending.clear()
             rows, self.rows = self.rows, []
+            finishes, self.model_finishes = self.model_finishes, []
+        if finishes:
+            await asyncio.gather(*(asyncio.wrap_future(job) for job in finishes))
         await save_timings(rows)
