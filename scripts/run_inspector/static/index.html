@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent 诊断台</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 32 32" width="31" height="31" fill="none">
+          <rect width="32" height="32" rx="9" fill="#126757" />
+          <path
+            d="M6 17h5l3-9 4 16 3-10 2 3h3"
+            stroke="white"
+            stroke-width="2.25"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+          /></svg
+        >Agent 诊断台
+      </div>
+      <div class="header-right">
+        <span id="source"></span><button id="demo">示例运行</button
+        ><button class="primary" id="connect"><i data-icon="db"></i>数据库连接</button>
+      </div>
+    </header>
+    <div class="layout">
+      <aside>
+        <div class="space">
+          <h2>运行记录</h2>
+          <button class="icon" id="reload" aria-label="刷新运行列表" title="刷新运行列表">
+            <i data-icon="refresh"></i>
+          </button>
+        </div>
+        <form id="searchForm">
+          <label class="search"
+            ><i data-icon="search"></i
+            ><input type="search" id="search" placeholder="搜索运行、用户或会话 ID" aria-label="搜索运行记录"
+          /></label>
+        </form>
+        <select id="status" aria-label="运行状态">
+          <option value="">全部状态</option>
+          <option value="running">运行中</option>
+          <option value="completed">已完成</option>
+          <option value="failed">失败</option>
+          <option value="cancelling">取消中</option>
+          <option value="cancelled">已取消</option>
+        </select>
+        <div id="runs"></div>
+        <div id="pager"></div>
+        <div class="foot"><i data-icon="lock"></i> PostgreSQL · 只读查询</div>
+      </aside>
+      <main>
+        <div id="notice" role="status" hidden></div>
+        <div id="mainHead"></div>
+        <div id="metrics"></div>
+        <nav id="tabs" aria-label="诊断视图"></nav>
+        <section id="view"></section>
+      </main>
+    </div>
+    <dialog id="settings">
+      <form id="connection" autocomplete="off">
+        <div class="space">
+          <h2>连接 PostgreSQL</h2>
+          <button class="icon" data-close type="button" aria-label="关闭"><i data-icon="x"></i></button>
+        </div>
+        <p class="muted">连接由本机发起，仅执行只读诊断查询。建议使用只读账号。</p>
+        <div class="seg" id="modes">
+          <button type="button" data-mode="env">本地 .env</button
+          ><button type="button" data-mode="manual">手动填写</button>
+        </div>
+        <div id="envInfo"></div>
+        <fieldset id="fields">
+          <label>主机地址<input name="host" required placeholder="数据库域名或 IP" /></label>
+          <label>端口<input type="number" name="port" value="5432" min="1" max="65535" required /></label>
+          <label>数据库名<input name="database" required /></label>
+          <label
+            >SSL 模式<select name="sslmode">
+              <option>prefer</option>
+              <option>require</option>
+              <option>verify-ca</option>
+              <option>verify-full</option>
+              <option>disable</option>
+            </select></label
+          >
+          <label class="wide">用户名<input name="user" required /></label>
+          <label class="wide"
+            >密码<input type="password" name="password" autocomplete="new-password" placeholder="输入密码"
+          /></label>
+          <label class="wide check"
+            ><input type="checkbox" id="save" />连接成功后保存并覆盖诊断台专用 .env</label
+          >
+          <small class="wide"
+            >凭据以明文保存在
+            scripts/run_inspector/.env，仅当前系统用户可读写。未勾选时只在当前页面使用。</small
+          >
+        </fieldset>
+        <div id="connError" role="alert" hidden></div>
+        <div class="actions">
+          <button data-close type="button">取消</button
+          ><button id="submit" class="primary" type="submit">连接并查询</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="details">
+      <div class="space">
+        <h2 id="detailTitle"></h2>
+        <button data-close class="icon" aria-label="关闭详情"><i data-icon="x"></i></button>
+      </div>
+      <div id="content"></div>
+    </dialog>
+  </body>
+</html>

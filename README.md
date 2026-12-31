@@ -102,6 +102,10 @@ RunGuard 连接，估算数据库容量时还需预留启动、管理及其他�
 同一部署的各进程应使用相同的 `SUBAGENT_CONCURRENCY`。变更调度锁版本时先排空运行中任务，
 再统一重启所有进程，避免旧版调度器与新版同时领取任务。
 
+## 本地 Agent 诊断台
+
+在项目根目录运行 `python scripts/run_inspector`，打开 [本地诊断台](http://127.0.0.1:8096/)。支持手动连接 PostgreSQL 或使用本地 `.env`，按运行查看时间线、子任务并发、重复命令、性能和重试。独立只读运行，详见[使用说明](scripts/run_inspector/README.md)。
+
 ## React frontend
 
 前端源码位于 `frontend/`，使用 React 和 Vite，保留原有登录、账户管理、角色和技能配置、
