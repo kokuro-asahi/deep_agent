@@ -10,6 +10,18 @@ python scripts/run_inspector
 
 ## 在服务器上后台运行
 
+在仓库根目录执行一条命令即可后台启动，已进入 `scripts/run_inspector` 时直接执行 `./start.sh`。
+
+```bash
+./scripts/run_inspector/start.sh
+```
+
+脚本自动查找诊断台目录或仓库根目录的 `.venv_inspector`，也可复用已激活的虚拟环境、项目 `.venv` 或系统 Python。需要 Bash 和 curl。默认监听 `0.0.0.0:8096`，如需换端口可用 `INSPECTOR_PORT=8097 ./start.sh`。脚本检查服务就绪后显示进程号，重复执行不会重复启动。日志追加到 `scripts/run_inspector/inspector.log`。
+
+首次启动按提示设置登录密码，脚本会将其明文保存在当前用户的 `~/.config/deep_agent/inspector.password`（权限 600），下次自动读取。若已设置环境变量 `INSPECTOR_PASSWORD`，则优先使用该值且不写入文件。访问 `http://服务器IPv4地址:8096/`，用户名为 `inspector`。HTTP 不加密，请仅在可信内网或 VPN 中使用。
+
+### 手动启动
+
 如果当前目录已是 `scripts/run_inspector`，激活虚拟环境后直接运行 `python .`。在这个目录再次指定 `scripts/run_inspector` 会导致路径重复，Python 以状态码 2 退出。
 
 需要通过服务器 IPv4 地址访问时，在可信内网或 VPN 中使用以下 Bash 命令。先输入独立的诊断台登录密码，避免复用数据库密码。
