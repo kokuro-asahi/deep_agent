@@ -1,6 +1,10 @@
 import json
+import os
 import re
+import subprocess
+import sys
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -39,6 +43,48 @@ def test_config_private_and_local_only(client):
     assert client.get("/static/.env").status_code == 404
     res = client.post("/api/runs", json={"db": {"password": "do-not-echo", "port": -1}})
     assert res.status_code == 422 and "do-not-echo" not in res.text
+
+
+def test_remote_access_requires_login_and_same_origin(client, monkeypatch):
+    monkeypatch.setattr(
+        server.app, "state", SimpleNamespace(remote_password="test-password")
+    )
+    client.base_url = "http://192.0.2.14:8096"
+    credentials = ("inspector", "test-password")
+    for path in ("/", "/static/app.js", "/api/config", "http://localhost:8096/"):
+        response = client.get(path)
+        assert response.status_code == 401
+        assert response.headers["www-authenticate"].startswith("Basic ")
+        assert client.get(path, auth=("inspector", "wrong")).status_code == 401
+        assert client.get(path, auth=credentials).status_code == 200
+    for headers in (
+        {"origin": "http://192.0.2.15:8096"},
+        {"host": "outside.invalid"},
+        {"x-inspector": "0"},
+    ):
+        assert (
+            client.get("/api/config", auth=credentials, headers=headers).status_code
+            == 403
+        )
+    response = client.get(
+        "/api/config", auth=credentials, headers={"origin": "http://192.0.2.14:8096"}
+    )
+    assert response.status_code == 200
+    assert "test-password" not in response.text
+
+
+def test_remote_start_requires_password():
+    result = subprocess.run(
+        [sys.executable, ".", "--host", "0.0.0.0", "--port", "0"],
+        check=False,
+        cwd=server.HERE,
+        env={**os.environ, "INSPECTOR_PASSWORD": ""},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2
+    assert "INSPECTOR_PASSWORD" in result.stderr
 
 
 def test_env_roundtrip_and_opt_in(client, monkeypatch):

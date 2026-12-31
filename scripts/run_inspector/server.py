@@ -1,10 +1,13 @@
-"""Local, read-only run inspector. Deliberately independent of app.main and its startup hooks."""
+"""Read-only run inspector, independent of app.main and its startup hooks."""
 
+import base64
 import os
 import re
+import secrets
 import tempfile
 from contextlib import contextmanager
 from functools import lru_cache
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Literal
 
@@ -111,7 +114,7 @@ def environment():
         )
     except ValidationError:
         raise HTTPException(
-            422, "本地 .env 缺少有效的 PG_* 配置，请切换到手动连接。"
+            422, "服务端 .env 缺少有效的 PG_* 配置，请切换到手动连接。"
         ) from None
 
 
@@ -283,21 +286,52 @@ def stream_events(conn, run_id, after):
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.state.remote_password = None
+
+
+def allowed_host(host, remote):
+    match = re.fullmatch(r"(localhost|[0-9.]+)(?::[0-9]{1,5})?", host)
+    if not match:
+        return False
+    address = match.group(1)
+    if address in ("localhost", "127.0.0.1"):
+        return True
+    if remote:
+        try:
+            IPv4Address(address)
+            return True
+        except ValueError:
+            return False
+    return False
 
 
 @app.middleware("http")
-async def local_only(request: Request, call_next):
+async def check_access(request: Request, call_next):
     host = request.headers.get("host", "")
     origin = request.headers.get("origin")
+    password = app.state.remote_password
     if (
-        not re.fullmatch(r"(?:localhost|127\.0\.0\.1)(?::\d{1,5})?", host)
+        not allowed_host(host, bool(password))
         or (origin and origin != "http://" + host)
         or (
             request.url.path.startswith("/api/")
             and request.headers.get("x-inspector") != "1"
         )
     ):
-        return JSONResponse({"detail": "只允许本机页面访问。"}, status_code=403)
+        return JSONResponse({"detail": "不允许该来源访问。"}, status_code=403)
+    if password:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        expected = base64.b64encode(f"inspector:{password}".encode())
+        if scheme.lower() != "basic" or not secrets.compare_digest(
+            token.encode(), expected
+        ):
+            return JSONResponse(
+                {"detail": "请使用诊断台账号登录。"},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": 'Basic realm="Inspector", charset="UTF-8"'
+                },
+            )
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Security-Policy"] = (

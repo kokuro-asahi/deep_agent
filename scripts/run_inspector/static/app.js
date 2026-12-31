@@ -148,7 +148,7 @@ async function api(path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!res.ok)
-    throw new Error((await res.json().catch(() => ({}))).detail || '查询失败，请检查本机诊断服务。');
+    throw new Error((await res.json().catch(() => ({}))).detail || '查询失败，请检查诊断服务。');
   return res.json();
 }
 function setMode(next) {
@@ -171,7 +171,7 @@ async function settings() {
         pretty(
           cfg.user + ' @ ' + cfg.host + ':' + cfg.port + ' / ' + cfg.database + '\nSSL · ' + cfg.sslmode,
         ) +
-        '<small>密码只由本机服务读取，不返回浏览器。</small>'
+        '<small>配置文件中的密码只由诊断服务读取，不返回浏览器。</small>'
       : empty('没有找到有效的 .env 配置。');
     const source = db || cfg || {};
     for (const key of ['host', 'port', 'database', 'user', 'sslmode']) {

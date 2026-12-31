@@ -6,11 +6,29 @@
 python scripts/run_inspector
 ```
 
-访问 [本地诊断台](http://127.0.0.1:8096/)。可用 `--port 8097` 改端口。服务仅监听本机，无需启动业务 API、模型和前端构建流程。独立使用只需安装 `fastapi`、`uvicorn`、`psycopg[binary]`、`pydantic>=2` 和 `python-dotenv`，具体版本见根目录 requirements.txt。
+访问 [本地诊断台](http://127.0.0.1:8096/)。可用 `--port 8097` 改端口。服务默认仅监听本机，无需启动业务 API、模型和前端构建流程。独立使用只需安装 `fastapi`、`uvicorn`、`psycopg[binary]`、`pydantic>=2` 和 `python-dotenv`，具体版本见根目录 requirements.txt。
+
+## 在服务器上后台运行
+
+如果当前目录已是 `scripts/run_inspector`，激活虚拟环境后直接运行 `python .`。在这个目录再次指定 `scripts/run_inspector` 会导致路径重复，Python 以状态码 2 退出。
+
+需要通过服务器 IPv4 地址访问时，在可信内网或 VPN 中使用以下 Bash 命令。先输入独立的诊断台登录密码，避免复用数据库密码。
+
+```bash
+read -rsp '设置诊断台访问密码: ' INSPECTOR_PASSWORD && echo
+export INSPECTOR_PASSWORD
+nohup python . --host 0.0.0.0 --port 8096 > inspector.log 2>&1 < /dev/null &
+unset INSPECTOR_PASSWORD
+tail -n 30 inspector.log
+```
+
+用浏览器打开 `http://服务器IPv4地址:8096/`，用户名为 `inspector`，密码为上面输入的值。每次重新启动远程模式前都要设置密码。所有登录者均可查询日志和修改诊断台的数据库连接。HTTP Basic 不加密传输，请将端口限制在可信网络，跨公网访问请使用默认本机模式和 SSH 隧道。
+
+在服务器执行 `curl -i http://127.0.0.1:8096/`，远程模式下未登录时应返回 401。用 `curl -u inspector -o /dev/null -sS -w '%{http_code}\n' http://127.0.0.1:8096/` 输入密码后应返回 200。首页只支持 GET，请勿用 `curl -I` 检查。若进程退出，请查看 `inspector.log` 的最后几行。
 
 ## 连接和查询
 
-1. 首次打开显示合成示例。点击右上角「数据库连接」，选择「本地 .env」或「手动填写」。应用从运行诊断台的机器访问 PostgreSQL，推荐使用专用只读账号。远程连接应按服务器要求配置 SSL 和证书。
+1. 首次打开显示合成示例。点击右上角「数据库连接」，选择「服务端 .env」或「手动填写」。应用从运行诊断台的机器访问 PostgreSQL，推荐使用专用只读账号。远程连接应按服务器要求配置 SSL 和证书。
 2. 专用文件为 `scripts/run_inspector/.env`，配置项见 [.env.example](.env.example)。文件不存在时使用项目根目录的 `.env`，缺失字段从进程同名变量读取。只支持 `PG_HOST`、`PG_PORT`、`PG_USER`、`PG_PASSWORD`、`PG_DATABASE` 和 `PG_SSLMODE`，不读取 DATABASE_URL。
 3. 手动填写后默认仅在当前页面内存中使用。勾选保存会在成功查询列表后覆盖专用文件，设置仅当前系统用户可读写。密码以明文存储，Git 已忽略该文件。项目根配置保持不变。页面刷新后重新选择连接。
 4. 连接后默认加载最近一条记录。搜索框输入运行 ID、用户 ID 或会话 ID，按回车查询。选中运行后可刷新详情，未结束运行可启用每 10 秒刷新。左侧刷新按钮单独更新列表。
