@@ -17,7 +17,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "LOCAL_ENV", tmp_path / ".env")
     monkeypatch.setattr(server, "ROOT_ENV", tmp_path / "project.env")
     server.ROOT_ENV.write_text(
-        "PG_DATABASE=old\nPG_USER=reader\nPG_PASSWORD=original-secret\n"
+        "PG_HOST=127.0.0.1\nPG_DATABASE=old\nPG_USER=reader\nPG_PASSWORD=original-secret\n"
     )
     return TestClient(
         server.app, base_url="http://127.0.0.1:8096", headers={"x-inspector": "1"}
@@ -115,6 +115,7 @@ def test_server_managed_environments(client, monkeypatch):
     assert seen == ["test", "dev", "local"]
     for endpoint, params in [
         ("runs", {}),
+        ("stats", {"start": "2026-12-01", "end": "2026-12-31"}),
         ("inspect", {"run_id": "a"}),
         ("events", {"run_id": "a"}),
         ("call", {"run_id": "a", "call_id": "t"}),
@@ -185,6 +186,8 @@ def test_sql_queries_and_example():
     assert "NULL::bigint[] AS selected" in server.script("repeat")
     data = json.loads((server.HERE / "static" / "sample.json").read_text())
     assert not data["warnings"]
+    assert data["run"]["session_title"] == "短剧大纲评估"
+    assert "人物动机" in data["run"]["user_input"]
     assert all(data[k] for k in server.FILES)
     assert len(data["repeat"]) == 3
     assert max(r["连续相同次数"] or 0 for r in data["tools"]) == 3
@@ -227,3 +230,43 @@ def test_session_is_readonly(client, monkeypatch):
         == 200
     )
     assert all(s[1][0] == ("abc", "cid") for s in statements[-2:])
+
+
+def test_stats_validation_and_query(client, monkeypatch):
+    params = {"start": "2026-12-01", "end": "2026-12-31", "user_id": " demo "}
+    for bad in [{"period": "year"}, {"end": "2026-11-30"}, {"start": "2026-11-31"}]:
+        assert client.post("/api/stats", json=params | bad).status_code == 422
+
+    class Conn:
+        def execute(self, sql, args):
+            assert args[0] == period
+            assert args[-2:] == ("demo", "demo")
+            assert "demo" not in sql
+            return self
+
+        def fetchall(self):
+            return [{"period": "2026-12-01", "success": 2, "failed": 1}]
+
+    monkeypatch.setattr(server, "connection", lambda db: nullcontext(Conn()))
+    for period in ("day", "week", "month"):
+        result = client.post("/api/stats", json=params | {"period": period})
+        assert result.json()["rows"] == Conn().fetchall()
+
+
+def test_prompt_lookup_is_optional(client, monkeypatch):
+    class Conn:
+        def transaction(self):
+            return nullcontext()
+
+        def execute(self, sql, args):
+            if "agent_messages" in sql:
+                raise server.psycopg.errors.InsufficientPrivilege()
+            return self
+
+        def fetchall(self):
+            return [{"run_id": "run"}]
+
+    monkeypatch.setattr(server, "connection", lambda db: nullcontext(Conn()))
+    result = client.post("/api/runs", json={}).json()
+    assert result["runs"] == [{"run_id": "run"}]
+    assert "权限" in result["warnings"][0]
