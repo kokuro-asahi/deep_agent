@@ -3,7 +3,7 @@ import os
 import re
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -87,33 +87,93 @@ def test_remote_start_requires_password():
     assert "INSPECTOR_PASSWORD" in result.stderr
 
 
-def test_env_roundtrip_and_opt_in(client, monkeypatch):
-    config = {
-        "host": "localhost",
-        "port": 5432,
-        "user": "reader",
-        "database": "new",
-        "password": "secret'\\$\\n#测试",
-        "sslmode": "require",
-    }
+def test_server_managed_environments(client, monkeypatch):
+    assert server.environment().database == "old"
+    server.LOCAL_ENV.write_text("PG_DATABASE=local\nPG_USER=local-reader\n")
+    for env in ("dev", "test"):
+        server.LOCAL_ENV.with_name(".env." + env).write_text(
+            f"PG_DATABASE={env}\nPG_USER={env}-reader\n"
+        )
+    monkeypatch.setenv("PG_PASSWORD", "private")
+    assert client.get("/api/config").json() == {"available": ["default", "dev", "test"]}
+    assert server.environment().database == "local"
+    assert server.environment("test").password.get_secret_value() == ""
+    assert client.post("/api/runs", json={"env": "prod"}).status_code == 422
+    assert client.post("/api/runs", json={"env": "../.env"}).status_code == 422
+    assert client.post("/api/runs", json={"save": True}).status_code == 422
+    seen = []
 
     @contextmanager
     def fake_connection(db):
-        assert db.password.get_secret_value() == config["password"]
+        seen.append(db.database)
         yield None
 
     monkeypatch.setattr(server, "connection", fake_connection)
     monkeypatch.setattr(server, "recent", lambda conn, q: {"runs": [], "more": False})
-    assert client.post("/api/runs", json={"db": config}).status_code == 200
-    assert not server.LOCAL_ENV.exists()
+    for env in ("test", "dev", "default"):
+        assert client.post("/api/runs", json={"env": env}).status_code == 200
+    assert seen == ["test", "dev", "local"]
+    for endpoint, params in [
+        ("runs", {}),
+        ("inspect", {"run_id": "a"}),
+        ("events", {"run_id": "a"}),
+        ("call", {"run_id": "a", "call_id": "t"}),
+        ("detail", {"run_id": "a", "event_id": 1}),
+    ]:
+        assert (
+            client.post(
+                "/api/" + endpoint,
+                json={
+                    **params,
+                    "db": {"host": "localhost", "database": "foo", "user": "x"},
+                },
+            ).status_code
+            == 422
+        )
+
+
+def test_detail_and_tool_history(client, monkeypatch):
+    class Conn:
+        def transaction(self):
+            return nullcontext()
+
+        def execute(self, sql, params):
+            assert "run_id=%s" in sql
+            self.params = params
+            self.sql = sql
+            return self
+
+        def fetchone(self):
+            if self.params == ("run", 10):
+                return {
+                    "id": 10,
+                    "event_name": "model.call",
+                    "output_summary": {"tool_call_ids": ["one"]},
+                }
+            return None
+
+        def fetchall(self):
+            if "FROM agent_messages" in self.sql:
+                if self.params == ("run",):
+                    return [{"role": "user", "payload": "hello"}]
+                assert self.params == ("run", "one")
+                return [
+                    {"sequence": 1, "payload": "input"},
+                    {"sequence": 2, "payload": "output"},
+                ]
+            return []
+
+    monkeypatch.setattr(server, "connection", lambda db: nullcontext(Conn()))
+    result = client.post("/api/detail", json={"run_id": "run", "event_id": 10}).json()
+    assert result["record"]["output_summary"]["tool_call_ids"] == ["one"]
+    assert result["messages"][0]["payload"] == "hello"
     assert (
-        client.post("/api/runs", json={"db": config, "save": True}).status_code == 200
+        client.post("/api/detail", json={"run_id": "other", "event_id": 10}).status_code
+        == 404
     )
-    assert server.LOCAL_ENV.stat().st_mode & 0o077 == 0
-    assert server.environment().password.get_secret_value() == config["password"]
-    assert server.environment().sslmode == "require"
-    assert client.get("/api/config").json()["config"]["database"] == "new"
-    assert "original-secret" in server.ROOT_ENV.read_text()
+    result = client.post("/api/call", json={"run_id": "run", "call_id": "one"}).json()
+    assert result["source"] == "agent_messages"
+    assert [r["sequence"] for r in result["events"]] == [1, 2]
 
 
 def test_sql_queries_and_example():
@@ -135,6 +195,9 @@ def test_session_is_readonly(client, monkeypatch):
     statements = []
 
     class Conn:
+        def transaction(self):
+            return nullcontext()
+
         def execute(self, sql, *args):
             statements.append((sql, args))
             return self
@@ -148,8 +211,15 @@ def test_session_is_readonly(client, monkeypatch):
         yield Conn()
 
     monkeypatch.setattr(server.psycopg, "connect", connect)
-    assert client.post("/api/runs", json={"search": "example-query"}).status_code == 200
+    assert (
+        client.post(
+            "/api/runs", json={"search": "example-query", "user_id": " alice "}
+        ).status_code
+        == 200
+    )
     assert "READ ONLY" in statements[0][0]
+    assert "user_id=%s" in statements[-1][0]
+    assert statements[-1][1][0][2:4] == ("alice", "alice")
     assert "example-query" not in statements[-1][0]
     assert "example-query" in statements[-1][1][0]
     assert (

@@ -384,3 +384,17 @@ def test_transport_timing_precedes_visible_output(monkeypatch, asynchronous):
     assert 0 <= output["request_sent_ms"] <= output["response_headers_ms"] <= output["first_body_ms"]
     assert output["first_body_ms"] <= output["first_chunk_ms"]
     assert "hidden" not in str(output)
+
+
+def test_model_timing_only_retains_tool_identifiers():
+    from types import SimpleNamespace
+
+    timing = GraphTimings()
+    timing.on_chat_model_start({}, [], run_id="m")
+    message = SimpleNamespace(content="private reply", tool_calls=[
+        {"id": "a", "args": {"command": "private command"}}, {"id": "b"}
+    ])
+    response = SimpleNamespace(generations=[[SimpleNamespace(message=message)]])
+    timing.on_llm_end(response, run_id="m")
+    assert timing.rows[0][5]["tool_call_ids"] == ["a", "b"]
+    assert "private" not in str(timing.rows)
