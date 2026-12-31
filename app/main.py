@@ -68,6 +68,7 @@ def create_app() -> FastAPI:
     async def shutdown() -> None:
         await background_runs.stop()
         await subagent_worker.stop()
+        await runtime.close_model_clients()
         await to_thread(runtime.stop)
         await to_thread(business_store.stop)
 

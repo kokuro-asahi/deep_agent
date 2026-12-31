@@ -1,3 +1,0 @@
-# Install in the execution sandbox, not the API worker.
-python-docx>=1.2,<2
-markdown-it-py>=3,<5

@@ -25,6 +25,8 @@ metadata:
 
 ## 沙盒辅助工具
 
+长正文先用 write_file 或 edit_file 保存到文件，脚本按路径读取。禁止通过 execute 的 here-document 或 python -c 传入长篇中文正文。修改 JSON 优先用 edit_file，复杂变换用 write_file 保存独立脚本。执行自编脚本前先检查 Python 语法，检查失败先修复。派发子任务时同步这些要求。
+
 以下命令在技能的 scripts 目录执行，示例路径按实际工作区调整。不要安装额外依赖。
 
 - 首次运行或排查渲染问题时执行 `python3 check_runtime.py core`，检查 PDF 字体和 Pillow。

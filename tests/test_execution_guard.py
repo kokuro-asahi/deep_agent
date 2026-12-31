@@ -447,6 +447,44 @@ def test_format_streak_resets_but_total_survives(caplog):
     assert "private-" not in caplog.text
 
 
+@pytest.mark.parametrize("command", [
+    "python3 - <<'EOF'\nprint('未完成",
+    "cat > draft.py <<EOF\n" + "正文" * 50 + "\nEOF",
+    "python3 - <<'PY'\nprint('" + "正文" * 50 + "')\nPY",
+    """cd /workspace && python3 -c "json.dump(d,open('adaptation.json','w'))" """,
+])
+def test_novel_blocks_inline_report_before_execution(command):
+    call = dict(name="execute", args={"command": command})
+    guard = ExecutionGuard(settings(), None, active_skill_ids=["小说改编开发助手"])
+    assert "edit_file" in guard.admit(call)
+    assert guard.calls == 0
+    assert ExecutionGuard(settings(), None, active_skill_ids=[]).admit(call) is None
+    call["args"]["command"] = "python3 - <<'EOF'\nprint(1)\nEOF"
+    assert guard.admit(call) is None
+
+
+def test_novel_script_preflight(tmp_path):
+    import subprocess
+    from langgraph.prebuilt.tool_node import ToolCallRequest
+    from app.agent_execution_guard import checked_script_request
+
+    guard = ExecutionGuard(settings(), None, active_skill_ids=["小说改编开发助手"])
+    command = "cd 'my dir' && python3 '修改 JSON.py' value"
+    call = dict(name="execute", args={"command": command}, id="check", type="tool_call")
+    request = ToolCallRequest(tool_call=call, tool=None, state={}, runtime=None)
+    checked = checked_script_request(request, guard).tool_call["args"]["command"]
+    assert call["args"]["command"] == command
+    assert "compile(" in checked
+    folder = tmp_path / "my dir"
+    folder.mkdir()
+    script = folder / "修改 JSON.py"
+    script.write_text("print(")
+    failed = subprocess.run(checked, shell=True, cwd=tmp_path, capture_output=True)
+    assert failed.returncode and b"SyntaxError" in failed.stderr
+    script.write_text("import sys; print(sys.argv[1])")
+    assert subprocess.check_output(checked, shell=True, cwd=tmp_path) == b"value\n"
+
+
 def test_novel_repeated_edit_and_masked_workflow_failure():
     guard = ExecutionGuard(settings(), None, active_skill_ids=["小说改编开发助手"])
     edit = dict(name="execute", args={"command": "json.dump(d,open('overview.json','w'))"})
@@ -473,6 +511,11 @@ def test_novel_dsml_recovery_preserves_progress():
     response = ModelResponse(result=[AIMessage(content="<｜DSML｜ calls>")])
     correction = guard.format_errors.correction(response, guard)
     assert "原生 tool_calls" in correction and "保留已验证的分块" in correction
+    guard.reason = "重复修改已停止"
+    handoff = guard.finish_model(response)
+    assert guard.forced_handoff and "重复修改已停止" in handoff.result[0].text
+    assert "DSML" not in handoff.result[0].text
+    assert guard.format_errors.correction(handoff, guard) is None
 
 
 def test_novel_delivery_requires_distinct_files_in_one_receipt():
@@ -508,3 +551,21 @@ def test_novel_pause_and_child_do_not_require_publication():
         guard.observe(dict(name="write_file", args={"file_path": "/workspace/novel-adaptation/PROGRESS.md"}),
                       ToolMessage(content="ok", tool_call_id="save"))
         guard.check_delivery()
+
+
+def test_repeat_prompt_respects_tool_availability():
+    from types import SimpleNamespace
+
+    guard = ExecutionGuard(settings(), None)
+    request = SimpleNamespace(system_message=None, tools=[SimpleNamespace(name="execute")],
+                              tool_choice=None, override=lambda **kw: SimpleNamespace(**kw))
+    guard.repeats = guard.warning - 1
+    assert "DSML" not in guard.prepare(request).system_message.text
+    guard.repeats += 1
+    warning = guard.prepare(request).system_message.text
+    assert "原生 tool_calls" in warning and "完整 JSON 对象" in warning and "DSML" in warning
+    guard.reason = "工具连续返回相同结果"
+    stopped = guard.prepare(request)
+    assert not stopped.tools
+    assert "只能用纯文本" in stopped.system_message.text
+    assert "原生 tool_calls" not in stopped.system_message.text

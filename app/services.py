@@ -81,6 +81,8 @@ class RunService:
             plan = await check_selection(thread.get("active_skill_ids") or [])
         guard = RunGuard(business_store, request.user_id, thread["thread_id"])
         guard.skill_upload = plan
+        # Keep request credentials in the live run only, never the task queue or graph state.
+        guard.model_options = self.agent.model_options()
         try:
             await join_thread(guard.open)
             guard.thread = thread

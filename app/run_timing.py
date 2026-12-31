@@ -160,7 +160,8 @@ class GraphTimings(BaseCallbackHandler):
         with self.lock:
             if run_id not in self.models or str(run_id) in self.model_starts:
                 return
-            _, info, output = self.models[run_id]
+            original, info, output = self.models[run_id]
+            output["before_http_ms"] = original.elapsed_ms()
             clock = Timing()
             info["timing_source"] = "http_request"
             self.models[run_id] = (clock, info, output)
@@ -169,6 +170,12 @@ class GraphTimings(BaseCallbackHandler):
                 details = {**self._identifiers(), **info, "started_at": clock.started_at.isoformat()}
                 start = _model_writes.submit(_start_model_event, context, clock.started_at, details)
                 self.model_starts[str(run_id)] = (start, context)
+
+            def mark(field):
+                with self.lock:
+                    output.setdefault(field, clock.elapsed_ms())
+
+            return mark
 
     def on_llm_new_token(self, token, *, run_id, chunk=None, **kwargs):
         message = getattr(chunk, "message", None)
