@@ -1,6 +1,6 @@
 # 主 Agent 接入腾讯云 AGS
 
-本实现针对 `deepagents==0.7.35`、`e2b==2.5.0`。默认关闭，由
+本实现针对 `deepagents==0.7.58`、`e2b==2.5.0`。默认关闭，由
 `SANDBOX_ENABLED=true` 开启；Agent、已有 Python callable 工具、MCP 与子 Agent
 继续运行在现有服务器。主 Agent 的 `execute` 和工作文件操作进入独立 AGS 实例。
 子 Agent 的文档读写通过受限文件后端进入当前会话的同一沙箱，各任务仅写自己的目录，不获得 Shell。
@@ -195,7 +195,7 @@ Shell/Python、选中 Skill 脚本、真实命令超时、长 Run 保活和真�
 配置完成后，可使用项目运行环境执行真实 AGS 验收：
 
 ```bash
-conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py --report /tmp/ags-sandbox-check.json
+conda run --no-capture-output -n deepagent_0758 python scripts/check_sandbox.py --report /tmp/ags-sandbox-check.json
 ```
 
 该脚本不访问应用数据库，不调用模型；生成两个独立测试 Thread，最多创建三个实例。
@@ -212,7 +212,7 @@ Session，让主 Agent 使用 Python 写入并读取 `/workspace/check.txt`，�
 PPT 独立脚本可以单独验收：
 
 ```bash
-conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py --ppt --report /tmp/ags-ppt-check.json
+conda run --no-capture-output -n deepagent_0758 python scripts/check_sandbox.py --ppt --report /tmp/ags-ppt-check.json
 ```
 
 该模式创建一个新实例，上传真实选中 Skill 包，请求 300 秒 TTL；镜像缺少 Python 包时
@@ -226,7 +226,7 @@ conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py 
 剧本评估技能同样可独立验收：
 
 ```bash
-conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py --script-eval --report /tmp/ags-script-eval-check.json
+conda run --no-capture-output -n deepagent_0758 python scripts/check_sandbox.py --script-eval --report /tmp/ags-script-eval-check.json
 ```
 
 该模式使用包含字体的完整技能包，在一个新实例中检查或安装 ReportLab、pypdf、Pillow，
@@ -237,7 +237,7 @@ conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py 
 电影剧本故事质量评分技能可用同样方式验收：
 
 ```bash
-conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py --story-scoring --report /tmp/ags-story-scoring-check.json
+conda run --no-capture-output -n deepagent_0758 python scripts/check_sandbox.py --story-scoring --report /tmp/ags-story-scoring-check.json
 ```
 
 该模式只上传 `input-lab-story-scoring` 技能及随包字体，在新沙箱生成带十维评分与雷达图的
@@ -248,7 +248,7 @@ conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py 
 其余四个 Input Lab 技能可在一个新沙箱中验收：
 
 ```bash
-conda run --no-capture-output -n deepagent_0734 python scripts/check_sandbox.py --input-lab --report /tmp/ags-input-lab-check.json
+conda run --no-capture-output -n deepagent_0758 python scripts/check_sandbox.py --input-lab --report /tmp/ags-input-lab-check.json
 ```
 
 该模式只上传合规审核、尼科尔评估、小说影视改编、电影剧本创作四个技能，

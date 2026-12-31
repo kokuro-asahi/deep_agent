@@ -190,7 +190,7 @@ def _normalize_bocha_result(query: str, result: dict[str, Any]) -> dict[str, Any
                 "url": item.get("url", ""),
                 "site_name": item.get("siteName", ""),
                 "date_published": item.get("datePublished", ""),
-                "snippet": item.get("summary") or item.get("snippet", ""),
+                "snippet": (item.get("summary") or item.get("snippet") or "")[:800],
             }
         )
 

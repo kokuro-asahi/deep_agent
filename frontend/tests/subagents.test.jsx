@@ -1,3 +1,4 @@
+import ExecutionWorkspace from '../src/components/ExecutionWorkspace.jsx';
 import React from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, render, screen, within } from '@testing-library/react';
@@ -199,4 +200,14 @@ it('freezes the last snapshot on timeout and does not invent stream metrics for 
   rerender(monitoredTask({ ...failed, monitor: undefined }));
   expect(screen.getByText('1 分 30 秒')).toBeTruthy();
   expect(screen.queryByLabelText('运行监控')).toBeNull();
+});
+
+it('counts concurrent writers separately from queued, finished and previous runs', async () => {
+  const app = makeWorkspace();
+  await app.workspace.start();
+  const subtasks = ['running', 'running', 'pending', 'completed', 'completed'].map((status, i) =>
+    ({ ...task, task_id: String(i), parent_run_id: i === 4 ? 'old' : 'current', status }));
+  const state = { ...app.state(), runId: 'current', subagentsEnabled: true, subtasks };
+  render(<ExecutionWorkspace state={state} workspace={app.workspace} />);
+  expect(screen.getByText('本轮子任务 4 · 2 执行中 · 1 排队中')).toBeTruthy();
 });

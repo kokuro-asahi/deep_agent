@@ -10,6 +10,8 @@ from deepagents.backends.utils import validate_path
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool, ToolException
 
+from app.sandbox.edit_validation import UNCHANGED_EDIT, unchanged_edit
+
 
 def merge_edits(response):
     for index, message in enumerate(response.result):
@@ -114,6 +116,8 @@ def apply_edits(transport, file_path, edits):
                 or not isinstance(item.get("new_string"), str)
                 or not isinstance(item.get("replace_all", False), bool)):
             return EditResult(error=f"第 {index} 项编辑参数无效，整批未写入")
+        if unchanged_edit(item["old_string"], item["new_string"]):
+            return EditResult(error=f"第 {index} 项{UNCHANGED_EDIT}整批未写入，请移除此项后再提交其余编辑。")
     payload = base64.b64encode(json.dumps([file_path, edits], ensure_ascii=False).encode()).decode()
     if len(payload) > 100_000:
         return EditResult(error="批量编辑过大，请拆成多轮提交，整批未写入")

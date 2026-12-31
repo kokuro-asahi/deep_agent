@@ -121,8 +121,8 @@ def collect_chunks(chunks_dir, results_path, *, pending=None, issues=None):
     expected = [f"chunk_{index:03d}.txt" for index in range(1, len(entries) + 1)]
     if any(not isinstance(item, dict) or item.get("file") != name for item, name in zip(entries, expected)):
         raise ValueError("split_manifest: 分块名称或顺序错误")
-    sources = {name: (chunks_dir / name).read_text(encoding="utf-8") for name in expected}
-    valid, reason = _resume_status(str(chunks_dir), "".join(sources.values()), profile)
+    sources = {}
+    valid, reason = _resume_status(str(chunks_dir), None, profile, sources=sources)
     if not valid:
         raise ValueError(reason)
     if results_path.is_dir():
@@ -164,6 +164,25 @@ def collect_chunks(chunks_dir, results_path, *, pending=None, issues=None):
     return len(expected), points, scenes
 
 
+def review_index(points, scenes):
+    """Flag possible overlaps without changing source IDs or segment boundaries."""
+    chapters, repeats = {}, {}
+    for rows, field in ((points, "text"), (scenes, "description")):
+        for row in rows:
+            sid = row["source_id"]
+            chunk = sid.split(":")[0]
+            chapter = chapters.setdefault(row["chapter"].strip(), {})
+            chapter.setdefault(chunk, sid)
+            key = (field, "".join(row[field].split()))
+            repeats.setdefault(key, []).append(sid)
+    lines = [f"跨块章节 {title} " + " ".join(ids.values())
+             for title, ids in chapters.items() if len(ids) > 1]
+    for ids in repeats.values():
+        if len({sid.split(":")[0] for sid in ids}) > 1:
+            lines.append("跨块同文 " + " ".join(ids))
+    return lines
+
+
 def merge(chunks_dir, results_path, output_dir):
     count, points, scenes = collect_chunks(chunks_dir, results_path)
     output_dir = Path(output_dir)
@@ -177,6 +196,9 @@ def merge(chunks_dir, results_path, output_dir):
     lines.append("## 名场面")
     for item in scenes:
         lines.append(f"{item['source_id']} {item['chapter']} {item['name']} {item['description']}")
+    flags = review_index(points, scenes)
+    if flags:
+        lines.extend(["## 跨块复核（章节列出各块首条记录，同文仅为候选）", *flags])
     (output_dir / "analysis_digest.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"已核对 {count} 个分块；合并 {len(points)} 个情节点、{len(scenes)} 个名场面")
 

@@ -6,13 +6,15 @@ metadata:
   delivery_files: pdf,md
   display_name: 影谱电视剧项目评估
   requires: sandbox_enabled
-  version: 2.2.2
+  version: 2.2.4
 ---
 
 
 # 影谱电视剧项目与剧本评估（V2.1 实战版）
 
 本技能用于对**电视剧 / 网剧项目材料**（策划案、故事大纲、分集大纲、前几集分场剧本或完整全集剧本）进行系统、专业、可落地的评估，最终交付**深色封面、蓝白内页的 PDF 主报告**与**配套原始工作附卷 `.md`**。
+
+分集剧本优先一次批量统计，按需抽取证据。按字符分片时先计算各段实际长度和最大长度，每页仅输出非空正文，并打印有效场次数、最大长度和是否已到末尾。有效场次为零或已到末尾时立即停止翻页，复用已有证据推进评估。不得仅递增偏移量反复扫描全集。
 
 > **严格边界**：仅处理电视剧 / 网剧项目。若用户提交的是**电影剧本**，改用 `input-script-evaluation`；若为**小说原著改编评估**，改用 `小说改编开发助手`；若仅需**人物专题评估**，改用 `input-character-evaluation`；若为**竖屏微短剧**，须先告知体系差异。
 
@@ -27,6 +29,8 @@ metadata:
 例如，确认已读取《招惹》前十集后，可写“已读完《招惹》第 1–10 集，接下来会核对人物动机和分集节奏。未提供的后续剧情会在报告里单独标明。”
 
 ## 一、执行顺序
+
+只加载当前阶段的参考资料。每阶段完成后先保存对应分段并检查，再进入下一阶段。采集结束先保存四个采集文件，再做市场检索。正常评估无需浏览构建、校验或渲染源码，遇到具体异常时只定位相关部分。
 
 1. 运行拆稿脚本，按 [采集规范](references/stage1-collection-spec.md) 和 [原型方法](references/story-archetype-method.md) 提取项目档案、人物关系和剧本剖解。必要时查阅 [80 条故事模式](references/story-pattern-lexicon.md)。
 2. 分别按 [剧作评估](references/stage2-script-craft-spec.md) 与 [市场调研](references/stage2-market-research-spec.md) 评估剧作和外部条件。
@@ -87,10 +91,10 @@ metadata:
 
 ### 分段保存和发布
 
-1. 每次评估创建独立任务目录，例如 `/workspace/tv-evaluation/task-001`，下述命令使用本次实际目录。先读 [分段清单](references/report-spec.md) 和 [字段定义](scripts/report_schema.py)。用 execute 创建任务目录下的 parts 子目录。
+1. 每次评估创建独立任务目录，例如 `/workspace/tv-evaluation/task-001`，下述命令使用本次实际目录。先读 [分段清单](references/report-spec.md)。执行 `python3 -X utf8 /skills/input-tv-evaluation/scripts/build_report.py --schema collection` 查询采集字段，后续按需将 collection 换为 craft（剧作）、market（市场合规）、score（评分）、decision（裁决）或单个文件名。用 execute 创建任务目录下的 parts 子目录。
 2. 每完成一个分析阶段就用 write_file 在 parts 下逐个写文件。单次只写一个分段，长附卷按顺序追加，每次等上一次写入成功后再发起下一次编辑。同一轮内不得对同一路径多次写入或编辑。中断后检查原目录，保留已通过的分段。不得一次性输出完整报告 JSON。
 3. 每阶段执行 `python3 -X utf8 /skills/input-tv-evaluation/scripts/build_report.py /workspace/tv-evaluation/task-001 --check`。按文件名和字段定位错误，用 edit_file 修正对应文件。同一文件的多处错误尽量合并修正，若发生并行编辑冲突，先读回文件，只补遗漏的修改，再重新校验。missing 列出仍需撰写的分段。
 4. 分段齐全后执行 `python3 -X utf8 /skills/input-tv-evaluation/scripts/build_report.py /workspace/tv-evaluation/task-001`。程序合并并复核全报告，每次渲染使用独立输出目录。失败时修正对应分段后重跑。
 5. 仅在返回 succeeded、pages 等于 15、files 包含主报告 PDF 与附卷 Markdown 后，调用 `publish_sandbox_files(manifest_path=实际返回的 manifest_path)`。核对发布回执中的两个文件名后再将交付标记完成。发布失败优先复用清单重试，仍失败则说明未交付的原因。禁止发布草稿、统计文件、切片、JSON、SVG 或清单本身。见 [运行环境](references/environment.md)。
 
-文件发布成功后，只说明交付成果和文件名。系统自动提供下载链接和文件卡片，回复中不得生成、复制或拼接文件地址。
+发布成功后简述成果和文件名，按用户或角色要求补充评分、推进建议及优先修改方向。系统自动提供下载链接和文件卡片，回复中不得生成、复制或拼接文件地址。

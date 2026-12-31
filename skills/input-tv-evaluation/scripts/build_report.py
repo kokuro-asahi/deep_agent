@@ -22,8 +22,30 @@ def sections():
         yield f"{key.removesuffix('_md')}.md", "companion_md", key, str
 
 
+STAGES = {
+    "collection": "basic_info character_map character_relations scene_dissection",
+    "craft": "perspectives story_review char_review benchmarks_10 struct_pros struct_cons episodes",
+    "market": "comps market_temp policy_window swot compliance sources",
+    "score": "appendix_ip appendix_story appendix_char appendix_struct",
+    "decision": "revisions next_steps meta verdict",
+}
+
+
+def describe(selection):
+    names = STAGES.get(selection, selection).split()
+    fields = {}
+    for filename, _, _, schema in sections():
+        if filename in names or Path(filename).stem in names:
+            fields[filename] = ("Markdown 正文" if filename.endswith(".md")
+                                else TypeAdapter(schema).json_schema())
+    if not fields:
+        raise SystemExit("未知分段，请指定文件名或 " + ", ".join(STAGES))
+    return fields
+
+
 def assemble(parts, check_only=False):
     data = {}
+    checked = []
     missing = []
     errors = []
     for filename, parent, key, schema in sections():
@@ -44,12 +66,13 @@ def assemble(parts, check_only=False):
         except ValueError as exc:
             errors.append(f"{filename}: {exc}")
             continue
+        checked.append(filename)
         target = data.setdefault(parent, {}) if parent else data
         target[key] = value
     if errors:
         raise SystemExit("\n".join(errors))
     if check_only:
-        print(json.dumps({"missing": missing, "status": "incomplete" if missing else "checked"}))
+        print(json.dumps({"checked": checked, "missing": missing, "status": "incomplete" if missing else "checked"}))
         return
     if missing:
         raise SystemExit("缺少文件 " + ", ".join(missing))
@@ -71,10 +94,16 @@ def build(directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("directory", type=Path)
-    parser.add_argument("--check", action="store_true", help="只检查已有分段并列出缺失文件")
+    parser.add_argument("directory", type=Path, nargs="?")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--schema", help="按阶段或分段名查询字段")
+    mode.add_argument("--check", action="store_true", help="只检查已有分段并列出缺失文件")
     args = parser.parse_args()
-    if args.check:
+    if args.schema:
+        print(json.dumps(describe(args.schema), ensure_ascii=False, separators=(",", ":")))
+    elif args.directory is None:
+        parser.error("请提供任务目录")
+    elif args.check:
         assemble(args.directory / "parts", check_only=True)
     else:
         build(args.directory)

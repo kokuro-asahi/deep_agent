@@ -20,6 +20,7 @@ from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langchain_core.tools import ToolException
 
+from app.sandbox.edit_validation import edit_summary
 from app.agent_execution_guard import ExecutionGuard, current_guard
 from app.config import get_settings
 from app.subagent_monitor import SubagentMonitor
@@ -39,6 +40,7 @@ def _tool_log_summary(call):
     encoded = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
     summary = {"tool_call_id": call.get("id"), "tool_name": call.get("name"),
                "args_sha256": hashlib.sha256(encoded.encode()).hexdigest()}
+    summary.update(edit_summary(call.get("name"), args))
     for key in ("file_path", "path", "offset", "limit", "output_mode", "replace_all"):
         if key in args and isinstance(args[key], (str, int, bool)):
             summary[key] = args[key][:512] if isinstance(args[key], str) else args[key]
@@ -126,6 +128,12 @@ def start_task(scope: dict, subagent_type: str, instructions: str) -> dict:
     pinned = settings.sandbox_enabled or options is not None
     if pinned:
         scope = {**scope, "sandbox_worker_id": subagent_worker.worker_id}
+    guard = current_guard.get()
+    if contract and guard and guard.shared_inputs:
+        from app.runtime import runtime
+        from app.sandbox.subagents import check_shared_inputs
+        manager = (subagent_worker.runtime or runtime).get_sandbox_manager()
+        check_shared_inputs(manager, scope, contract, guard)
     task = public_task(subagent_store.enqueue(scope, subagent_type, instructions))
     if pinned:
         subagent_worker.sandbox_parents.add(scope["run_id"])
@@ -291,18 +299,20 @@ class SubagentWorker:
         last_heartbeat = monotonic()
         while True:
             try:
-                rows = await asyncio.to_thread(self.store.heartbeat, self.worker_id)
+                # A failed finish can leave a database row running after its coroutine exits.
+                live_ids = [key for key, task in self.active.items() if not task.done()]
+                rows = await asyncio.to_thread(self.store.heartbeat, self.worker_id, live_ids)
                 last_heartbeat = monotonic()
                 owned = {row["task_id"]: row["status"] for row in rows}
                 for task_id, task in list(self.active.items()):
                     if task.done():
+                        self.active.pop(task_id)
+                        self.parent_runs.pop(task_id, None)
                         if task.cancelled():
                             # A coroutine cancelled before its first resume has
                             # no opportunity to acknowledge the SQL request.
                             await asyncio.to_thread(self.store.finish, task_id, self.worker_id,
                                                     "failed", "", "执行进程停止")
-                        self.active.pop(task_id)
-                        self.parent_runs.pop(task_id, None)
                         if not task.cancelled() and task.exception() is not None:
                             logger.error("subagent worker failed to save task %s", task_id, exc_info=task.exception())
                     elif owned.get(task_id) != "running" and not task.cancelling():
@@ -326,7 +336,8 @@ class SubagentWorker:
             await asyncio.sleep(0.5)
 
     async def execute(self, row: dict) -> None:
-        guard = ExecutionGuard(self.settings, row.get("parent_run_id"), child=True)
+        guard = ExecutionGuard(self.settings, row.get("parent_run_id"), child=True,
+                               user_text=row.get("instructions") or "")
         from app.credential_redaction import model_credentials
         from app.run_guard import parent_model_options
 
@@ -415,6 +426,9 @@ class SubagentWorker:
                             )
                     instructions += "非授权目录不可搜索。grep 的 path 直接填下列完整文件路径，失败时改用 read_file 分段读取。无 execute 工具。"
                     instructions += f"\n获准读取的输入材料：{json.dumps(workspace.inputs, ensure_ascii=False)}。"
+                    if workspace.input_aliases:
+                        instructions += "\n读取或搜索上传文件时优先使用只读短路径（键为短路径，值为原路径）：" + json.dumps(
+                            workspace.input_aliases, ensure_ascii=False)
                 if tool_limit > 0:
                     instructions += f"\n本次子任务最多 {tool_limit} 次工具调用；为自检和交付预留调用。"
                 if row.get("role_prompt"):
@@ -445,6 +459,15 @@ class SubagentWorker:
                         for update in event.values():
                             if not isinstance(update, dict):
                                 continue
+                            if summary := update.get("_summarization_event"):
+                                await asyncio.to_thread(
+                                    log_agent_event, event_type="subagent_summary",
+                                    event_name="subagent.summary", status="completed",
+                                    input_summary={"task_id": row["task_id"], "messages": summary.get("created_at_index")},
+                                    output_summary={"cutoff": summary.get("cutoff_index"),
+                                                    "archived": bool(summary.get("file_path")),
+                                                    "summary_chars": len(summary["summary_message"].text)},
+                                )
                             if "todos" in update:
                                 todos = normalize_todos(update["todos"])
                             for message in update.get("messages", []):
@@ -505,7 +528,7 @@ class SubagentWorker:
                             check_task_progress(contract, workspace.directory, files, data)
                     guard = current_guard.get()
                     if guard and guard.interrupted:
-                        raise RuntimeError(guard.reason or "本轮预算限制了子任务，请核对已有成果")
+                        raise RuntimeError(guard.reason or guard.blocked_reason or "子任务执行被中断，请核对已有成果")
                     if blocked_calls:
                         raise RuntimeError(f"子任务工具预算已用尽（最多 {tool_limit} 次）；{blocked_calls} 次超额调用未执行，请核对已保存成果后续做")
                     # Only verified file deliveries or tool artifacts can stand alone.

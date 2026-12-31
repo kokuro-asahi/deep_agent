@@ -82,6 +82,9 @@ def test_planning_preserves_role_prompt_and_checkpoint(monkeypatch, stream):
             assert result['message'] == '这是创作方案'
             assert result['todos'] == [{'content': '整理创作方案', 'status': 'completed'}]
             first_usage = result['usage']
+        checkpoint = runtime.checkpointer.get_tuple(runtime.config("user", "thread", 1))
+        progress = checkpoint.checkpoint["channel_values"]["task_progress"]
+        assert "请制定创作方案" in progress["goal"] and progress["calls_since_progress"] == 0
         assert first_usage == {'input_tokens': 60, 'output_tokens': 12, 'total_tokens': 72, 'cached_input_tokens': 18}
 
         followup = model_messages(None, '你是美术指导。', [{'type': 'text', 'text': '继续'}])
@@ -93,6 +96,11 @@ def test_planning_preserves_role_prompt_and_checkpoint(monkeypatch, stream):
         assert followup_usage == {'input_tokens': 20, 'output_tokens': 4, 'total_tokens': 24, 'cached_input_tokens': 0}
 
     asyncio.run(run())
+    prompts = [messages[0].text for messages in model.received]
+    assert all("请制定创作方案" in prompt for prompt in prompts[:3])
+    assert "in_progress 共1项" in prompts[1]
+    assert "completed 共1项" in prompts[2] and "in_progress 共1项" not in prompts[2]
+    assert "请制定创作方案" not in prompts[3]
     assert sum(row[1] == 'model.call' for row in timings) == 4
     assert [(row[4]['tool_call_id'], row[2]) for row in timings if row[1] == 'tool.execution'] == [
         ('plan-1', 'completed'), ('plan-2', 'completed'),

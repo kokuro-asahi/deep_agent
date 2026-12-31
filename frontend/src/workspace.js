@@ -498,7 +498,11 @@ export function createWorkspace({ fetchImpl = (...args) => fetch(...args),
     const key = data.tool_call_id || data.tool_type || 'tool';
     if (status === 'running') progressTools.set(key, TOOL_PROGRESS[data.tool_type] || '正在执行工具…');
     else progressTools.delete(key);
-    set({ plan: { ...state.plan, label: progressTools.size ? [...new Set(progressTools.values())].join(' · ')
+    const labels = [...progressTools.values()];
+    const taskCalls = labels.filter(label => label === TOOL_PROGRESS.task).length;
+    const progress = [...new Set(labels)].map(label => label === TOOL_PROGRESS.task && taskCalls > 1
+      ? `正在等待 ${taskCalls} 个子任务返回…` : label).join(' · ');
+    set({ plan: { ...state.plan, label: progressTools.size ? progress
       : status === 'failed' ? '工具执行失败，正在处理…' : '工具已完成，正在继续处理…' } });
   }
   function applyRunMeta(data) {

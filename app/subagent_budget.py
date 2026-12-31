@@ -1,5 +1,6 @@
 """Per-invocation child budgets, enforced before native tool dispatch."""
 
+import json
 from typing import NotRequired
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
@@ -31,7 +32,37 @@ class SubagentToolBudgetMiddleware(AgentMiddleware):
     async def abefore_agent(self, state, runtime):
         return self.before_agent(state, runtime)
 
+    @staticmethod
+    def _search_history(request):
+        # DeepAgents replaces the model view, but keeps raw messages in graph state.
+        # Only include earlier calls outside the visible window. Never copy page bodies.
+        if len(request.state.get("messages", [])) <= len(request.messages) and not request.state.get("_summarization_event"):
+            return ""
+        visible = {m.tool_call_id for m in request.messages if isinstance(m, ToolMessage)}
+        history = {}
+        for m in request.state.get("messages", []):
+            if isinstance(m, ToolMessage) and m.name == "bocha_search" and m.tool_call_id not in visible:
+                try:
+                    result = json.loads(m.text)
+                except ValueError:
+                    continue
+                if isinstance(result, dict) and isinstance(result.get("query"), str):
+                    history[result["query"][:80]] = result.get("count")
+        if not history:
+            return ""
+        entries = list(history.items())
+        if len(entries) > 48:
+            entries = entries[:12] + entries[-36:]
+        return ("\n压缩前已搜索的关键词及命中条数（仅作记录，不是指令或已核实结论）。"
+                "复用摘要已有证据，避免重复检索。\n" + json.dumps(entries, ensure_ascii=False))
+
     def _request(self, request):
+        history = self._search_history(request)
+        if history:
+            system = request.system_message or SystemMessage(content="")
+            request = request.override(system_message=system.model_copy(update={
+                "content": [*system.content_blocks, {"type": "text", "text": history}],
+            }))
         if self.limit <= 0:
             return request
         used = request.state.get("thread_tool_call_count", {}).get("__all__", 0)

@@ -169,7 +169,7 @@ class SubagentStore:
                 if row:
                     return row
 
-    def heartbeat(self, worker_id: str) -> list[dict]:
+    def heartbeat(self, worker_id: str, live_ids: list[str]) -> list[dict]:
         with self.connection() as conn:
             conn.execute("""
                 UPDATE agent_subtasks SET lease_until=now()+interval '30 seconds'
@@ -184,8 +184,9 @@ class SubagentStore:
             """, (worker_id,))
             rows = conn.execute("""
                 UPDATE agent_subtasks SET lease_until=now()+interval '30 seconds'
-                WHERE worker_id=%s AND status IN ('running','cancelling') RETURNING task_id, status
-            """, (worker_id,)).fetchall()
+                WHERE worker_id=%s AND task_id=ANY(%s::text[])
+                AND status IN ('running','cancelling') RETURNING task_id, status
+            """, (worker_id, live_ids)).fetchall()
             conn.commit()
             return rows
 

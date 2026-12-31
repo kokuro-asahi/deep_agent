@@ -21,7 +21,7 @@ scores 和 appendix_tables 使用 ip、story、char、struct 四个键，swot �
 
 ## 分段清单
 
-按 [字段定义](../scripts/report_schema.py) 将以下 25 个文件直接放在任务目录的 parts 下。JSON 文件只写对应字段的值，不包外层字段名，不加代码围栏。例如 story_review.json 写 `{"headline":"…","paragraphs":["…"]}`，episodes.json 写 Episode 对象数组。
+按 `build_report.py --schema 分段文件名` 返回的字段定义 将以下 25 个文件直接放在任务目录的 parts 下。JSON 文件只写对应字段的值，不包外层字段名，不加代码围栏。例如 story_review.json 写 `{"headline":"…","paragraphs":["…"]}`，episodes.json 写 Episode 对象数组。
 
 - 采集阶段写 basic_info.json、character_map.json、character_relations.md、scene_dissection.md。
 - 评估阶段写 perspectives.json、story_review.json、char_review.json、benchmarks_10.json、struct_pros.json、struct_cons.json、episodes.json、comps.json、market_temp.json、policy_window.json、swot.json、compliance.json、sources.md。market_temp.json 为带双引号的 JSON 字符串。

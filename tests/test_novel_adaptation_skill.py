@@ -261,6 +261,27 @@ class NovelAdaptationTest(unittest.TestCase):
         self.assertFalse(delivery.exists())
         self.assertFalse((self.root / "交付").exists())
 
+    def test_cross_chunk_review_is_advisory(self):
+        from merge_chunks import review_index
+        rows = [{"source_id": f"chunk_{i:03d}:p0001", "chapter": "第一章", "text": text}
+                for i, text in enumerate(("回 乡", "回乡", "再访"), 1)]
+        before = copy.deepcopy(rows)
+        self.assertEqual(review_index(rows, []), [
+            "跨块章节 第一章 chunk_001:p0001 chunk_002:p0001 chunk_003:p0001",
+            "跨块同文 chunk_001:p0001 chunk_002:p0001"])
+        self.assertEqual(rows, before)
+
+    def test_rehashed_chunk_cannot_bypass_book_check(self):
+        import hashlib
+        entry = self.manifest["chunks"][0]
+        path = self.chunks / entry["file"]
+        raw = path.read_bytes().replace("林".encode(), "李".encode(), 1)
+        path.write_bytes(raw)
+        entry["sha256"] = hashlib.sha256(raw).hexdigest()
+        save(self.chunks / "split_manifest.json", self.manifest)
+        with self.assertRaisesRegex(ValueError, "全文 SHA-256"):
+            merge(self.chunks, self.map_path, self.root)
+
     def test_split_is_lossless_and_resume_checks_fingerprint(self):
         normalized = self.source.read_text(encoding="utf-8-sig")
         actual = "".join((self.chunks / entry["file"]).read_text() for entry in self.manifest["chunks"])
@@ -462,6 +483,32 @@ class NovelAdaptationTest(unittest.TestCase):
                 self.data[name][field] = value
                 self.write_report()
                 self.assertTrue(validate_workspace(self.root)[0])
+
+    def test_tag_errors_group_by_field_and_keep_original_indices(self):
+        tags = [{"label": str(i), "sentiment": "positive", "weight": 0.2} for i in range(5)]
+        self.data["public_opinion"]["tags"] = tags
+        self.write_report()
+        errors, _ = validate_workspace(self.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("5 项的 tier", errors[0])
+        self.assertIn("weight", errors[0])
+        tags[0] = None
+        tags[4].update(sentiment="bad", tier=True)
+        self.write_report()
+        errors, _ = validate_workspace(self.root)
+        self.assertTrue(any("sentiment 无效（下标 4）" in e for e in errors))
+        self.assertTrue(any("tier 无效（下标 1, 2, 3, 4）" in e for e in errors))
+
+    def test_concurrent_delivery_preserves_manifest(self):
+        import fcntl
+        from workflow import deliver
+        manifest = self.root / "delivery_manifest.json"
+        save(manifest, {"version": 1})
+        with (self.root / ".deliver.lock").open("a") as lock, redirect_stdout(io.StringIO()) as output:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            deliver(self.root, "测试")
+        self.assertIn("[SKIP]", output.getvalue())
+        self.assertTrue(manifest.exists())
 
     def test_no_scenes_and_no_feedback_have_valid_compact_fallbacks(self):
         save(self.root / "名场面_raw.json", {"scenes": [], "total": 0})

@@ -44,6 +44,14 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _model_temperature() -> float:
+    try:
+        value = float(getenv("MODEL_TEMPERATURE", "0.2"))
+    except ValueError:
+        return 0.2
+    return value if 0 <= value <= 2 else 0.2
+
+
 def _ratio_env(name: str, default: float) -> float:
     try:
         value = float(getenv(name, ""))
@@ -130,6 +138,7 @@ class Settings:
     policy_mcp_env_file: str = getenv(
         "POLICY_MCP_ENV_FILE", "/opt/Workspace/CRX/enterprice_policy_kb/.env"
     )
+    model_temperature: float = _model_temperature()
     agent_model: str = getenv("AGENT_MODEL") or getenv("MODEL", "qwen-plus")
     agent_models: tuple[str, ...] = tuple(_csv_env(getenv("AGENT_MODELS")))
     agent_model_configs: tuple[ModelProfile, ...] = _model_profiles_env(getenv("AGENT_MODEL_CONFIGS"))
@@ -154,8 +163,10 @@ class Settings:
     max_consecutive_format_errors: int = _int_env("MAX_CONSECUTIVE_FORMAT_ERRORS", 3)
     max_total_format_errors: int = _int_env("MAX_TOTAL_FORMAT_ERRORS", 10)
     max_tool_calls: int = _int_env("MAX_TOOL_CALLS", 10)
+    model_first_token_timeout_seconds = max(1, _int_env("MODEL_FIRST_TOKEN_TIMEOUT_SECONDS", 500))
     run_max_duration_seconds = _int_env("RUN_MAX_DURATION_SECONDS", 3600)
     task_max_revision_rounds = max(0, _int_env("TASK_MAX_REVISION_ROUNDS", 2))
+    progress_thresholds = getenv("PROGRESS_THRESHOLDS", "5,8,12,20")
     tool_repeat_warning_threshold = max(1, _int_env("TOOL_REPEAT_WARNING_THRESHOLD", 3))
     tool_repeat_block_threshold = max(1, _int_env("TOOL_REPEAT_BLOCK_THRESHOLD", 5))
     run_finalize_reserve_ratio = _ratio_env("RUN_FINALIZE_RESERVE_RATIO", 0.15)
@@ -163,7 +174,7 @@ class Settings:
         _int_env("SUBAGENT_MAX_TOOL_CALLS", max_tool_calls) if getenv("SUBAGENT_MAX_TOOL_CALLS") else None
     )
     subagents_enabled: bool = _bool_env("SUBAGENTS_ENABLED", True)
-    subagent_concurrency: int = max(1, min(16, _int_env("SUBAGENT_CONCURRENCY", 4)))
+    subagent_concurrency: int = max(1, _int_env("SUBAGENT_CONCURRENCY", 4))
     subagent_timeout_seconds: int = max(10, _int_env("SUBAGENT_TIMEOUT_SECONDS", 600))
     openai_api_key: str | None = getenv("OPENAI_API_KEY") or getenv("DASHSCOPE_API_KEY")
     dashscope_direct: bool = _bool_env("DASHSCOPE_DIRECT", False)

@@ -85,7 +85,7 @@ def test_lease_expiry_and_context_reset(queue_database):
     with pool.connection() as conn:
         conn.execute("UPDATE agent_threads SET context_version=2 WHERE user_id='alice'")
         conn.commit()
-    assert queue.heartbeat("worker")[0]["status"] == "cancelling"
+    assert queue.heartbeat("worker", [active["task_id"]])[0]["status"] == "cancelling"
     assert queue.claim("worker", 4) is None
     assert queue.get("alice", "chat", 1, queued["task_id"])["status"] == "cancelled"
     # Context invalidation must win a race with successful completion.
@@ -132,7 +132,7 @@ def test_pending_sandbox_task_expires_with_owner_and_parent_shutdown_cancels(que
     expired = queue.enqueue(scope, "writer", "进程中断")
     with pool.connection() as conn:
         conn.execute("UPDATE agent_subtasks SET lease_until=now()-interval '1 second' WHERE task_id=%s", (expired["task_id"],))
-    queue.heartbeat("owner")
+    queue.heartbeat("owner", [])
     assert queue.claim("owner", 4) is None
     assert queue.get("alice", "chat", 1, expired["task_id"])["status"] == "failed"
     active = queue.enqueue(scope, "writer", "运行中")
@@ -185,3 +185,20 @@ def test_user_concurrency_across_threads_and_workers(queue_database):
     assert queue.claim("next", 1) is None
     queue.finish(alice["task_id"], alice["worker_id"], "cancelled")
     assert queue.claim("next", 1)["thread_id"] == "other"
+
+
+@pytest.mark.parametrize("status,terminal", [("running", "failed"), ("cancelling", "cancelled")])
+def test_orphan_lease_releases_capacity(queue_database, status, terminal):
+    queue, pool = queue_database
+    orphan = queue.enqueue(SCOPE, "writer", "结束状态写入失败")["task_id"]
+    queue.claim("worker", 2)
+    live = queue.enqueue(SCOPE, "writer", "正常运行")["task_id"]
+    queue.claim("worker", 2)
+    waiting = queue.enqueue(SCOPE, "writer", "等待额度")["task_id"]
+    assert queue.claim("worker", 2) is None
+    with pool.connection() as conn:
+        conn.execute("UPDATE agent_subtasks SET status=%s, lease_until=now()-interval '1 second' WHERE task_id=%s",
+                     (status, orphan))
+    assert queue.heartbeat("worker", [live]) == [{"task_id": live, "status": "running"}]
+    assert queue.claim("worker", 2)["task_id"] == waiting
+    assert queue.get("alice", "chat", 1, orphan)["status"] == terminal

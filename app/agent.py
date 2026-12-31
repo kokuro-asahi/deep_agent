@@ -70,7 +70,7 @@ class AgentClient:
                                user_text=_last_user_text(messages))
         token = current_guard.set(guard)
         try:
-            result = await join_thread(_invoke_agent, agent, messages, config, usage)
+            result = await join_thread(_invoke_agent, agent, messages, config, usage, timings)
             guard.check_delivery()
             if not guard.active:
                 _enforce_tool_call_limit(result.get("trace_messages", []), self.settings.max_tool_calls)
@@ -133,6 +133,7 @@ class AgentClient:
                     break
                 mode, event = event
                 if mode == "updates":
+                    timings.record_compression(event)
                     # Raw model chunks include rejected middleware attempts. Only the
                     # accepted graph update may supply a report's final answer.
                     if deferred and isinstance(event.get("model"), dict):
@@ -160,7 +161,7 @@ class AgentClient:
                     yield {"type": "text", "text": text}
                 for record in _extract_stream_tool_calls(candidate, tool_call_chunks):
                     key = _trace_key(record)
-                    if record["tool_name"] in deferred or key in emitted_tool_calls:
+                    if guard.reason or record["tool_name"] in deferred or key in emitted_tool_calls:
                         continue
                     emitted_tool_calls.add(key)
                     yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
@@ -183,7 +184,7 @@ class AgentClient:
                 yield {"type": "text", "text": text_filter.pending}
             for record in _flush_tool_call_chunks(tool_call_chunks):
                 key = _trace_key(record)
-                if record["tool_name"] in deferred or key in emitted_tool_calls:
+                if guard.reason or record["tool_name"] in deferred or key in emitted_tool_calls:
                     continue
                 emitted_tool_calls.add(key)
                 yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
@@ -256,14 +257,16 @@ def _chunk_text(text: str, size: int = 24) -> list[str]:
     return [text[index : index + size] for index in range(0, len(text), size)] or [""]
 
 
-def _invoke_agent(agent, messages, config, usage: TokenUsage):
+def _invoke_agent(agent, messages, config, usage: TokenUsage, timings: GraphTimings):
     result = None
     # Values include checkpoint history. Model updates only include calls from this run.
     with closing(agent.stream({"messages": messages}, config, stream_mode=["updates", "values"])) as stream:
         for mode, payload in stream:
             if mode == "values":
                 result = payload
-            elif isinstance(update := payload.get("model"), dict):
+            else:
+                timings.record_compression(payload)
+            if mode == "updates" and isinstance(update := payload.get("model"), dict):
                 for message in update.get("messages") or []:
                     add_usage(usage, usage_from_message(message))
     return _normalize_agent_result(result, usage)

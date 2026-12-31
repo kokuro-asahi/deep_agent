@@ -41,8 +41,8 @@ class MemoryQueue:
                 row.update(status="running", worker_id=worker_id)
                 return deepcopy(row)
 
-    def heartbeat(self, worker_id):
-        return [deepcopy(row) for row in self.rows.values() if row.get("worker_id") == worker_id
+    def heartbeat(self, worker_id, live_ids):
+        return [deepcopy(row) for row in self.rows.values() if row["task_id"] in live_ids and row.get("worker_id") == worker_id
                 and row["status"] in {"running", "cancelling"}]
 
     def progress(self, task_id, worker_id, progress, todos, usage):
@@ -575,3 +575,37 @@ def test_worker_inherits_private_run_options_without_storing_credentials(monkeyp
     asyncio.run(run())
     assert seen == {guard.thread_id: guard.model_options for guard in guards.values()}
     assert queue.rows[rows[-1]["task_id"]]["status"] == "failed"
+
+
+def test_worker_stops_renewing_after_finish_failure():
+    class BrokenQueue(MemoryQueue):
+        def finish(self, *args):
+            raise OSError("finish failed")
+
+        def heartbeat(self, worker_id, live_ids):
+            self.last_live = live_ids
+            return super().heartbeat(worker_id, live_ids)
+
+    async def run():
+        queue = BrokenQueue()
+        worker = SubagentWorker(settings(subagent_concurrency=1), queue)
+        queue.enqueue(SCOPE, "writer", "结束状态写入失败")
+        row = queue.claim(worker.worker_id, 1)
+
+        async def fail():
+            queue.finish(row["task_id"], worker.worker_id, "completed")
+
+        task = asyncio.create_task(fail())
+        worker.active[row["task_id"]] = task
+        await asyncio.gather(task, return_exceptions=True)
+        worker.start()
+        try:
+            async with asyncio.timeout(3):
+                while worker.active:
+                    await asyncio.sleep(0.01)
+            assert queue.last_live == []
+            assert queue.rows[row["task_id"]]["status"] == "running"
+        finally:
+            await worker.stop()
+
+    asyncio.run(run())

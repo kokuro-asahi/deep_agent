@@ -73,7 +73,7 @@ def test_thinking_parameters_reach_actual_sdk_http_body(monkeypatch, settings, s
     assert actual == expected
     assert 'extra_body' not in body  # SDK merges provider extensions into the wire body.
     assert 'api_key' not in body
-    assert body['temperature'] == 0.2
+    assert body['temperature'] == settings.model_temperature
 
 
 @pytest.fixture

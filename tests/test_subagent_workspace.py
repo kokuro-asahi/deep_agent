@@ -607,3 +607,75 @@ def test_cancel_waits_for_batch_commit(sandbox, monkeypatch):
 
     asyncio.run(run())
     assert backend.download_files([target])[0].content.decode() == "终稿"
+
+
+@pytest.mark.parametrize("parent", [True, False])
+def test_unchanged_edit_rejected_before_write(sandbox, parent, monkeypatch):
+    from deepagents.backends.sandbox import BaseSandbox
+
+    child, _, _ = workspace_for(sandbox)
+    backend = TencentSandboxBackend(sandbox.manager) if parent else child
+    target = child.directory + "/part.md"
+    assert not child.write(target, "甲乙").error
+    config = {"configurable": {"sandbox_scope": child.scope}}
+
+    def invoke(action):
+        return RunnableLambda(lambda _: action()).invoke(None, config)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BaseSandbox, "edit", lambda *args: pytest.fail("unexpected edit"))
+        result = invoke(lambda: backend.edit(target, "甲", "甲", replace_all=True))
+        assert "新旧文本完全一致" in result.error
+    edits = [dict(old_string="甲", new_string="丙"), dict(old_string="乙", new_string="乙")]
+    result = invoke(lambda: backend.batch_edit(target, edits))
+    assert "第 2 项" in result.error and "整批未写入" in result.error
+    assert child.download_files([target])[0].content.decode() == "甲乙"
+    assert not invoke(lambda: backend.edit(target, "甲", "丙")).error
+    assert child.download_files([target])[0].content.decode() == "丙乙"
+
+
+def test_edit_audit_does_not_log_text():
+    from app.run_timing import GraphTimings
+    from app.subagents import _tool_log_summary
+
+    timings = GraphTimings()
+    same = dict(old_string="原始文本", new_string="原始文本")
+    changed = dict(old_string="原始文本", new_string="修改文本")
+    for name, args, key, expected in [
+        ("edit_file", same, "old_equals_new", True),
+        ("edit_file", changed, "old_equals_new", False),
+        ("batch_edit_file", {"edits": [same, changed, same]}, "unchanged_edit_count", 2),
+    ]:
+        timings.on_tool_start({"name": name}, "", run_id="check", inputs=args)
+        child = _tool_log_summary(dict(name=name, args=args, id="call"))
+        for summary in (child, timings.tools["check"][1]):
+            assert summary[key] == expected
+            assert "原始文本" not in str(summary) and "修改文本" not in str(summary)
+
+
+def test_upload_alias_and_repair_are_scoped_to_declared_files(sandbox):
+    path = "/workspace/uploads/" + "a" * 64 + "/小说[source.org].txt"
+    backend, _, _ = workspace_for(sandbox, instructions=f"原著文件路径：{path}。")
+    assert backend.inputs == (path,)
+    alias = "/workspace/.inputs/1"
+    with sandbox.manager.operation(backend.scope) as handle:
+        handle.files.write(path, "第八章")
+    typo = path.replace("a" * 64, "a" * 18 + "5d008" + "a" * 46)
+    for reference in (alias, typo, path.split("[")[0], typo.split("[")[0]):
+        assert backend.read(reference).file_data["content"] == "第八章"
+        assert backend.write(reference, "禁止").error
+    assert backend.read(path.replace("a" * 64, "b" * 64)).error
+    assert backend.grep("第八章", alias).matches
+    assert backend.history_backend().read(alias).error
+    assert path in backend.read("/workspace/uploads/").error
+    assert backend.read("/workspace/uploads/../.inputs/1").error
+
+
+def test_ambiguous_upload_requires_exact_reference(sandbox):
+    first = "/workspace/uploads/" + "a" * 64 + "/小说[source.org].txt"
+    second = first.replace("a" * 64, "a" * 63 + "b")
+    backend, _, _ = workspace_for(sandbox, instructions=f"{first}，{second}")
+    assert backend._path(first) == first
+    assert backend._path("/workspace/.inputs/2") == second
+    with pytest.raises(PermissionError):
+        backend._path(first.replace("a" * 64, "a" * 65))

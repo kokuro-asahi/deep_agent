@@ -50,7 +50,13 @@ def test_main_graph_stops_and_can_continue_next_turn(monkeypatch, stream, mode):
     async def turn():
         args = ([{"role": "user", "content": "查一下"}], "user", "thread", 1, [])
         if stream:
-            events = [event async for event in client.astream_events(*args)]
+            events = []
+            try:
+                async for event in client.astream_events(*args):
+                    events.append(event)
+            finally:
+                if mode == "ignores_stop":
+                    assert all("call-6" not in str(event) for event in events)
             return "".join(event["text"] for event in events if event["type"] == "text")
         return (await client.ainvoke(*args))["message"]
 
@@ -569,3 +575,217 @@ def test_repeat_prompt_respects_tool_availability():
     assert not stopped.tools
     assert "只能用纯文本" in stopped.system_message.text
     assert "原生 tool_calls" not in stopped.system_message.text
+
+def test_same_task_error_counts_once_per_model_response():
+    guard = ExecutionGuard(settings(), None)
+    for attempt in range(3):
+        calls = [dict(name="task", id=f"{attempt}-{index}", args={"description": f"写第{index}段"})
+                 for index in range(5)]
+        guard.begin_task_batch([AIMessage(content="", tool_calls=calls)])
+        for item in calls:
+            guard.observe(item, ToolMessage(tool_call_id=item["id"],
+                          content=json.dumps({"status": "failed", "error": "缺少共享材料"})))
+        assert guard.repeats == attempt + 1
+        assert bool(guard.reason) == (attempt == 2)
+
+
+def test_novel_split_redirects_changing_source_probes_before_dispatch():
+    from types import SimpleNamespace
+
+    guard = ExecutionGuard(settings(), None, active_skill_ids=["小说改编开发助手"])
+    tools = [SimpleNamespace(name=name) for name in ("execute", "read_file", "task")]
+    request = SimpleNamespace(system_message=None, tools=tools, tool_choice=None,
+                              override=lambda **kw: SimpleNamespace(**kw))
+
+    def execute(command, output):
+        call = dict(name="execute", args={"command": command})
+        assert guard.admit(call) is None
+        guard.observe(call, ToolMessage(content=output, tool_call_id="shell"))
+
+    execute("python3 workflow.py split --batch-size 16", "chunk_001 缺失，请补提取\nchunk_002 缺失，请补提取")
+    execute("tail -c 3000 chunks/chunk_002.txt", "ending")
+    assert guard.prepare(request).tools == tools
+    execute("""python3 -c "print(open('原文.txt').read()[120:150])" """, "excerpt")
+    redirected = guard.prepare(request)
+    assert redirected.tools == tools[1:]
+    assert "chunk_001、chunk_002" in redirected.system_message.text
+    guard.observe(dict(name="read_file", args={}), ToolMessage(content="template", tool_call_id="read"))
+    assert guard.prepare(request).tools == tools
+    guard.observe(dict(name="task", args={}), ToolMessage(content="{}", tool_call_id="child"))
+    assert "本批待提取" not in guard.prepare(request).system_message.text
+
+
+def test_child_repeated_edit_requires_inspection_and_preserves_denial_reason():
+    from types import SimpleNamespace
+
+    guard = ExecutionGuard(settings(), None, child=True)
+    tools = [SimpleNamespace(name=name) for name in ("edit_file", "read_file", "batch_edit_file")]
+    request = SimpleNamespace(system_message=None, tools=tools, tool_choice=None,
+                              override=lambda **kw: SimpleNamespace(**kw))
+    edit = dict(name="edit_file", id="edit", args={"file_path": "45-56.md", "old_string": "a", "new_string": "ab"})
+    for i in range(2):
+        assert guard.admit(edit) is None
+        guard.observe(edit, ToolMessage(content="ok", tool_call_id=str(i)))
+        assert guard.prepare(request).tools == (tools if i == 0 else [tools[1]])
+    guard.observe(dict(name="read_file", args={}), ToolMessage(content="ab", tool_call_id="read"))
+    assert guard.prepare(request).tools == tools
+    guard.blocked(edit, "已停止重复调用，请用已有成果收尾")
+    guard.observe(dict(name="edit_file", args={"file_path": "progress.json"}),
+                  ToolMessage(content="ok", tool_call_id="progress"))
+    assert guard.interrupted and not guard.reason
+    assert guard.blocked_reason == "已停止重复调用，请用已有成果收尾"
+
+
+def test_empty_scene_slices_redirect_before_fourth_scan_and_allow_delivery():
+    from types import SimpleNamespace
+
+    guard = ExecutionGuard(settings(max_tool_calls=200, tool_repeat_warning_threshold=5), None)
+    tools = [SimpleNamespace(name=n) for n in ("execute", "write_file")]
+    request = SimpleNamespace(system_message=None, tools=tools, tool_choice=None,
+                              override=lambda **kw: SimpleNamespace(**kw))
+
+    def scan(i):
+        cmd = f"python3 - <<'EOF'\nprint(m.group(1),'|',s[{i}:{i+50}])\nEOF"
+        return dict(name="execute", args={"command": cmd})
+
+    for i in (770, 820, 870):
+        assert guard.admit(scan(i)) is None
+        result = ToolMessage(content="1-01 | \n10-10 | \n\n[Command succeeded with exit code 0]", tool_call_id=str(i))
+        guard.observe(scan(i), result)
+        assert "本页有效场次 0" in result.content
+    prepared = guard.prepare(request)
+    assert "连续 3 次" in prepared.system_message.text
+    assert prepared.tools == tools[1:]
+    assert "切片" in guard.admit(scan(920))
+    assert guard.calls == 3 and not guard.reason
+    write = dict(name="write_file", args={"file_path": "/workspace/report.md"})
+    assert guard.admit(write) is None
+    guard.observe(write, ToolMessage(content="ok", tool_call_id="saved"))
+    assert guard.prepare(request).tools == tools and not guard.reason
+
+
+def test_read_result_warning_resets_on_progress_and_ignores_writes():
+    guard = ExecutionGuard(settings(), None)
+    for i in range(3):
+        guard.observe(dict(name="read_file", args={"offset": i}),
+                      ToolMessage(content="same", tool_call_id=str(i)))
+    assert guard.read_count == 3 and guard.repeats == 1
+    guard.observe(dict(name="read_file", args={"offset": 4}), ToolMessage(content="new", tool_call_id="4"))
+    assert guard.read_count == 1
+    for i in range(6):
+        guard.observe(dict(name="execute", args={"command": f"echo {i} > report"}),
+                      ToolMessage(content="ok", tool_call_id=str(i)))
+    assert not guard.read_count and not guard.reason
+
+
+@pytest.mark.parametrize("child", [False, True])
+def test_progress_survives_message_summary_and_uses_live_plan(child):
+    guard = ExecutionGuard(settings(), None, child=child, user_text="交付报告")
+    todos = [{"content": "整理", "status": "in_progress"}]
+    for path, status in [("/done", "success"), ("/failed", "error")]:
+        guard.observe(dict(name="write_file", args={"file_path": path}),
+                      ToolMessage(content="result", status=status, tool_call_id=path))
+    context = guard.progress_context(todos, True)
+    assert "交付报告" in context and "in_progress" in context
+    assert "/done" in context and "/failed" not in context
+    todos[0]["status"] = "completed"
+    context = guard.progress_context(todos, False)
+    assert "completed" in context and "in_progress" not in context and "write_todos" not in context
+
+
+def test_interleaved_reads_warn_until_results_change_or_file_written():
+    guard = ExecutionGuard(settings(tool_repeat_warning_threshold=3), None)
+
+    def observe(name, content):
+        guard.observe(dict(name=name, args={"file_path": "/a"}),
+                      ToolMessage(content=content, tool_call_id=name))
+
+    for _ in range(2):
+        observe("read_file", "a")
+        observe("grep", "b")
+    observe("read_file", "a")
+    assert "交替读取" in guard.progress_context([], False)
+    observe("read_file", "changed")
+    assert "交替读取" not in guard.progress_context([], False)
+    observe("write_file", "ok")
+    observe("read_file", "a")
+    assert "交替读取" not in guard.progress_context([], False)
+
+
+def test_progress_escalation_uses_results_not_argument_changes():
+    guard = ExecutionGuard(settings(), None)
+    guard.progress.sync_plan([])
+
+    def run(name, i, content, error=False):
+        guard.observe(dict(name=name, args={"offset": i}, id=str(i)),
+                      ToolMessage(content=content, status="error" if error else "success", tool_call_id=str(i)))
+
+    run("read_file", 0, "a")
+    for i in range(1, 21):
+        run("read_file", i, "a")
+        run("list_subagent_tasks", i, "poll")
+        warning = guard.progress.warning()
+        if i < 5:
+            assert not warning
+        elif i in (5, 8, 12, 20):
+            assert {5: "核对目标", 8: "重新评估", 12: "阻塞原因", 20: "是否收尾"}[i] in warning
+    run("grep", 21, "[]")
+    run("execute", 22, "private error", True)
+    assert guard.progress.stalled == 22
+    run("read_file", 23, "new")
+    assert guard.progress.stalled == 0
+    run("write_todos", 24, "ok")
+    assert guard.progress.stalled == 1
+    plan = [{"content": "分析", "status": "completed"}]
+    snap = guard.progress.snapshot(plan)
+    assert snap["calls_since_progress"] == 0 and "private error" not in str(snap)
+    run("write_todos", 25, "ok")
+    assert guard.progress.snapshot(plan)["calls_since_progress"] == 1
+    assert snap["calls_since_progress"] == 0
+
+
+def test_custom_progress_levels_and_bounded_history():
+    from app.task_progress import TaskProgress, thresholds
+
+    assert thresholds("0,1,3,2") == (5, 8, 12, 20)
+    progress = TaskProgress("goal", thresholds("1,2,3,4"))
+    for i in range(150):
+        progress.observe("lookup", i, True, False, str(i))
+        progress.record_file(str(i))
+    progress.observe("lookup", 149, True, False, "again")
+    assert "核对目标" in progress.warning()
+    assert len(progress.seen) == 128 and len(progress.files) == len(progress.evidence) == 5
+
+
+def test_search_progress_ignores_query_echo_and_empty_hits():
+    guard = ExecutionGuard(settings(), None)
+    for i, hits in enumerate([["a"], ["a"], [], ["b"]]):
+        guard.observe(dict(name="bocha_search", args={"query": str(i)}, id=str(i)),
+                      ToolMessage(content=json.dumps({"query": str(i), "results": hits}), tool_call_id=str(i)))
+        assert guard.progress.stalled == [0, 1, 2, 0][i]
+
+
+def test_invalid_task_batch_can_be_corrected_without_consuming_dispatches():
+    guard = ExecutionGuard(settings(), None)
+    for i in range(7):
+        task = dict(name="task", id=str(i), args={"description": '{"version":1, bad}'})
+        reply = guard.blocked(task, guard.admit(task))
+        assert "Invalid JSON" in reply.content and reply.tool_call_id == str(i)
+    assert not guard.pending_tasks and not guard.units and guard.tasks == 0
+    assert not guard.reason and not guard.interrupted and guard.denials == 0
+    assert guard.admit(dict(task, args={"description": "提取第五块"})) is None
+
+
+def test_pending_task_duplicates_do_not_force_handoff():
+    guard = ExecutionGuard(settings(), None)
+    task = dict(name="task", id="first", args={"description": "提取第五块"})
+    assert guard.admit(task) is None
+    for i in range(6):
+        duplicate = dict(task, id=str(i))
+        reply = guard.blocked(duplicate, guard.admit(duplicate))
+        assert "等待已有结果" in reply.content and reply.tool_call_id == str(i)
+    assert guard.tasks == 1 and len(guard.pending_tasks) == 1
+    assert not guard.reason and not guard.interrupted and guard.denials == 0
+    guard.observe(task, ToolMessage(content="failed", status="error", tool_call_id="first"))
+    assert not guard.pending_tasks
+    assert guard.admit(dict(task, id="retry")) is None

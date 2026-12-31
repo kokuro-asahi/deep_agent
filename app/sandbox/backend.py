@@ -1,4 +1,4 @@
-"""DeepAgents 0.7.35 protocol adapter and selected, read-only skills view."""
+"""DeepAgents 0.7.58 protocol adapter and selected, read-only skills view."""
 
 from functools import wraps
 import json
@@ -15,6 +15,8 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 from langgraph.config import get_config
+
+from app.sandbox.edit_validation import UNCHANGED_EDIT, unchanged_edit
 
 from app.errors import AppError, ErrorCode
 
@@ -232,6 +234,8 @@ class TencentSandboxBackend(BaseSandbox):
             _workspace_path(file_path)
         except ValueError as exc:
             return EditResult(error=str(exc))
+        if unchanged_edit(old_string, new_string):
+            return EditResult(error=UNCHANGED_EDIT)
         return super().edit(file_path, old_string, new_string, replace_all)
 
     @session_operation
@@ -276,21 +280,21 @@ SANDBOX_PROMPT = """
 每条 execute 使用新的 Shell 进程，内存变量和 shell 环境不会自动跨调用保留。
 execute 的 timeout 不能突破服务器设置的执行上限；网络下载应设置更短的连接及总超时
 （如 curl --fail --location --connect-timeout 5 --max-time 30），避免长时间阻塞。
-用 ReportLab 生成中文 PDF 时，优先使用当前技能自带的中文 TrueType 字体。
-系统 /usr/share/fonts/opentype/noto/*CJK*.ttc 含 PostScript 轮廓，ReportLab TTFont 不支持，
-不要直接注册，也不要为修复此错误临时从 GitHub 下载大字体。
-无可用中文 TrueType 字体时，可离线使用内置 CID 字体：
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
-将 ParagraphStyle、表格、页眉页脚等中文文本的 fontName 设为 STSong-Light，段落设置 wordWrap="CJK"。
-该 CID 方案依赖阅读器提供中文字体；需要嵌入字体时使用技能内已验证的中文 TTF。
 /skills 为当前会话选中的只读技能；/state 是框架虚拟文件路径，只能通过文件工具读取，Shell 无法访问。
-PPT 等独立 Skill 脚本通过 execute 在沙箱运行；已注册的 MCP、搜索和生图接口仍由服务器调用。
+已注册的 MCP、搜索和生图接口仍由服务器调用。
 脚本生成的文件先写入 /workspace，再用 publish_sandbox_files 交付，核对发布状态及文件名。系统自动提供下载链接和文件卡片，不得在回复中输出或拼接文件地址。
 publish_sandbox_files 只交付已生成文件，不负责渲染、转换或执行脚本。
-子 Agent 可读取分派描述中明确指定的 /workspace 文件，并在自己的 /workspace/subtasks/<task_id>/ 目录交付成果。
-分派时写明输入文件的完整路径；目录授权需以 / 结尾，含空格的路径用反引号包围。
-子 Agent 不提供 execute；PPT 渲染等脚本仍由主 Agent 执行。task 返回摘要和 files 路径，先读取、检查再加工。
 不要启动脱离当前命令的后台进程；命令失败或连接超时时，不要盲目重试有外部副作用的操作。
 """
+
+
+def sandbox_prompt(*, delegation, tv_only):
+    prompt = SANDBOX_PROMPT
+    if not tv_only:
+        prompt += "如自行使用 ReportLab 生成中文 PDF，优先用技能提供的中文 TTF，避免加载不支持的 CJK TTC；可离线使用 CID 字体 STSong-Light。\n"
+    if delegation:
+        prompt += """子 Agent 可读取分派描述中明确指定的 /workspace 文件，并在自己的 /workspace/subtasks/<task_id>/ 目录交付成果。
+分派时写明输入文件的完整路径；目录授权需以 / 结尾，含空格的路径用反引号包围。
+子 Agent 不提供 execute；渲染脚本仍由主 Agent 执行。task 返回摘要和 files 路径，先读取、检查再加工。
+"""
+    return prompt

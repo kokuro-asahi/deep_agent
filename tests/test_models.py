@@ -11,7 +11,7 @@ from pydantic import Field
 from app.agent import AgentClient
 from app.auth import get_current_user
 from app.business_store import business_store
-from app.config import Settings, _model_profiles_env
+from app.config import Settings, _model_profiles_env, _model_temperature
 from app.main import create_app
 from app.model_messages import model_messages
 from app.models import ModelConnectionSpec, available_models, resolve_model, request_model_spec
@@ -349,3 +349,14 @@ def test_switching_models_preserves_checkpoint_and_isolates_other_runs(monkeypat
     else:
         assert runtime.get_agent([], model_id='model-a') is runtime.get_agent([], model_id='model-a')
         assert runtime.get_agent([], model_id='model-a') is not runtime.get_agent([], model_id='model-b')
+
+
+@pytest.mark.parametrize('value, expected', [('0', 0), ('0.75', 0.75), ('bad', 0.2), ('3', 0.2)])
+def test_model_temperature(monkeypatch, settings, value, expected):
+    monkeypatch.setenv('MODEL_TEMPERATURE', value)
+    monkeypatch.setattr(settings, "model_temperature", _model_temperature())
+    monkeypatch.setattr(settings, "openai_api_key", "unit-test-key")
+    monkeypatch.setattr('langchain_openai.ChatOpenAI', lambda **kwargs: kwargs)
+    runtime = AgentRuntime(settings)
+    assert runtime.create_model()['temperature'] == expected
+    assert runtime.create_model(temperature=0)['temperature'] == 0

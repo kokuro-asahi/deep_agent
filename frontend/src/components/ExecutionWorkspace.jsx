@@ -13,6 +13,16 @@ export default function ExecutionWorkspace({ state, workspace, children }) {
   const tasks = state.subagentsEnabled ? state.subtasks : [];
   const completed = state.plan.todos.filter((todo) => todo.status === 'completed').length;
   const active = tasks.filter((task) => ['pending', 'running', 'cancelling'].includes(task.status)).length;
+  const currentRun = state.runId && state.runId !== '-';
+  const visibleTasks = currentRun ? tasks.filter(task => task.parent_run_id === state.runId) : tasks;
+  const runningCount = visibleTasks.filter(task => task.status === 'running').length;
+  const queuedCount = visibleTasks.filter(task => task.status === 'pending').length;
+  const counts = [
+    state.plan.todos.length && `${completed}/${state.plan.todos.length} 步`,
+    visibleTasks.length && `${currentRun ? '本轮' : '会话'}子任务 ${visibleTasks.length}`,
+    runningCount && `${runningCount} 执行中`,
+    queuedCount && `${queuedCount} 排队中`,
+  ].filter(Boolean).join(' · ');
   const hasDetails = !!(state.plan.todos.length || tasks.length || tools.length || state.subtaskError);
   const hasWork = hasDetails || ['running', 'cancelling', 'cancelled', 'failed'].includes(state.plan.status);
   const open = preference ?? (hasDetails && wide && !state.workspaceFiles.open);
@@ -55,7 +65,7 @@ export default function ExecutionWorkspace({ state, workspace, children }) {
         onClick={() => setPreference(!open)}>
         <span className={`execution-indicator${running ? ' running' : failed && !stopped ? ' failed' : ''}`} aria-hidden="true">{running ? '' : stopped ? '■' : failed ? '!' : '✓'}</span>
         <strong>{status}</strong><span className="execution-summary-description">{description}</span>
-        <span className="execution-summary-count">{state.plan.todos.length ? `${completed}/${state.plan.todos.length} 步` : ''}{active ? ` · ${active} 个 Agent 进行中` : ''}</span>
+        <span className="execution-summary-count">{counts}</span>
         <span className="execution-toggle-label">{open ? '收起详情' : '执行详情'} <span aria-hidden="true">{open ? '›' : '‹'}</span></span>
       </button>
     </div>}

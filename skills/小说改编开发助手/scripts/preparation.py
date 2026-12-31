@@ -25,7 +25,7 @@ def prepare_tasks(chunks):
                          "acceptance": ["单个 UTF-8 JSON 对象，仅含 points 和 scenes，长引文用 quote_span"]}],
         }
         save(tasks / (stem + ".json"), contract)
-    print(f"共 {len(entries)} 个独立任务。只为待处理块读取 {tasks}/chunk_NNN.json 作为 task.description，同批并行。")
+    print(f"共 {len(entries)} 个独立任务。使用 batch_task 并行派发本批缺失块，工作目录 {chunks.parent}。")
 
 
 def rows(fields, count=1):

@@ -69,10 +69,9 @@ Phase-one backend for the Agent interface described in the attached API and tech
 
 ## Local Setup
 
-DeepAgents is pinned to stable `0.7.35` (verified 2026-11-11), with compatible
-LangChain/LangGraph dependencies. Upgrade, checkpoint validation, deployment and
-rollback instructions: [DeepAgents migration](docs/migrations/deepagents-0.7.35.md).
-On this host, use the dedicated `deepagent_0734` Conda environment; the old
+DeepAgents is pinned to stable `0.7.58` (verified 2026-12-31), with compatible
+LangChain/LangGraph dependencies. For the previous upgrade, see [DeepAgents migration](docs/migrations/deepagents-0.7.35.md).
+On this host, use the dedicated `deepagent_0758` Conda environment; the old
 `deepagent` Conda environment is shared with another application.
 
 ```bash
@@ -83,8 +82,7 @@ cp .env.example .env
 uvicorn app.main:app --reload
 ```
 
-`bash start.sh` uses Conda environment `deepagent_0734` and port `8089` by default. Set `PORT=8083`
-for the other instance, or `AGENT_PYTHON=/path/to/python` to select an interpreter.
+`bash start.sh` uses Conda environment `deepagent_0758` and port `8089`.
 
 ### PostgreSQL 并发配置
 
@@ -733,7 +731,7 @@ against a running `deepagents` service: once with `MODEL_GUARD_ENABLED=true`,
 then restart with `MODEL_GUARD_ENABLED=false` and run it again.
 
 ```bash
-/opt/miniconda3/envs/deepagent_0734/bin/python scripts/benchmark_latency.py --user-id benchmark-demo --concurrency 5
+/opt/miniconda3/envs/deepagent_0758/bin/python scripts/benchmark_latency.py --user-id benchmark-demo --concurrency 5
 ```
 
 The script reports streaming time to first `message.delta` and total completion

@@ -42,13 +42,18 @@ class TaskOutput(BaseModel):
     def relative_path(cls, value):
         if value is None:
             return None
+        value = value.removeprefix("./")
         if value == "无文件交付":
             raise ValueError("仅回复任务请设置 delivery=reply 并省略 path")
         path = PurePosixPath(value)
         if (path.is_absolute() or ".." in path.parts or str(path) in {".", ""}
-                or str(path) != value or "\\" in value or any(ord(c) < 32 for c in value)
-                or path.parts[0] in {"progress.json", "final_response.md", ".internal"}):
+                or str(path) != value or "\\" in value or any(ord(c) < 32 for c in value)):
             raise ValueError("交付文件必须是任务成果目录内的相对路径")
+        if path.parts[0] in {"progress.json", "final_response.md", ".internal"}:
+            raise ValueError(
+                f"{path.parts[0]} 是系统保留路径，不能列入 outputs。"
+                "系统自动创建 progress.json，若需另交业务进度，请改用 coverage.json 等独立文件名"
+            )
         return value
 
 

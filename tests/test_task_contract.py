@@ -50,6 +50,20 @@ def test_contract_outputs_cannot_escape_directory_or_overwrite_system_files(path
         parse_task_contract(json.dumps(contract(outputs=[{"id": "a", "path": path, "acceptance": ["完整"]}])))
 
 
+def test_writer_outputs_normalize_relative_paths_and_explain_reserved_checkpoint():
+    outputs = [dict(id="scene", path="./act2a.md", acceptance=["正文"]),
+               dict(id="coverage", path="./progress.json", acceptance=["覆盖场次"])]
+    with pytest.raises(ValueError, match=r"outputs.1.path.*progress.json.*系统保留.*coverage.json") as error:
+        parse_task_contract(json.dumps(contract(outputs=outputs)))
+    assert "outputs.0.path" not in str(error.value)
+    outputs[1]["path"] = "coverage.json"
+    parsed = parse_task_contract(json.dumps(contract(outputs=outputs)))
+    assert [item.path for item in parsed.outputs] == ["act2a.md", "coverage.json"]
+    outputs[1]["path"] = "act2a.md"
+    with pytest.raises(ValueError, match="路径不能重复"):
+        parse_task_contract(json.dumps(contract(outputs=outputs)))
+
+
 def test_contract_rejects_duplicate_unit_ids():
     outputs = [dict(id="same", path=path, acceptance=["完整"]) for path in ("a.md", "b.md")]
     with pytest.raises(ValueError, match="子任务模板无效"):
@@ -308,3 +322,44 @@ def test_skill_input_preflight_uses_selected_readonly_catalog(sandbox):
         backend.preflight_inputs(parsed)
     parsed.inputs[0].required = False
     backend.preflight_inputs(parsed)
+
+
+def test_shared_input_failure_and_repair_before_enqueue(sandbox, monkeypatch):
+    from langchain_core.messages import ToolMessage
+    from app.agent_execution_guard import ExecutionGuard, current_guard
+    from app.agent import _tool_callback_record
+    from app.tool_sse import tool_trace_sse_event
+
+    config = settings(sandbox_enabled=True)
+    queue = MemoryQueue()
+    monkeypatch.setattr("app.subagents.get_settings", lambda: config)
+    monkeypatch.setattr("app.subagents.subagent_store", queue)
+    monkeypatch.setattr("app.run_guard.get_run_guard", sandbox.guard)
+    monkeypatch.setattr("app.subagents.subagent_worker.runtime",
+                        SimpleNamespace(get_sandbox_manager=lambda: sandbox.manager))
+    guard = ExecutionGuard(config, None)
+    calls = [{"name": "task", "id": str(i), "args": {"subagent_type": "writer",
+              "description": json.dumps(contract(objective=f"写作第{i}段"))}} for i in range(5)]
+    batch = AIMessage(content="", tool_calls=calls)
+    token = current_guard.set(guard)
+    try:
+        guard.begin_task_batch([batch])
+        for call in calls:
+            with pytest.raises(ValueError, match="文件或目录不存在") as exc:
+                start_task(SCOPE, "writer", call["args"]["description"])
+            result = ToolMessage(name="task", tool_call_id=call["id"],
+                                 content=json.dumps({"status": "failed", "error": str(exc.value)}))
+            guard.observe(call, result)
+            event, data = tool_trace_sse_event("parent", {"role": "tool_callback",
+                                                           "content": [_tool_callback_record(result)]})
+            assert event == "tool.call.failed" and "不存在" in data["error"]["message"]
+        assert not queue.rows and guard.repeats == 1 and not guard.reason
+        path = contract()["inputs"][0]["path"]
+        assert guard.admit({"name": "write_file", "args": {"file_path": path}}) is None
+        with sandbox.manager.operation(SCOPE) as handle:
+            handle.files.write(path, "已补齐")
+        guard.begin_task_batch([batch])
+        start_task(SCOPE, "writer", calls[0]["args"]["description"])
+        assert len(queue.rows) == 1
+    finally:
+        current_guard.reset(token)

@@ -483,7 +483,7 @@ button.workspace-file-row:disabled { opacity: .55; cursor: default; }
   .execution-panel { position: absolute; z-index: 12; inset: 0 0 0 auto; width: var(--execution-panel-width, 344px); box-shadow: -15px 0 50px #1b34431a; }
   .execution-backdrop { position: absolute; z-index: 11; inset: 0; display: block; padding: 0; border: 0; background: #21364526; }
   .execution-summary-description { display: none; }
-  .execution-summary-count { flex: 1; }
+  .execution-summary-count { flex: 1; min-width: 0; white-space: normal; }
   .execution-toggle-label { margin-left: auto; }
 }
 @media (max-width: 760px) {

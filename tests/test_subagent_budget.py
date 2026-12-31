@@ -207,3 +207,54 @@ def test_full_budget_of_sequential_calls_leaves_graph_steps_for_final_response(s
     assert len(model.received) == limit + 1
     assert len(row["files"]) == limit + 1
 
+
+
+def test_reply_search_survives_multiple_summaries(sandbox, monkeypatch, events):
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    class SummaryModel(ToolModel):
+        def _generate(self, messages, *args, **kwargs):
+            if len(messages) == 1 and "文件覆盖" in messages[0].text:
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="已有部分依据"))])
+            if len(self.received) == 8:
+                last = messages[-1]
+                assert any("近期新增结果" in m.text and "bocha_search" in m.text for m in messages[1:])
+                assert "read_tool_result" in last.text and "深处证据" not in last.text
+                self.received.append(list(messages))
+                read = call("read_tool_result", "read-page", result_id=last.id, offset=1800)
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[read]))])
+            return super()._generate(messages, *args, **kwargs)
+
+    def bocha_search(query: str) -> dict:
+        """Search public sources."""
+        return {"query": query, "count": 4, "results": [
+            {"title": "示例", "snippet": "资料" * 380} for _ in range(3)
+        ] + [{"title": "末项", "snippet": "补充" * 350 + "深处证据"}]}
+
+    instructions = json.dumps({"version": 1, "delivery": "reply", "objective": "调查资料",
+                               "outputs": [{"id": "facts", "acceptance": ["归纳结论"]}]})
+    backend, queue, row = workspace_for(sandbox, instructions=instructions)
+    assert backend.reply_only
+    archive = backend.history_backend()
+    assert archive.write(backend.directory + "/report.md", "拒绝").error
+    assert backend.write(archive.directory + "/session_x.md", "拒绝").error
+    config = settings(sandbox_enabled=True, subagent_max_tool_calls=12, agent_summary_trigger_tokens=1)
+    runtime = AgentRuntime(config)
+    runtime.sandbox_manager = sandbox.manager
+    model = SummaryModel(responses=[
+        AIMessage(content="", tool_calls=[call("bocha_search", str(i), query=f"调查主题{i}")])
+        for i in range(8)
+    ] + [AIMessage(content="已完成调查并整理全部结论")])
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [bocha_search])
+    worker = SubagentWorker(config, queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    finished = queue.rows[row["task_id"]]
+    assert finished["status"] == "completed", finished["error"]
+    summaries = [e for e in events if e["event_name"] == "subagent.summary"]
+    assert len(summaries) >= 2
+    assert all(e["output_summary"]["archived"] for e in summaries)
+    assert "调查主题0" in model.received[-1][0].text
+    assert "深处证据" in model.received[-1][-1].text
+    assert not finished.get("files")

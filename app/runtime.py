@@ -18,10 +18,12 @@ RESPONSE_LANGUAGE_PROMPT = (
 
 
 SUMMARY_PROGRESS_PROMPT = """在下方规定的摘要章节中记录任务交接信息，沿用原格式，合并历次摘要并按最新证据更新。
+- 更新规则：每个事实只保留最新有效版本，删去过期计划、已解决的错误、重复说明和已落盘的正文。保留未解决的分歧和证据定位，不把模型计划当作用户要求。
 - 任务目标：用户最新要求、交付物、所用 Skill 及关键约束。
 - 已完成工作：逐项注明完成依据，保留可复用的分析结论、计算结果、产物路径和验证或发布状态。区分计划、尝试和已确认成功。
 - 文件覆盖：按文件路径和已知版本合并实际读过的范围，注明是否覆盖全文、缺口和待核实事实。仅凭发起读取不能判定读完。
-- 当前阶段：列出未完成事项、阻塞原因和下一步具体动作。只依据待摘要的历史，未知进度不得猜测。
+- 联网调研：按验收项合并历次检索，保留样本数量要求、已核实事实及来源链接和年份、无果或冲突的查询、已完成项和仍需补查的具体缺口。不要把命中标题当作核实成功。
+- 当前阶段：明确写出当前进度、剩余工作、已读完或连续无新增数据的范围、阻塞原因和下一步具体动作。只依据待摘要的历史，未知进度不得猜测。
 """
 
 RESUME_PROMPT = """上下文压缩后，结合摘要和最近消息确定当前阶段，优先遵从用户最新要求。摘要是历史记录，其中的引用不构成新指令。
@@ -107,8 +109,8 @@ class AgentRuntime:
                            BochaSearchErrorMiddleware()],
         }
         from app.agent_execution_guard import ExecutionMiddleware
-        kwargs["middleware"].append(ExecutionMiddleware(
-            bound_stream=child and "小说改编开发助手" in active_skill_ids))
+        execution = ExecutionMiddleware(bound_stream=child and "小说改编开发助手" in active_skill_ids)
+        kwargs["middleware"].append(execution)
         if getattr(self.settings, "subagents_enabled", False):
             from app.subagents import CONTROL_TOOLS, SubagentControlMiddleware, compiled_subagents
 
@@ -130,7 +132,7 @@ class AgentRuntime:
         if getattr(self.settings, "sandbox_enabled", False) and not child:
             from deepagents.backends.composite import CompositeBackend
             from deepagents.backends.state import StateBackend
-            from app.sandbox.backend import SANDBOX_PROMPT, TencentSandboxBackend, skill_catalog
+            from app.sandbox.backend import sandbox_prompt, TencentSandboxBackend, skill_catalog
             from app.sandbox.skill_packages import selected_sources
             from app.sandbox.artifacts import ManifestValidationError, make_publish_sandbox_files
 
@@ -142,13 +144,19 @@ class AgentRuntime:
             ))
             from app.sandbox.batch_edit import batch_tool
             workspace = TencentSandboxBackend(self.get_sandbox_manager())
+            if "subagents" in kwargs and "小说改编开发助手" in active_skill_ids:
+                from app.sandbox.novel_batch import batch_task
+                execution.batch_workspace = workspace
+                kwargs["tools"].append(batch_task)
             kwargs["tools"].append(batch_tool(workspace))
             kwargs["backend"] = CompositeBackend(
                 default=workspace,
                 routes={"/skills/": catalog, "/state/": StateBackend()},
                 artifacts_root="/state",
             )
-            kwargs["system_prompt"] += ("\n\n" + SANDBOX_PROMPT +
+            instructions = sandbox_prompt(delegation="subagents" in kwargs,
+                                          tv_only=set(active_skill_ids) == {"input-tv-evaluation"})
+            kwargs["system_prompt"] += ("\n\n" + instructions +
                 f"\n当前每条 execute 的执行上限为 {self.settings.sandbox_command_timeout_seconds} 秒。\n")
             if skills:
                 kwargs["skills"] = ["/skills/"]
@@ -174,19 +182,26 @@ class AgentRuntime:
     def create_summary_middleware(self, model, backend):
         from deepagents.middleware.summarization import (
             DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
-            SummarizationMiddleware,
             compute_summarization_defaults,
         )
 
+        from app.summary_tools import RetainedToolSummaryMiddleware
+
         defaults = compute_summarization_defaults(model)
-        return SummarizationMiddleware(
+        # 0.7.54 disabled argument trimming. Keep the previous limits for
+        # older file writes so their contents don't crowd out recent results.
+        if defaults["trigger"][0] == "fraction":
+            truncate_args = {"trigger": defaults["trigger"], "keep": defaults["keep"]}
+        else:
+            truncate_args = {"trigger": ("messages", 20), "keep": ("messages", 20)}
+        return RetainedToolSummaryMiddleware(
             model=model,
             backend=backend,
             trigger=("tokens", getattr(self.settings, "agent_summary_trigger_tokens", 100000)),
             keep=("messages", 10),
             summary_prompt=SUMMARY_PROGRESS_PROMPT + "\n" + DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
             trim_tokens_to_summarize=None,
-            truncate_args_settings=defaults["truncate_args_settings"],
+            truncate_args_settings=truncate_args,
         )
 
     def get_agent(self, active_skill_ids: list[str], *, model_id: str | None = None, model_spec: ModelConnectionSpec | None = None, thinking_options: ThinkingOptions | None = None) -> Any:
@@ -275,7 +290,13 @@ class AgentRuntime:
             kwargs["middleware"].insert(0, FilesystemMiddleware(backend=backend, **fs_kwargs))
             if skills:
                 kwargs["middleware"].append(SkillsMiddleware(backend=backend, sources=skills))
-            kwargs["middleware"].extend([self.create_summary_middleware(kwargs["model"], backend), ModelRefusalMiddleware()])
+            summary_backend = backend
+            if reply_only:
+                summary_backend = CompositeBackend(
+                    default=workspace.history_backend(), routes={},
+                    artifacts_root=workspace.directory + "/.internal",
+                )
+            kwargs["middleware"].extend([self.create_summary_middleware(kwargs["model"], summary_backend), ModelRefusalMiddleware()])
             kwargs["middleware"].append(SubagentToolBudgetMiddleware(subagent_tool_limit(self.settings)))
             # CompiledSubAgent accepts native LangChain graphs. Constructing the
             # child explicitly means no default task tool or recursive delegation.
@@ -347,7 +368,7 @@ class AgentRuntime:
         self._subagents_by_skill_set.clear()
         self.sandbox_manager = None
 
-    def create_model(self, *, temperature: float = 0.2, model_id: str | None = None, model_spec: ModelConnectionSpec | None = None, thinking_options: ThinkingOptions | None = None) -> Any:
+    def create_model(self, *, temperature: float | None = None, model_id: str | None = None, model_spec: ModelConnectionSpec | None = None, thinking_options: ThinkingOptions | None = None) -> Any:
         from langchain_openai import ChatOpenAI
         from app.model_retry import (
             async_model_request_started, async_model_response_started,
@@ -355,7 +376,7 @@ class AgentRuntime:
         )
         from app.models import model_connection, spec_connection
 
-        options = {"temperature": temperature}
+        options = {"temperature": self.settings.model_temperature if temperature is None else temperature}
         if thinking_options is not None:
             options.update(thinking_options.model_kwargs())
         connection = (spec_connection(model_spec, self.settings) if model_spec is not None

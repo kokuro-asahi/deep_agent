@@ -12,6 +12,7 @@ from email.utils import parsedate_to_datetime
 import httpx
 from openai import APIConnectionError, APIError, APITimeoutError
 
+from app.config import get_settings
 from app.run_cancellation import check_cancelled, wait_or_cancel
 
 PROVIDER_ERRORS = (APIError, httpx.TransportError)
@@ -19,7 +20,7 @@ logger = logging.getLogger(__name__)
 MAX_RETRIES = 3
 DEFAULT_DELAY = 2.0
 MAX_DELAY = 60.0
-FIRST_TOKEN_TIMEOUT = 500.0
+FIRST_TOKEN_TIMEOUT = get_settings().model_first_token_timeout_seconds
 STREAM_IDLE_TIMEOUT = 60.0
 MODEL_CALL_TIMEOUT = 600.0
 

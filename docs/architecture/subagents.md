@@ -5,7 +5,7 @@
 
 ## 官方接口与实现选择
 
-核对项目安装的 `deepagents==0.7.35` 源码及官方说明：
+核对项目安装的 `deepagents==0.7.58` 源码及官方说明：
 
 - [Subagents](https://docs.langchain.com/oss/python/deepagents/subagents)：`SubAgent` 与 `CompiledSubAgent` 通过 `task` 调用，结果自动回到父 agent；同轮多个调用可以并行。
 - [Async subagents](https://docs.langchain.com/oss/python/deepagents/async-subagents)：独立后台会话使用 Agent Protocol 服务；同部署 ASGI 传输也需要 Agent Server 的图注册与运行环境。
@@ -143,7 +143,7 @@ pending → cancelled
 running → cancelling → cancelled
 ```
 
-- `SUBAGENT_CONCURRENCY` 默认 4，范围 1–16，按用户计算，同一用户跨线程和进程共享额度。运行中和取消中的任务占用额度，排队数量不限。
+- `SUBAGENT_CONCURRENCY` 默认 4，最小值为 1，配置值直接决定每用户的并发上限，同一用户跨线程和进程共享额度。运行中和取消中的任务占用额度，排队数量不限。
   领取任务时先用 `FOR UPDATE SKIP LOCKED` 选取可执行任务，再按用户获取事务锁并重新检查额度。事务提交后释放锁。
   主 Agent 每轮收到当前用户的并发上限，用于主动规划并行分工；该数值不表示当前空闲容量。
   有共同依据且可独立验收的多个任务，应在同一轮发起多个原生 `task` 调用；

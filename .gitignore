@@ -1,6 +1,8 @@
 .env
 .env.*
 !.env.example
+/deepagent-interface-*.tar.gz
+/deepagent_interface-*.tar.gz
 .git-local/
 __pycache__/
 .pytest_cache/

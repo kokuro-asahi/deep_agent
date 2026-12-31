@@ -33,8 +33,12 @@ def tool_trace_sse_event(run_id: str, message: dict[str, Any]) -> tuple[str, dic
     if role != "tool_callback":
         return None
 
-    if record.get("status") == "error":
+    result = tool_result_content(record.get("result"))
+    failed_task = tool_type == "task" and isinstance(result, dict) and result.get("status") == "failed"
+    if failed_task or record.get("status") == "error":
         payload = tool_result_content(record.get("error") or record.get("result"))
+        if failed_task:
+            payload = result.get("error")
         message_text = payload if isinstance(payload, str) else "工具调用失败"
         return (
             "tool.call.failed",
@@ -43,6 +47,7 @@ def tool_trace_sse_event(run_id: str, message: dict[str, Any]) -> tuple[str, dic
                 "tool_call_id": tool_call_id,
                 "tool_type": tool_type,
                 "error": error_info(ErrorCode.TOOL_CALL_FAILED, message_text, retryable=True),
+                **({"result": result} if failed_task else {}),
             },
         )
     return (
@@ -51,7 +56,7 @@ def tool_trace_sse_event(run_id: str, message: dict[str, Any]) -> tuple[str, dic
             "run_id": run_id,
             "tool_call_id": tool_call_id,
             "tool_type": tool_type,
-            "result": tool_result_content(record.get("result")),
+            "result": result,
         },
     )
 

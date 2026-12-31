@@ -144,10 +144,25 @@ def validate_workspace(work_dir):
         errors.append("public_opinion.has_public_feedback: 必须是布尔值")
     minimum = 1 if has_feedback else 0
     rows(po, "source_overview", "platform sample note source", "public_opinion", minimum)
-    tags = rows(po, "tags", "label sentiment", "public_opinion", 0)
-    for tag in tags:
-        if tag.get("sentiment") not in ("positive", "neutral", "negative") or type(tag.get("tier")) is not int or tag["tier"] not in (1, 2, 3):
-            errors.append("public_opinion.tags: 非法情感或权重")
+    rows(po, "tags", "label", "public_opinion", 0)
+    tags = po.get("tags")
+    invalid = {"sentiment": [], "tier": []}
+    for index, tag in enumerate(tags if isinstance(tags, list) else []):
+        if not isinstance(tag, dict):
+            continue
+        if tag.get("sentiment") not in ("positive", "neutral", "negative"):
+            invalid["sentiment"].append(index)
+        if type(tag.get("tier")) is not int or tag["tier"] not in (1, 2, 3):
+            invalid["tier"].append(index)
+    for field, rule in (
+        ("sentiment", "必须为 positive、neutral 或 negative"),
+        ("tier", "必须为整数 1、2 或 3，不能用 weight 代替"),
+    ):
+        indices = invalid[field]
+        if indices:
+            positions = ", ".join(map(str, indices[:10])) + ("…" if len(indices) > 10 else "")
+            errors.append(f"public_opinion.tags: {len(indices)} 项的 {field} 无效（下标 {positions}）。"
+                          f"请修改 public_opinion.json，{field} {rule}")
     rows(po, "topics", "focus summary quote source", "public_opinion", minimum)
     rows(po, "adaptation_actions", "action feedback plan", "public_opinion", minimum)
     ratio = po.get("sentiment_ratio")

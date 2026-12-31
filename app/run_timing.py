@@ -11,6 +11,9 @@ from time import perf_counter
 
 from langchain_core.callbacks import BaseCallbackHandler
 
+from app.active_context import context_stats
+from app.usage import usage_from_messages, normalize_usage
+from app.sandbox.edit_validation import edit_summary
 from app.model_retry import current_attempt, PROVIDER_ERRORS
 from app.credential_redaction import redact_credentials
 from app.observability import (
@@ -144,9 +147,24 @@ class GraphTimings(BaseCallbackHandler):
         self.rows = []
         self.lock = Lock()
 
+    def record_compression(self, updates):
+        for update in updates.values():
+            event = update.get("_summarization_event") if isinstance(update, dict) else None
+            if not isinstance(event, dict):
+                continue
+            size, cutoff = event.get("created_at_index"), event.get("cutoff_index")
+            output = {"archived": bool(event.get("file_path"))}
+            if isinstance(size, int) and isinstance(cutoff, int):
+                output.update(history_messages=size, retained_messages=max(0, size - cutoff))
+            with self.lock:
+                self._append((Timing(), {}, output), "context", "context.compressed", "completed")
+
     def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
+        stats = context_stats(messages)
         with self.lock:
-            info = {"model_call_id": str(run_id)}
+            info = {"model_call_id": str(run_id), "context": stats}
+            if (kwargs.get("metadata") or {}).get("lc_source") == "summarization":
+                info["summarization"] = True
             output = {"retry_count": 0, "retry_wait_ms": 0}
             if attempt := current_attempt.get():
                 attempt.call_id = str(run_id)
@@ -200,7 +218,7 @@ class GraphTimings(BaseCallbackHandler):
 
     def on_llm_end(self, response, *, run_id, **kwargs):
         # Keep identifiers for joining trace events, never prompt or response bodies.
-        generations = getattr(response, "generations", None)
+        generations = getattr(response, "generations", None) or []
         if generations and generations[0]:
             message = getattr(generations[0][0], "message", None)
             calls = getattr(message, "tool_calls", None)
@@ -211,7 +229,16 @@ class GraphTimings(BaseCallbackHandler):
                             call["id"] for call in calls
                             if isinstance(call, dict) and isinstance(call.get("id"), str) and call["id"]
                         ]
-        self._finish(self.models, run_id, "model", "model.call", "completed")
+        usage = usage_from_messages([getattr(g, "message", None)
+                                     for batch in generations for g in batch[:1]])
+        if not usage["total_tokens"]:
+            raw = getattr(response, "llm_output", None) or {}
+            usage = normalize_usage(raw.get("token_usage") or raw.get("usage"))
+        with self.lock:
+            if entry := self.models.pop(run_id, None):
+                if usage["total_tokens"]:
+                    entry[2].update(usage)
+                self._append(entry, "model", "model.call", "completed")
 
     def on_llm_error(self, error, *, run_id, **kwargs):
         with self.lock:
@@ -227,6 +254,7 @@ class GraphTimings(BaseCallbackHandler):
         with self.lock:
             self.tools[run_id] = (Timing(), {
                 "tool_run_id": str(run_id), "tool_call_id": tool_call_id, "tool_name": name,
+                **edit_summary(name, kwargs.get("inputs")),
             }, {})
 
     def on_tool_end(self, output, *, run_id, **kwargs):

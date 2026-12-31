@@ -1,6 +1,7 @@
 """Task-scoped file access to the parent's sandbox, without a shell tool."""
 
 from contextlib import contextmanager
+from os.path import commonprefix
 import json
 from pathlib import PurePosixPath
 import re
@@ -12,6 +13,8 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 from app.task_contract import parse_task_contract
+
+from app.sandbox.edit_validation import UNCHANGED_EDIT, unchanged_edit
 
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -31,7 +34,8 @@ def material_paths(instructions):
     slash grants access to a directory tree; otherwise the grant covers exactly
     one path.
     """
-    paths = re.findall(r"`(/workspace/[^`\n]+)`|(/workspace/[^\s`\"'<>\[\]{}()（），。；：、]+)", instructions)
+    # Keep bracketed filename components such as book[source.org].txt.
+    paths = re.findall(r"`(/workspace/[^`\n]+)`|(/workspace/(?:[^\s`\"'<>\[\]{}()（），。；：、]|\[[^\[\]/\s`]+\](?=\.\w))+)", instructions)
     return tuple(dict.fromkeys(quoted or bare.rstrip(",;.") for quoted, bare in paths))
 
 
@@ -86,6 +90,16 @@ class SubagentWorkspaceBackend(BackendProtocol):
         self.inputs = (tuple(item.path for item in contract.inputs) if contract is not None
                        else material_paths(row["instructions"]))
 
+    def history_backend(self):
+        """Private capability for the summarizer. Never expose it to file tools."""
+        from copy import copy
+
+        history = copy(self)
+        history.directory = self.directory + "/.internal/conversation_history"
+        history.inputs = ()
+        history.reply_only = False
+        return history
+
     def preflight_inputs(self, contract):
         """Check declared required material before spending model calls."""
         # Skill reads use the same read-only routes as AgentRuntime.get_subagent.
@@ -115,23 +129,68 @@ class SubagentWorkspaceBackend(BackendProtocol):
             for item in contract.inputs:
                 if not item.required or item.path.startswith("/skills/"):
                     continue
-                path = self._path(item.path)
-                try:
-                    self._check_path(transport, path)
-                    program = "\n".join([
-                        "import pathlib",
-                        f"p=pathlib.Path({path!r})",
-                        "assert p.is_dir()" if item.path.endswith("/") else "assert p.is_file()",
-                        "next(p.iterdir(), None)" if item.path.endswith("/") else "p.open('rb').close()",
-                    ])
-                    if transport.execute("python3 -c " + shlex.quote(program)).exit_code:
-                        raise PermissionError("材料不存在或不可读取")
-                except PermissionError as exc:
-                    failure = f"必读输入不可用：{item.path}；{exc}"
+                self._path(item.path)
+                failure = self.check_input(transport, item.path)
+                if failure:
                     break
         # Expected input gaps are domain failures, not sandbox transport errors.
         if failure is not None:
             raise ValueError(failure)
+
+    @staticmethod
+    def check_input(transport, path):
+        try:
+            SubagentWorkspaceBackend._validate_path(transport, path.rstrip("/"), False, path.endswith("/"))
+        except PermissionError as exc:
+            return f"必读输入不可用：{path}；{exc}"
+        program = "\n".join([
+            "import pathlib, stat",
+            f"p=pathlib.Path({path!r})",
+            "mode=p.stat().st_mode",
+            "next(p.iterdir(), None)" if path.endswith("/") else
+            "assert stat.S_ISREG(mode); p.open('rb').close()",
+        ])
+        result = transport.execute("python3 -c " + shlex.quote(program))
+        if result.exit_code:
+            reason = "读取检查失败"
+            for kind, detail in (("FileNotFoundError", "文件或目录不存在"),
+                                 ("PermissionError", "没有读取权限"),
+                                 ("NotADirectoryError", "路径不是目录"),
+                                 ("AssertionError", "路径不是普通文件")):
+                if kind in result.output:
+                    reason = detail
+                    break
+            return f"必读输入不可用：{path}；{reason}"
+        return None
+
+    @property
+    def input_aliases(self):
+        # Derive from live grants so the history backend never inherits aliases.
+        uploads = [value for value in self.inputs
+                   if re.fullmatch(r"/workspace/uploads/[a-f0-9]{64}/[^/\\\x00-\x1f]+", value)
+                   and not value.endswith(("/.", "/.."))]
+        return {f"/workspace/.inputs/{i}": value for i, value in enumerate(uploads, 1)}
+
+    def _resolve_input(self, path):
+        aliases = self.input_aliases
+        if path in aliases:
+            return aliases[path]
+        # Only repair upload references, never search the sandbox for candidates.
+        match = re.fullmatch(r"/workspace/uploads/([a-f0-9]{56,72})/([^/]+)", path)
+        if not match:
+            return path
+        folder, name = match.groups()
+        candidates = [value for value in aliases.values()
+                      if name == PurePosixPath(value).name
+                      or name == re.sub(r"\[[^\[\]]+\]\.\w+$", "", PurePosixPath(value).name)]
+        if len(candidates) != 1:
+            return path
+        expected = PurePosixPath(candidates[0]).parent.name
+        # Accept a single short insertion, deletion or substitution.
+        start = len(commonprefix([folder, expected]))
+        suffix = commonprefix([folder[start:][::-1], expected[start:][::-1]])
+        difference = max(len(folder), len(expected)) - start - len(suffix)
+        return candidates[0] if difference <= 8 else path
 
     def _path(self, path, *, write=False):
         if write and self.reply_only:
@@ -145,8 +204,14 @@ class SubagentWorkspaceBackend(BackendProtocol):
             str(p) == value.rstrip("/") or (value.endswith("/") and p.is_relative_to(value))
             for value in self.inputs
         ))
+        if not allowed and not write:
+            resolved = self._resolve_input(str(p))
+            if resolved in self.inputs:
+                return resolved
         if not allowed or (write and str(p) == self.directory):
             hint = "请使用成果目录下的完整文件路径" if write else "请直接指定获准的输入文件完整路径，不能搜索其父目录"
+            if not write and self.inputs:
+                hint += "。获准输入：" + json.dumps(self.input_aliases or self.inputs, ensure_ascii=False)
             raise PermissionError(f"只能读取分派描述中的材料，并在 {self.directory}/ 下写入成果。{hint}")
         return str(p)
 
@@ -158,6 +223,10 @@ class SubagentWorkspaceBackend(BackendProtocol):
         directory_allowed = p.is_relative_to(self.directory) or any(
             value.endswith("/") and p.is_relative_to(value) for value in self.inputs
         )
+        self._validate_path(transport, path, recursive, directory_allowed)
+
+    @staticmethod
+    def _validate_path(transport, path, recursive, directory_allowed):
         program = "\n".join([
             "import os,pathlib,stat",
             f"p=pathlib.Path({path!r})",
@@ -213,6 +282,8 @@ class SubagentWorkspaceBackend(BackendProtocol):
         return self._call("write", WriteResult, file_path, content, write=True)
 
     def edit(self, file_path, old_string, new_string, replace_all=False):
+        if unchanged_edit(old_string, new_string):
+            return EditResult(error=UNCHANGED_EDIT)
         if len(new_string.encode()) > MAX_FILE_BYTES:
             return EditResult(error="单个任务文件不能超过 10 MiB")
         return self._call("edit", EditResult, file_path, old_string, new_string, replace_all, write=True)
@@ -315,3 +386,19 @@ def _async_method(name):
 
 for _name in ("ls", "read", "write", "edit", "delete", "glob", "grep", "upload_files", "download_files"):
     setattr(SubagentWorkspaceBackend, "a" + _name, _async_method(_name))
+
+def check_shared_inputs(manager, scope, contract, guard):
+    """Check shared workspace dependencies once per model response before enqueue."""
+    paths = [item.path for item in contract.inputs if item.required and item.path in guard.shared_inputs]
+    if not paths:
+        return
+    with guard.input_lock:
+        pending = set(paths).difference(guard.input_checks)
+        if pending:
+            with manager.operation(scope, write=False) as sandbox:
+                transport = _FileTransport(manager, sandbox)
+                for path in sorted(pending):
+                    guard.input_checks[path] = SubagentWorkspaceBackend.check_input(transport, path)
+        failures = [guard.input_checks[path] for path in sorted(set(paths)) if guard.input_checks[path]]
+    if failures:
+        raise ValueError("；".join(failures) + "。请先补齐材料或更正路径，再重新派发。")

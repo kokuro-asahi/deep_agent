@@ -291,8 +291,8 @@ def split_web_recovery(text: str, start: int = 0) -> list[Chunk]:
     return split_web_recovery(text[:middle], start) + split_web_recovery(text[middle:], start + middle)
 
 
-def _resume_status(output_dir: str, text: str, profile: str = "default") -> tuple[bool, str]:
-    """Validate that an existing split belongs to this exact normalized input."""
+def _resume_status(output_dir: str, text: str | None, profile: str = "default", *, sources=None) -> tuple[bool, str]:
+    """Verify the split and optionally retain the exact text used for validation."""
     manifest_path = os.path.join(output_dir, "split_manifest.json")
     if not os.path.isfile(manifest_path):
         return False, "目录非空但缺少 split_manifest.json"
@@ -305,11 +305,13 @@ def _resume_status(output_dir: str, text: str, profile: str = "default") -> tupl
         return False, "split_manifest.json 顶层不是对象"
     if manifest.get("manifest_version") != MANIFEST_VERSION:
         return False, "旧 manifest 没有可靠输入指纹；请改用新的空输出目录"
-    expected_hash = _sha256_text(text)
-    if manifest.get("source_sha256") != expected_hash:
-        return False, "现有 manifest 属于另一份输入（SHA-256 不一致）"
-    if manifest.get("total_chars") != len(text):
-        return False, "现有 manifest 的 total_chars 与输入不一致"
+    if text is not None:
+        expected_hash = _sha256_text(text)
+        if manifest.get("source_sha256") != expected_hash:
+            return False, "现有 manifest 属于另一份输入（SHA-256 不一致）"
+        if manifest.get("total_chars") != len(text):
+            return False, "现有 manifest 的 total_chars 与输入不一致"
+    combined = hashlib.sha256()
     params = manifest.get("split_params")
     expected_params = SPLIT_PROFILES.get(profile)
     if expected_params is None or manifest.get("execution_profile", "default") != profile:
@@ -334,8 +336,10 @@ def _resume_status(output_dir: str, text: str, profile: str = "default") -> tupl
         if item.get("start_char") != cursor:
             return False, f"{expected_name} 的 start_char 与前一块不连续"
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                char_count = len(handle.read())
+            with open(path, "rb") as handle:
+                raw = handle.read()
+            chunk = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            char_count = len(chunk)
         except (OSError, UnicodeDecodeError) as exc:
             return False, f"{expected_name} 无法读取：{exc}"
         if item.get("char_count") != char_count:
@@ -344,10 +348,15 @@ def _resume_status(output_dir: str, text: str, profile: str = "default") -> tupl
             return False, f"{expected_name} 超过当前模式的单块上限"
         if item.get("end_char") != cursor + char_count:
             return False, f"{expected_name} 的 end_char 与文件不一致"
-        if item.get("sha256") != _sha256_file(path):
+        if item.get("sha256") != hashlib.sha256(raw).hexdigest():
             return False, f"{expected_name} 的 SHA-256 与 manifest 不一致"
+        combined.update(chunk.encode("utf-8"))
+        if sources is not None:
+            sources[expected_name] = chunk
         cursor += char_count
-    if cursor != len(text):
+    if combined.hexdigest() != manifest.get("source_sha256"):
+        return False, "分块拼接后的全文 SHA-256 与 manifest 不一致"
+    if cursor != manifest.get("total_chars"):
         return False, "现有分块没有连续覆盖全文"
     return True, f"已验证 {len(chunks)} 个分块与当前输入完全一致"
 

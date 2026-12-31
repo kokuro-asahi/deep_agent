@@ -13,6 +13,19 @@ from validate_final import load_object, validate_workspace
 
 
 def deliver(root, title):
+    # Sandbox runs on Linux. Keep the lock inode stable across invocations.
+    import fcntl
+
+    with (root / ".deliver.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("[SKIP] 同一目录已有 deliver 正在执行，请等待原调用结果，勿重复提交。")
+            return
+        _deliver(root, title)
+
+
+def _deliver(root, title):
     manifest = root / "delivery_manifest.json"
     manifest.unlink(missing_ok=True)
     if (root / "analysis.json").exists():
@@ -22,6 +35,9 @@ def deliver(root, title):
     for warning in warnings:
         print(f"[WARN] {warning}")
     if errors:
+        if (root / "analysis.json").exists():
+            for target, source in (("plot_points", "plot_takeaway"), ("key_scenes", "scene_takeaway")):
+                errors = [err.replace(f"{target}.section_takeaway", f"analysis.json 的 {source}") for err in errors]
         raise ValueError("\n".join(errors))
     if any(c in title for c in "/\\\r\n\0"):
         raise ValueError("user_intent.book_title 含路径分隔符或非法字符，请核对书名")
@@ -93,9 +109,11 @@ def run(stage, root, batch_size=4):
         total = load_object(chunks / "split_manifest.json")["chunk_count"]
         save(root / "workflow_state.json", {"total": total, "verified": total, "pending": []})
         prepare_report(root, intent)
+        print(f"先读 {root / 'analysis_digest.md'}。public_opinion.json 的 has_public_feedback 必须为布尔值，"
+              "tags 每项使用 label、sentiment（positive/neutral/negative）、tier（整数 1–3），不用 weight。")
         if (root / "analysis.json").exists():
             print("填写 overview.json、adaptation.json、public_opinion.json、analysis.json。"
-                  "最后两章由 deliver 自动生成，不要手写 plot_points.json 或 key_scenes.json。")
+                  "填好 analysis.json 的 plot_takeaway 和 scene_takeaway。最后两章由 deliver 自动生成，不要手写 plot_points.json 或 key_scenes.json。")
         else:
             print("沿用已有五份报告 JSON，完成后执行 deliver。")
     else:
@@ -113,7 +131,7 @@ def main():
     try:
         run(args.stage, args.work_dir.resolve(), args.batch_size)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-        parser.exit(1, f"[FAIL] {exc}\n修正后重跑 {args.stage}，保留已完成的其他步骤。\n")
+        parser.exit(1, f"[FAIL] {exc}\n修正后重跑 {args.stage}，保留已完成的其他步骤。未修正前勿重复或并发提交。\n")
 
 
 if __name__ == "__main__":
