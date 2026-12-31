@@ -37,6 +37,7 @@ def prevent_unit_tests_using_application_database(request, monkeypatch):
         "test_thread_deletion_postgres.py": "--thread-postgres",
         "test_video_jobs_postgres.py": "--video-postgres",
         "test_background_runs_postgres.py": "--run-postgres",
+        "test_run_inspector_postgres.py": "--run-postgres",
         "test_sandbox_postgres.py": "--sandbox-postgres",
         "test_deepagents_migration.py": "--agent-postgres",
         "test_auth_postgres.py": "--auth-postgres",

@@ -10,7 +10,10 @@
     "usage": {
       "total_tokens": 23905
     },
-    "error": null
+    "error": null,
+    "session_title": "短剧大纲评估",
+    "user_input": "请检查大纲中的人物动机和节奏，整理一份评估报告。",
+    "input_truncated": false
   },
   "warnings": {},
   "truncated": [],
