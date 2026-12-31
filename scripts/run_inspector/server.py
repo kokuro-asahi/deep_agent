@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 from contextlib import contextmanager
+from datetime import date
 from functools import lru_cache
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -74,6 +75,13 @@ class Recent(Query):
     search: str = Field(default="", max_length=200)
     status: str = Field(default="", max_length=32)
     offset: int = Field(default=0, ge=0, le=1000000)
+    user_id: str = Field(default="", max_length=256)
+
+
+class Stats(Query):
+    period: Literal["day", "week", "month"] = "day"
+    start: date
+    end: date
     user_id: str = Field(default="", max_length=256)
 
 
@@ -195,6 +203,54 @@ RUN_COLUMNS = """run_id, user_id, thread_id, status, created_at, completed_at,
     round(extract(epoch FROM coalesce(completed_at,now()) - created_at),3) AS seconds"""
 
 
+def add_prompts(conn, runs, limit):
+    """Look up only the visible runs, keeping message access optional on older databases."""
+    if not runs:
+        return []
+    warnings = []
+    by_id = {r["run_id"]: r for r in runs}
+    rows = optional_rows(
+        conn,
+        """
+        SELECT r.run_id, left(first_prompt.title, 200) AS session_title,
+               left(prompt.body, %s) AS user_input, length(prompt.body) > %s AS input_truncated
+        FROM agent_runs r
+        LEFT JOIN LATERAL (
+            SELECT jsonb_path_query_first(m.content, '$[*] ? (@.type == "text").text') #>> '{}' AS title
+            FROM agent_messages m
+            WHERE m.user_id=r.user_id AND m.thread_id=r.thread_id AND m.role='user'
+            ORDER BY m.sequence, m.message_order, m.id LIMIT 1
+        ) first_prompt ON true
+        LEFT JOIN LATERAL (
+            SELECT string_agg(block->>'text', E'\\n' ORDER BY m.sequence, m.message_order, m.id, ord) AS body
+            FROM agent_messages m
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(m.content)='array' THEN m.content ELSE '[]'::jsonb END
+            ) WITH ORDINALITY AS parts(block, ord)
+            WHERE m.user_id=r.user_id AND m.thread_id=r.thread_id
+              AND m.run_id=r.run_id AND m.role='user' AND block->>'type'='text'
+        ) prompt ON true
+        WHERE r.run_id=ANY(%s)
+        """,
+        (limit, limit, list(by_id)),
+        warnings,
+    )
+    for row in rows:
+        by_id[row["run_id"]].update(row)
+    missing = [r["run_id"] for r in rows if not r["session_title"]]
+    if missing:
+        for row in optional_rows(
+            conn,
+            """SELECT r.run_id, left(t.agent_role, 200) AS session_title
+               FROM agent_runs r JOIN agent_threads t USING (user_id, thread_id)
+               WHERE r.run_id=ANY(%s)""",
+            (missing,),
+            warnings,
+        ):
+            by_id[row["run_id"]].update(row)
+    return warnings
+
+
 def recent(conn, q):
     term = q.search.strip()
     rows = conn.execute(
@@ -216,7 +272,26 @@ def recent(conn, q):
             q.offset,
         ),
     ).fetchall()
-    return {"runs": rows[:30], "more": len(rows) > 30}
+    runs = rows[:30]
+    warnings = add_prompts(conn, runs, 300)
+    return {"runs": runs, "more": len(rows) > 30, "warnings": warnings}
+
+
+def conversation_stats(conn, q):
+    # The connection uses Asia/Shanghai for both calendar boundaries and grouping.
+    rows = conn.execute(
+        """
+        SELECT date_trunc(%s, created_at)::date AS period,
+               count(*) FILTER (WHERE status='completed') AS success,
+               count(*) FILTER (WHERE status='failed') AS failed
+        FROM agent_runs
+        WHERE created_at >= %s::date AND created_at < %s::date + 1
+          AND status IN ('completed','failed') AND (%s='' OR user_id=%s)
+        GROUP BY 1 ORDER BY 1 DESC
+        """,
+        (q.period, q.start, q.end, q.user_id.strip(), q.user_id.strip()),
+    ).fetchall()
+    return {"rows": rows}
 
 
 def inspect_run(conn, run_id):
@@ -227,6 +302,9 @@ def inspect_run(conn, run_id):
     if not run:
         raise HTTPException(404, "找不到该运行记录。")
     result = {"run": run, "warnings": {}, "truncated": []}
+    warnings = add_prompts(conn, [run], 16000)
+    if warnings:
+        result["warnings"]["会话标题与输入"] = " ".join(warnings)
     for key, filename in FILES.items():
         result[key] = []
         try:
@@ -375,6 +453,14 @@ def runs(q: Recent):
 def inspect(q: Inspect):
     with connection(environment(q.env)) as conn:
         return inspect_run(conn, q.run_id)
+
+
+@app.post("/api/stats")
+def stats(q: Stats):
+    if q.start > q.end:
+        raise HTTPException(422, "开始日期不能晚于结束日期。")
+    with connection(environment(q.env)) as conn:
+        return conversation_stats(conn, q)
 
 
 @app.post("/api/events")

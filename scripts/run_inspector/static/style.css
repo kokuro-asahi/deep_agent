@@ -130,6 +130,9 @@ header {
   font-size: 18px;
   letter-spacing: 0.1px;
 }
+#pages {
+  margin: 0 auto 0 28px;
+}
 #source {
   color: var(--muted);
   font-size: 13px;
@@ -231,8 +234,23 @@ h1 {
   white-space: normal;
 }
 .run .mono {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12px;
+}
+.run strong {
+  font-size: 14px;
+}
+.prompt-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: #47576b;
+  margin: 5px 0 8px;
+}
+.prompt-preview + .space {
+  color: var(--muted);
+  font-size: 12px;
 }
 .run.active {
   border: 1px solid #b7dfd5;
@@ -249,6 +267,9 @@ h1 {
 }
 .run .user {
   max-width: 110px;
+}
+.run .user + span {
+  white-space: nowrap;
 }
 .ellipsis {
   overflow: hidden;
@@ -301,6 +322,32 @@ small,
   justify-content: space-between;
   align-items: center;
   gap: 14px;
+}
+.run-heading {
+  flex: 1 1 480px;
+  min-width: 0;
+}
+.run-heading h1 {
+  overflow-wrap: anywhere;
+  max-height: 4.2em;
+  overflow: auto;
+}
+.run-prompt {
+  display: flex;
+  gap: 12px;
+  font-size: 13px;
+  margin-top: 12px;
+  color: #47576b;
+}
+.run-prompt strong {
+  flex-shrink: 0;
+  color: var(--green);
+}
+.run-prompt span {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 9.3em;
+  overflow: auto;
 }
 .run-id {
   max-width: 100%;
@@ -356,7 +403,8 @@ small,
   margin-right: 6px;
   vertical-align: 2px;
 }
-#metrics {
+#metrics,
+.metrics {
   margin: 21px 0 12px;
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -368,6 +416,52 @@ small,
 }
 #metrics:empty {
   display: none;
+}
+#statistics {
+  max-width: 1280px;
+}
+#statsForm {
+  margin-top: 20px;
+  font-size: 13px;
+}
+#statsForm label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#statsUser {
+  width: 210px;
+}
+#statsResult {
+  margin: 18px 0;
+  overflow-wrap: anywhere;
+}
+.metrics {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-bottom: 18px;
+}
+.metric.success strong {
+  color: var(--accent);
+}
+.metric.failed strong {
+  color: #ba3a36;
+}
+.rate {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  color: var(--ink);
+}
+.rate span {
+  width: clamp(60px, 15vw, 210px);
+  background: #f5c2be;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.rate b {
+  display: block;
+  height: 7px;
+  background: var(--accent);
 }
 .metric {
   padding: 0 20px;
@@ -886,7 +980,7 @@ input[type='checkbox'] {
     grid-column: 1/-1;
     display: flex;
     gap: 8px;
-    max-height: 95px;
+    max-height: 165px;
   }
   .run {
     min-width: 198px;
@@ -976,6 +1070,33 @@ nav button {
   flex-shrink: 0;
 }
 @media (max-width: 640px) {
+  header {
+    height: auto;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+  }
+  #pages {
+    order: 3;
+    width: 100%;
+    margin: 0;
+  }
+  #statsForm label {
+    flex: 1 1 100%;
+  }
+  #statsForm input {
+    flex: 1;
+  }
+  .rate span {
+    display: none;
+  }
+  #statistics th,
+  #statistics td {
+    padding: 10px 7px;
+  }
+  #statistics td:first-child {
+    white-space: normal;
+    max-width: 104px;
+  }
   nav {
     flex-wrap: wrap;
     gap: 0 15px;

@@ -11,7 +11,11 @@ import psycopg
 from fastapi.encoders import jsonable_encoder
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from server import HERE, environment, inspect_run, stream_events
+
+if __package__:
+    from .server import HERE, environment, inspect_run, stream_events
+else:
+    from server import HERE, environment, inspect_run, stream_events
 
 RUN = "run_6b91dd10472f4da49570b632c8d29031"
 START = datetime.fromisoformat("2026-12-30T14:32:08+08:00")
@@ -27,6 +31,8 @@ def seed(conn):
     conn.execute("""
         CREATE TEMP TABLE agent_runs (run_id text,user_id text,thread_id text,status text,created_at timestamptz,
           completed_at timestamptz,usage jsonb,error jsonb,budget_tools int,budget_tokens int);
+        CREATE TEMP TABLE agent_messages (id serial,run_id text,user_id text,thread_id text,
+          sequence int,message_order int DEFAULT 0,role text,content jsonb);
         CREATE TEMP TABLE agent_event_logs (id serial,run_id text,event_type text,event_name text,status text,
           created_at timestamptz,duration_ms int,input_summary jsonb,output_summary jsonb,error jsonb,request_id text);
         CREATE TEMP TABLE agent_subtasks (parent_run_id text,task_id text,agent_name text,status text,
@@ -39,6 +45,15 @@ def seed(conn):
         "INSERT INTO agent_runs VALUES (%s,'demo','thread_story_review','completed',%s,%s,%s,NULL,14,38124)",
         (RUN, at(0), at(96.4), Jsonb({"total_tokens": 23905})),
     )
+    for sequence, run_id, prompt in [
+        (1, "previous", "短剧大纲评估"),
+        (2, RUN, "请检查大纲中的人物动机和节奏，整理一份评估报告。"),
+    ]:
+        conn.execute(
+            """INSERT INTO agent_messages(run_id,user_id,thread_id,sequence,role,content)
+               VALUES (%s,'demo','thread_story_review',%s,'user',%s)""",
+            (run_id, sequence, Jsonb([{"type": "text", "text": prompt}])),
+        )
 
     def event(t, name, **data):
         conn.execute(

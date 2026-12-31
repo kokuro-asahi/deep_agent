@@ -147,6 +147,9 @@ async function api(path, body) {
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '查询失败，请检查诊断服务。');
   return res.json();
 }
+const sessionTitle = (run) => run.session_title?.trim() || '新的 Agent 对话';
+const userInput = (run) =>
+  (run.user_input?.trim() || '暂无文本输入') + (run.input_truncated ? '…（已截断）' : '');
 function paintList() {
   $('runs').innerHTML =
     recent
@@ -158,14 +161,23 @@ function paintList() {
           i +
           '" title="' +
           esc(r.run_id) +
-          '"><div class="space">' +
-          mono(short(r.run_id)) +
+          '"><div class="space"><strong class="ellipsis" title="' +
+          esc(sessionTitle(r)) +
+          '">' +
+          esc(sessionTitle(r)) +
+          '</strong>' +
           tag(r.status) +
-          '</div><div class="space"><span class="user ellipsis">' +
+          '</div><div class="prompt-preview" title="' +
+          esc(userInput(r)) +
+          '">' +
+          esc(userInput(r)) +
+          '</div><div class="space">' +
+          mono(short(r.run_id)) +
+          '<span>' +
+          sec(r.seconds) +
+          '</span></div><div class="space"><span class="user ellipsis">' +
           esc(r.user_id) +
           '</span><span>' +
-          sec(r.seconds) +
-          '</span></div><div class="space"><span>' +
           esc(when(r.created_at)) +
           '</span></div></button>',
       )
@@ -211,9 +223,13 @@ function chooseEnvironment() {
   resetView();
   sample = null;
   currentFilter = '';
+  statsTicket++;
+  $('statsResult').replaceChildren();
+  $('statsForm').reset();
+  customDates = false;
   $('userId').value = $('search').value = $('status').value = '';
   $('env').classList.toggle('production', env === 'prod');
-  return list();
+  return $('statistics').hidden ? list() : loadStats();
 }
 async function initialize() {
   if (location.protocol === 'file:') {
@@ -295,12 +311,12 @@ async function list(page = 0) {
       result = await api('runs', { user_id, search, status, offset: page });
     }
     if (ticket !== lastList) return;
-    $('source').textContent = demo ? '离线示例' : '已连接 · 只读';
+    if ($('statistics').hidden) $('source').textContent = demo ? '离线示例' : '已连接 · 只读';
     recent = result.runs;
     offset = page;
     more = result.more;
     paintList();
-    notice();
+    notice((result.warnings || []).join(' '));
     if (!recent.length) {
       resetView();
       $('view').innerHTML = empty('没有匹配的运行记录，请调整筛选条件。');
@@ -314,7 +330,7 @@ async function list(page = 0) {
     more = false;
     offset = 0;
     paintList();
-    $('source').textContent = '连接失败';
+    if ($('statistics').hidden) $('source').textContent = '连接失败';
     notice(e.message);
     $('view').innerHTML = '<button id="retryList">重新连接</button>';
   }
@@ -322,7 +338,7 @@ async function list(page = 0) {
 $('env').onchange = chooseEnvironment;
 function schedule() {
   clearTimeout(timer);
-  if (auto && !busy && !demo)
+  if (auto && !busy && !demo && $('statistics').hidden)
     timer = setTimeout(() => ($('details').open ? schedule() : loadRun(activeRun, true)), 10000);
 }
 async function loadRun(id, refresh = false) {
@@ -349,7 +365,15 @@ async function loadRun(id, refresh = false) {
     eventMore = true;
     eventBusy = false;
     eventError = '';
-    recent = recent.map((r) => (r.run_id === id ? data.run : r));
+    recent = recent.map((r) => {
+      if (r.run_id !== id) return r;
+      const input = Array.from(data.run.user_input || '');
+      return {
+        ...data.run,
+        user_input: input.slice(0, 300).join(''),
+        input_truncated: data.run.input_truncated || input.length > 300,
+      };
+    });
     if (data.run.completed_at) auto = false;
     paintList();
     paint();
@@ -382,7 +406,9 @@ function paint() {
     data.legacy ? '当前库不支持完整时间线，已改用日志记录时间。' + warnings.join(' ') : warnings.join(' '),
   );
   $('mainHead').innerHTML =
-    '<div class="title"><div><div class="row"><h1>运行详情</h1>' +
+    '<div class="title"><div class="run-heading"><div class="row"><h1>' +
+    esc(sessionTitle(r)) +
+    '</h1>' +
     tag(r.status) +
     '<button id="copy" class="run-id" title="复制运行 ID">' +
     esc(r.run_id) +
@@ -402,7 +428,10 @@ function paint() {
     (!demo ? '<button id="refresh">' + icon('refresh') + '刷新</button>' : '') +
     '<button id="export" title="导出当前诊断快照，不含连接信息和原始流事件">' +
     icon('download') +
-    '导出 JSON</button></div></div>';
+    '导出 JSON</button></div></div>' +
+    '<div class="run-prompt"><strong>本轮输入</strong><span>' +
+    esc(userInput(r)) +
+    '</span></div>';
   const hasTimeline = !data.warnings['run_timeline.sql'];
   const items = [
     [
@@ -1204,8 +1233,163 @@ function render() {
     events: eventView,
   }[tab]();
 }
+let period = 'day',
+  customDates = false,
+  statsTicket = 0;
+const isoDay = (d) => d.toISOString().slice(0, 10);
+function setStatsDates(today) {
+  const start = new Date(today);
+  if (period === 'month') start.setUTCMonth(start.getUTCMonth() - 11, 1);
+  else if (period === 'week') start.setUTCDate(start.getUTCDate() - 77 - ((start.getUTCDay() + 6) % 7));
+  else start.setUTCDate(start.getUTCDate() - 29);
+  $('statsStart').value = isoDay(start);
+  $('statsEnd').value = today;
+}
+function periodLabel(day, query) {
+  if (query.period === 'day') return day;
+  if (query.period === 'month') return day.slice(0, 7);
+  const monday = new Date(day);
+  monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7));
+  const first = isoDay(monday);
+  monday.setUTCDate(monday.getUTCDate() + 6);
+  const last = isoDay(monday);
+  return (first < query.start ? query.start : first) + ' 至 ' + (last > query.end ? query.end : last);
+}
+function rate(success, failed) {
+  return success + failed ? ((100 * success) / (success + failed)).toFixed(2) + '%' : '—';
+}
+function paintStats(rows, query) {
+  const success = rows.reduce((n, r) => n + r.success, 0);
+  const failed = rows.reduce((n, r) => n + r.failed, 0);
+  const metrics = [
+    ['成功对话', num(success), 'success'],
+    ['失败对话', num(failed), 'failed'],
+    ['成功率', rate(success, failed), ''],
+  ];
+  const summary = metrics
+    .map(
+      ([name, value, cls]) =>
+        `<div class="metric ${cls}"><div class="row">${name}</div><strong>${value}</strong></div>`,
+    )
+    .join('');
+  const body = rows
+    .map((r) => {
+      const pct = rate(r.success, r.failed);
+      return `<tr><td>${esc(periodLabel(r.period, query))}</td>
+      <td>${num(r.success)}</td><td>${num(r.failed)}</td>
+      <td><div class="rate"><span><b style="width:${pct}"></b></span>${pct}</div></td></tr>`;
+    })
+    .join('');
+  const breakdown = rows.length
+    ? '<div class="table-box"><table><thead><tr><th>统计周期</th><th>成功数</th><th>失败数</th>' +
+      '<th>成功率</th></tr></thead><tbody>' +
+      body +
+      '</tbody></table></div>'
+    : empty('所选日期和用户范围内没有成功或失败的对话。');
+  $('statsResult').innerHTML =
+    '<div class="metrics">' +
+    summary +
+    '</div>' +
+    panel(
+      '周期明细',
+      breakdown,
+      '<small>' + esc(query.user_id || '全部用户') + ' · 共 ' + num(success + failed) + ' 轮</small>',
+    );
+}
+async function loadStats() {
+  const ticket = ++statsTicket;
+  $('statsResult').innerHTML = empty('正在统计…');
+  $('source').textContent = '正在查询…';
+  try {
+    if (demo && !sample) {
+      const fixture = await (await fetch('/static/sample.json')).json();
+      if (ticket !== statsTicket) return;
+      sample = fixture;
+    }
+    if (!customDates) {
+      setStatsDates(
+        demo
+          ? sample.run.created_at.slice(0, 10)
+          : new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date()),
+      );
+    }
+    const query = {
+      period,
+      start: $('statsStart').value,
+      end: $('statsEnd').value,
+      user_id: $('statsUser').value.trim(),
+    };
+    if (!query.start || !query.end || query.start > query.end) {
+      $('source').textContent = '';
+      $('statsResult').innerHTML = hint('请选择有效的起止日期，开始日期不能晚于结束日期。');
+      return;
+    }
+    let rows;
+    if (demo) {
+      const r = sample.run;
+      const day = r.created_at.slice(0, 10);
+      rows =
+        (!query.user_id || query.user_id === r.user_id) && day >= query.start && day <= query.end
+          ? [
+              {
+                period: day,
+                success: Number(r.status === 'completed'),
+                failed: Number(r.status === 'failed'),
+              },
+            ]
+          : [];
+    } else {
+      rows = (await api('stats', query)).rows;
+    }
+    if (ticket !== statsTicket) return;
+    $('source').textContent = demo ? '离线示例' : '已连接 · 只读';
+    paintStats(rows, query);
+  } catch (e) {
+    if (ticket !== statsTicket) return;
+    $('source').textContent = '统计失败';
+    $('statsResult').innerHTML = hint(e.message);
+  }
+}
+function activate(group, button) {
+  for (const el of $(group).querySelectorAll('button')) {
+    el.classList.toggle('active', el === button);
+    el.setAttribute('aria-pressed', String(el === button));
+  }
+}
+$('statsPage').onclick = () => {
+  if (!$('statistics').hidden) return;
+  activate('pages', $('statsPage'));
+  $('runLayout').hidden = true;
+  $('statistics').hidden = false;
+  clearTimeout(timer);
+  loadStats();
+};
+$('runPage').onclick = () => {
+  if ($('statistics').hidden) return;
+  activate('pages', $('runPage'));
+  statsTicket++;
+  $('statistics').hidden = true;
+  $('runLayout').hidden = false;
+  schedule();
+  list(offset);
+};
+$('periods').onclick = (e) => {
+  if (!e.target.dataset.period) return;
+  period = e.target.dataset.period;
+  activate('periods', e.target);
+  loadStats();
+};
+$('statsStart').oninput = $('statsEnd').oninput = () => {
+  customDates = true;
+};
+$('statsForm').onsubmit = (e) => {
+  e.preventDefault();
+  loadStats();
+};
 function exportReport() {
-  const { events: ignored, ...snapshot } = data;
+  const { events: ignored, run, ...snapshot } = data;
+  const { session_title, user_input, input_truncated, ...runMetadata } = run;
+  snapshot.run = runMetadata;
   if (!demo && !confirm('诊断快照包含用户 ID、错误、命令和输出预览，可能含有敏感业务内容。确认保存到本机？'))
     return;
   const url = URL.createObjectURL(
