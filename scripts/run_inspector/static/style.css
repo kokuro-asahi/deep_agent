@@ -139,11 +139,6 @@ header {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#demo {
-  background: transparent;
-  border: 0;
-  color: var(--green);
-}
 .layout {
   display: grid;
   grid-template-columns: 268px minmax(0, 1fr);
@@ -191,8 +186,28 @@ h1 {
   outline: none;
   color: var(--ink);
 }
+.environment {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--green);
+}
+#env.production {
+  color: #a23b20;
+  background: #fff4ed;
+  border-color: #efb9a2;
+}
 #searchForm {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  grid-column: 1 / -1;
+  min-width: 0;
   margin: 17px 0 9px;
+}
+#userId,
+#status {
+  grid-column: 1 / -1;
 }
 ::placeholder {
   color: #8b98a9;
@@ -636,7 +651,6 @@ tbody tr td:last-child {
 .note,
 .empty,
 #notice,
-#connError,
 .hint {
   padding: 13px 18px;
   font-size: 13px;
@@ -655,19 +669,12 @@ tbody tr td:last-child {
   font-size: 12px;
 }
 .hint,
-#notice,
-#connError {
+#notice {
   background: #fff7e6;
   color: #8e5a0e;
   border: 1px solid #f5e1bb;
   border-radius: 8px;
   margin-bottom: 17px;
-}
-#connError {
-  margin: 15px 0 0;
-  background: #fff2f0;
-  color: #aa392f;
-  border-color: #fae3df;
 }
 .coverage {
   display: grid;
@@ -706,33 +713,6 @@ dialog h2 {
 dialog p {
   margin: 7px 0 17px;
 }
-dialog .seg {
-  margin-bottom: 18px;
-}
-fieldset {
-  padding: 0;
-  border: none;
-  display: grid;
-  grid-template-columns: 1.6fr 1fr;
-  gap: 14px 12px;
-  margin: 0;
-}
-fieldset label {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 13px;
-}
-fieldset .wide {
-  grid-column: 1/-1;
-}
-fieldset .check {
-  flex-direction: row;
-}
-fieldset small {
-  margin-top: -9px;
-}
 input[type='checkbox'] {
   accent-color: var(--green);
 }
@@ -741,15 +721,13 @@ input[type='checkbox'] {
   margin-top: 24px;
 }
 #details {
-  width: min(720px, 94vw);
+  width: min(800px, 94vw);
 }
-#content h3,
-#envInfo h3 {
+#content h3 {
   margin-top: 18px;
   margin-bottom: 8px;
 }
-#content pre,
-#envInfo pre {
+#content pre {
   white-space: pre-wrap;
   word-break: break-word;
   line-height: 1.65;
@@ -757,6 +735,87 @@ input[type='checkbox'] {
   background: #f4f7fa;
   border-radius: 8px;
   padding: 15px;
+}
+#details > .space {
+  position: sticky;
+  top: -24px;
+  background: white;
+  padding: 14px 0;
+  margin-top: -14px;
+  border-bottom: 1px solid var(--line);
+  z-index: 1;
+}
+#content .meta {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#content pre {
+  margin: 0;
+  max-height: 340px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+#content details {
+  margin: 14px 0 0;
+  border-top: 1px solid var(--line);
+}
+#content summary {
+  cursor: pointer;
+  padding: 12px 0;
+  color: var(--green);
+  font-weight: 500;
+  font-size: 13px;
+}
+#content .hint,
+.detail-note {
+  margin: 12px 0;
+  font-size: 13px;
+}
+.tool-trace {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px 16px 0;
+  margin: 14px 0;
+}
+#content .tool-trace > h3 {
+  margin-top: 0;
+}
+.trace-body > button {
+  margin-bottom: 14px;
+}
+.call-id {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.trace-event {
+  border-left: 3px solid #d6e8e1;
+  margin: 14px 0;
+  padding-left: 12px;
+}
+.trace-event.selected {
+  border-color: var(--accent);
+}
+#content .trace-event h3 {
+  margin-top: 8px;
+  font-size: 13px;
+}
+.timing-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+}
+.timing-grid > div {
+  padding: 10px 12px;
+  background: var(--bg);
+  border-radius: 8px;
+}
+.timing-grid b {
+  display: block;
+  font-family: var(--mono);
+  margin-top: 4px;
 }
 [hidden] {
   display: none !important;
@@ -954,18 +1013,6 @@ nav button {
 .track-name em {
   overflow: hidden;
   text-overflow: ellipsis;
-}
-#source .tag {
-  font-size: 11px;
-}
-@media (max-width: 870px) {
-  #source:has(.tag) {
-    display: inline-flex;
-    margin: 0;
-  }
-  #source .tag {
-    padding: 1px 5px;
-  }
 }
 @media (max-width: 370px) {
   .brand {

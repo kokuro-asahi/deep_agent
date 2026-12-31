@@ -104,7 +104,7 @@ RunGuard 连接，估算数据库容量时还需预留启动、管理及其他�
 
 ## 本地 Agent 诊断台
 
-在项目根目录运行 `python scripts/run_inspector`，打开 [本地诊断台](http://127.0.0.1:8096/)。支持手动连接 PostgreSQL 或使用本地 `.env`，按运行查看时间线、子任务并发、重复命令、性能和重试。独立只读运行，详见[使用说明](scripts/run_inspector/README.md)。
+在项目根目录运行 `python scripts/run_inspector`，打开 [本地诊断台](http://127.0.0.1:8096/)。在 `scripts/run_inspector/` 下按需配置 `.env.dev`、`.env.test` 和 `.env.prod`，即可在页面右上角切换 PostgreSQL 环境，只读查看运行时间线、子任务并发、重复命令、性能和重试。详见[数据库环境配置](scripts/run_inspector/README.md#数据库环境配置)。
 
 ## React frontend
 

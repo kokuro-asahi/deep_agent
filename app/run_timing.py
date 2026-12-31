@@ -199,6 +199,18 @@ class GraphTimings(BaseCallbackHandler):
                 output["retry_wait_ms"] += round(getattr(retry_state.next_action, "sleep", 0) * 1000)
 
     def on_llm_end(self, response, *, run_id, **kwargs):
+        # Keep identifiers for joining trace events, never prompt or response bodies.
+        generations = getattr(response, "generations", None)
+        if generations and generations[0]:
+            message = getattr(generations[0][0], "message", None)
+            calls = getattr(message, "tool_calls", None)
+            if isinstance(calls, list):
+                with self.lock:
+                    if entry := self.models.get(run_id):
+                        entry[2]["tool_call_ids"] = [
+                            call["id"] for call in calls
+                            if isinstance(call, dict) and isinstance(call.get("id"), str) and call["id"]
+                        ]
         self._finish(self.models, run_id, "model", "model.call", "completed")
 
     def on_llm_error(self, error, *, run_id, **kwargs):

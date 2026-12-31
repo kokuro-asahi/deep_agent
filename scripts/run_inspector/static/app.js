@@ -77,16 +77,13 @@ const palette = {
   步骤: '#9aa9be',
 };
 let data,
-  info,
-  db = null,
-  demo = true,
+  demo = false,
   tab = 'timeline',
   refs = [],
   recent = [],
   offset = 0,
   more = false;
-let mode = 'env',
-  auto = false,
+let auto = false,
   timer,
   revision = 0,
   busy = false,
@@ -145,51 +142,12 @@ async function api(path, body) {
   const res = await fetch('/api/' + path, {
     method: body ? 'POST' : 'GET',
     headers: { 'Content-Type': 'application/json', 'X-Inspector': '1' },
-    body: body ? JSON.stringify(body) : undefined,
+    body: body ? JSON.stringify({ ...body, env: $('env').value }) : undefined,
   });
-  if (!res.ok)
-    throw new Error((await res.json().catch(() => ({}))).detail || '查询失败，请检查本机诊断服务。');
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '查询失败，请检查诊断服务。');
   return res.json();
 }
-function setMode(next) {
-  mode = next;
-  $('fields').hidden = $('fields').disabled = mode !== 'manual';
-  $('envInfo').hidden = mode !== 'env';
-  document
-    .querySelectorAll('[data-mode]')
-    .forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
-  $('connError').hidden = true;
-}
-async function settings() {
-  try {
-    info = await api('config');
-    const cfg = info.config;
-    $('envInfo').innerHTML = cfg
-      ? '<h3>' +
-        esc(info.source) +
-        '</h3>' +
-        pretty(
-          cfg.user + ' @ ' + cfg.host + ':' + cfg.port + ' / ' + cfg.database + '\nSSL · ' + cfg.sslmode,
-        ) +
-        '<small>密码只由本机服务读取，不返回浏览器。</small>'
-      : empty('没有找到有效的 .env 配置。');
-    const source = db || cfg || {};
-    for (const key of ['host', 'port', 'database', 'user', 'sslmode']) {
-      if (source[key] != null) $('connection').elements[key].value = source[key];
-    }
-    $('save').checked = false;
-    $('connection').elements.password.value = '';
-    setMode(db || !cfg ? 'manual' : 'env');
-    $('settings').showModal();
-  } catch (e) {
-    notice(e.message);
-  }
-}
 function paintList() {
-  $('source').innerHTML = demo
-    ? tag('示例数据')
-    : '<span class="dot" style="color:#119673"></span>' + esc((db || info?.config)?.database || 'PostgreSQL');
-  $('demo').hidden = demo;
   $('runs').innerHTML =
     recent
       .map(
@@ -237,24 +195,65 @@ function resetView() {
   $('view').innerHTML = '';
   notice();
   $('details').close();
+  $('content').replaceChildren();
+  refs = [];
+  events = [];
 }
-async function showDemo() {
-  const ticket = ++lastList;
-  const sample = await (await fetch('/static/sample.json')).json();
-  if (ticket !== lastList) return;
+let sample,
+  currentFilter = '';
+function chooseEnvironment() {
+  const env = $('env').value;
+  demo = env === 'demo';
+  try {
+    sessionStorage.setItem('inspector.env', env);
+  } catch {}
+  lastList++;
   resetView();
-  demo = true;
-  db = null;
-  offset = 0;
-  more = false;
-  $('search').value = '';
-  $('status').value = '';
-  recent = [sample.run];
+  sample = null;
+  currentFilter = '';
+  $('userId').value = $('search').value = $('status').value = '';
+  $('env').classList.toggle('production', env === 'prod');
+  return list();
+}
+async function initialize() {
+  if (location.protocol === 'file:') {
+    notice('直接打开 HTML 文件无法连接数据库。请先启动诊断服务。');
+    $('view').innerHTML = '<a href="http://127.0.0.1:8096/">打开本机诊断台</a>';
+    $('env').disabled = $('reload').disabled = true;
+    return;
+  }
+  try {
+    const config = await api('config');
+    if (!Array.isArray(config?.available)) {
+      $('source').textContent = '版本不匹配';
+      $('env').disabled = $('reload').disabled = true;
+      notice('页面与诊断服务的接口版本不匹配，请重启诊断服务后刷新页面。');
+      return;
+    }
+    const { available } = config;
+    for (const opt of $('env').options) {
+      if (opt.value !== 'demo' && !available.includes(opt.value)) {
+        opt.disabled = true;
+        opt.textContent += ' · 未配置';
+      }
+    }
+    let previous;
+    try {
+      previous = sessionStorage.getItem('inspector.env');
+    } catch {}
+    if (previous && [...$('env').options].some((opt) => opt.value === previous)) $('env').value = previous;
+    else $('env').value = 'default';
+    await chooseEnvironment();
+  } catch (e) {
+    notice(e.message);
+  }
+}
+function showDemo() {
+  resetView();
   activeRun = sample.run.run_id;
   data = sample;
   events = sample.events.rows;
-  eventMore = false;
-  eventBusy = false;
+  eventMore = eventBusy = false;
   eventError = '';
   base = 0;
   term = actor = '';
@@ -263,70 +262,68 @@ async function showDemo() {
   paint();
 }
 async function list(page = 0) {
-  if (demo) {
-    if (!data) return;
-    const r = data.run;
-    recent =
-      (!$('status').value || $('status').value === r.status) &&
-      [r.run_id, r.user_id, r.thread_id].some((v) =>
-        v.toLowerCase().includes($('search').value.trim().toLowerCase()),
-      )
-        ? [r]
-        : [];
-    paintList();
-    return;
-  }
+  if ($('env').disabled) return;
   const ticket = ++lastList;
-  try {
-    const res = await api('runs', { db, search: $('search').value, status: $('status').value, offset: page });
-    if (ticket !== lastList) return;
-    recent = res.runs;
-    offset = page;
-    more = res.more;
+  const user_id = $('userId').value.trim(),
+    search = $('search').value.trim(),
+    status = $('status').value;
+  const filter = JSON.stringify([user_id, search, status]);
+  if (currentFilter !== filter) {
+    page = 0;
+    currentFilter = filter;
+    resetView();
+    recent = [];
+    offset = 0;
+    more = false;
     paintList();
-    if (recent.length === 1 && $('search').value.trim() === recent[0].run_id) loadRun(recent[0].run_id);
+    $('runs').innerHTML = empty('正在查询…');
+  }
+  $('source').textContent = '正在查询…';
+  try {
+    let result;
+    if (demo) {
+      const fixture = sample || (await (await fetch('/static/sample.json')).json());
+      if (ticket !== lastList) return;
+      sample = fixture;
+      const r = sample.run;
+      const matches =
+        (!user_id || r.user_id === user_id) &&
+        (!status || status === r.status) &&
+        [r.run_id, r.thread_id].some((v) => v.toLowerCase().includes(search.toLowerCase()));
+      result = { runs: matches ? [r] : [], more: false };
+    } else {
+      result = await api('runs', { user_id, search, status, offset: page });
+    }
+    if (ticket !== lastList) return;
+    $('source').textContent = demo ? '离线示例' : '已连接 · 只读';
+    recent = result.runs;
+    offset = page;
+    more = result.more;
+    paintList();
+    notice();
+    if (!recent.length) {
+      resetView();
+      $('view').innerHTML = empty('没有匹配的运行记录，请调整筛选条件。');
+    } else if (!recent.some((r) => r.run_id === activeRun)) {
+      loadRun(recent[0].run_id);
+    }
   } catch (e) {
-    if (ticket === lastList) notice(e.message);
+    if (ticket !== lastList) return;
+    resetView();
+    recent = [];
+    more = false;
+    offset = 0;
+    paintList();
+    $('source').textContent = '连接失败';
+    notice(e.message);
+    $('view').innerHTML = '<button id="retryList">重新连接</button>';
   }
 }
-$('connection').onsubmit = async (e) => {
-  e.preventDefault();
-  const form = e.currentTarget;
-  const config = mode === 'manual' ? Object.fromEntries(new FormData(form)) : null;
-  const save = !!config && $('save').checked;
-  $('submit').disabled = true;
-  $('connError').hidden = true;
-  try {
-    const result = await api('runs', { db: config, save });
-    lastList++;
-    resetView();
-    if (save) info = { config: { database: config.database } };
-    db = save ? null : config;
-    demo = false;
-    recent = result.runs;
-    more = result.more;
-    offset = 0;
-    $('search').value = '';
-    $('status').value = '';
-    form.elements.password.value = '';
-    $('settings').close();
-    paintList();
-    if (recent.length) loadRun(recent[0].run_id);
-    else $('view').innerHTML = empty('连接成功，当前数据库没有运行记录。');
-  } catch (err) {
-    $('connError').textContent = err.message;
-    $('connError').hidden = false;
-  } finally {
-    $('submit').disabled = false;
-  }
-};
+$('env').onchange = chooseEnvironment;
 function schedule() {
   clearTimeout(timer);
   if (auto && !busy && !demo)
-    timer = setTimeout(
-      () => ($('details').open || $('settings').open ? schedule() : loadRun(activeRun, true)),
-      10000,
-    );
+    timer = setTimeout(() => ($('details').open ? schedule() : loadRun(activeRun, true)), 10000);
 }
 async function loadRun(id, refresh = false) {
   if (demo) return showDemo();
@@ -345,7 +342,7 @@ async function loadRun(id, refresh = false) {
   busy = true;
   if ($('refresh')) $('refresh').disabled = true;
   try {
-    const result = await api('inspect', { db, run_id: id });
+    const result = await api('inspect', { run_id: id });
     if (ticket !== revision) return;
     data = result;
     events = [];
@@ -485,90 +482,240 @@ function table(headers, rows, blank = '暂无符合条件的记录') {
     '</tbody></table></div>'
   );
 }
+function parsed(value) {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+const fold = (label, body) => '<details><summary>' + esc(label) + '</summary>' + body + '</details>';
+const hint = (text) => '<div class="hint">' + esc(text) + '</div>';
+function section(title, value) {
+  return '<h3>' + esc(title) + '</h3>' + pretty(value === '' ? '（空字符串）' : value);
+}
 function details(row) {
-  let html = '';
-  const cid = row.调用ID || (row.执行方 === '主' && row.动作 !== '模型' ? idOf(row) : '');
-  if (cid)
-    html +=
-      '<div id="related"><button id="callInfo" data-cid="' +
-      esc(cid) +
-      '">' +
-      icon('list') +
-      '查看同 ID 请求、回调与计时</button></div>';
-  $('detailTitle').textContent = row.动作 || row.项目 || row.工具 || row.event || '调用详情';
-  if (row.关联ID && row.执行方 === '主') {
-    const id = idOf(row);
-    const related = id ? data.tools.filter((t) => t.调用ID === id) : [];
-    if (related.length) html += '<h3>主任务工具记录</h3>' + pretty(related);
-  }
-  if (row.调用ID && row.工具) {
-    const matched = data.repeat.filter((r) => r.调用ID === row.调用ID);
-    if (matched.length) html += '<h3>流事件对照</h3>' + pretty(matched);
-  }
+  const ref = String(row.关联ID || '');
+  const eventId =
+    row.详情?.event_id ||
+    (row.执行方 !== 'API' && !['子任务', '排队'].includes(row.重点) ? ref.match(/^(\d+)(?: |$)/)?.[1] : null);
+  const event = row.payload ? parsed(row.payload) : null;
+  const cid =
+    row.调用ID ||
+    row.详情?.工具调用 ||
+    event?.tool_call_id ||
+    (row.执行方 === '主' && row.动作 !== '模型' ? idOf(row) : '');
+  const title = row.动作 || row.项目 || row.工具 || event?.tool_type || row.event || '调用详情';
+  $('detailTitle').textContent = title;
+  const meta = [
+    row.执行方 || row.执行方或任务ID,
+    row.开始或事件时间 || row.开始,
+    row.耗时秒 != null ? sec(row.耗时秒) : '',
+  ].filter(Boolean);
+  let html = '<div class="meta">' + tag(row.状态 || row.回调状态) + esc(meta.join('　·　')) + '</div>';
+  if (row.说明) html += '<p class="detail-note">' + esc(row.说明) + '</p>';
+  if (eventId || cid) html += '<div id="related"><p class="muted">正在加载调用详情…</p></div>';
   if (row.重点 === '子任务' || row.重点 === '排队') {
     const child = byGroup('03 子任务').find((c) => c.执行方或任务ID === row.关联ID);
-    if (child) html += '<h3>子任务记录</h3>' + pretty(child);
+    if (child) html += section('子任务记录', child);
   }
-  if (!data.legacy && row.关联ID) {
-    const err = byGroup('02').find((x) => String(x.详情?.event_id) === String(row.关联ID).split(' ')[0]);
-    if (err) html += '<h3>异常与后续尝试</h3>' + pretty(err);
+  if (!data.legacy && eventId && !row.详情) {
+    const err = byGroup('02').find((x) => String(x.详情?.event_id) === String(eventId));
+    if (err) html += section('异常与后续尝试', err.详情);
   }
-  if (row.payload) {
-    let value = row.payload;
-    try {
-      value = JSON.parse(value);
-    } catch {}
-    html += '<h3>事件内容' + (row.truncated ? ' · 已截断' : '') + '</h3>' + pretty(value);
-  }
+  if (row.payload) html += section('事件内容' + (row.truncated ? ' · 已截断' : ''), event);
   const { payload, ...rest } = row;
-  $('content').innerHTML = '<h3>记录字段</h3>' + pretty(rest) + html;
+  $('content').innerHTML =
+    html + (eventId || cid || row.payload ? fold('原始记录字段', pretty(rest)) : section('记录字段', rest));
   $('details').showModal();
   $('details').scrollTop = 0;
+  if (eventId || cid) loadDetail($('related'), row, eventId, cid);
 }
-async function relatedCall(button) {
-  const dest = $('related');
-  const cid = button.dataset.cid;
-  button.disabled = true;
+
+function toolHtml(res, cid, selected) {
+  const starts = res.events.filter((r) => r.event === 'tool.call.started').length;
+  const reused = starts > 1 || res.events.length - starts > 1 || res.timings.length > 1;
+  let html = '<div class="call-id">' + mono(cid) + '</div>';
+  if (reused) html += hint('同一 ID 有多条记录。以下按事件顺序展示，无法唯一配对。');
+  if (!res.events.length) html += hint('没有找到对应的请求和回调。');
+  if (res.events.length && !starts) html += hint('未找到工具请求，无法显示原始输入。');
+  if (starts && res.events.length === starts) html += hint('尚未找到返回结果或失败回调。');
+  for (const r of res.events) {
+    const p = parsed(r.payload);
+    const start = r.event === 'tool.call.started',
+      failed = r.event === 'tool.call.failed';
+    const target =
+      selected != null && String(selected) === String(r.sequence) && res.source !== 'agent_messages';
+    html +=
+      '<div class="trace-event' +
+      (target ? ' selected' : '') +
+      '"><div class="meta">' +
+      tag(start ? '请求' : failed ? 'failed' : 'completed') +
+      esc(
+        [
+          p?.tool_type || p?.tool_name,
+          (res.source === 'agent_messages' ? '消息 #' : '事件 #') + r.sequence,
+          when(r.created_at),
+          target ? '当前记录' : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+      ) +
+      '</div>';
+    if (r.truncated || !p || typeof p !== 'object') {
+      html += section(r.truncated ? '原始内容 · 已截断至 32,000 字符' : '原始内容', r.payload);
+    } else if (start) {
+      if (p.arguments?.command != null) {
+        const { command, ...args } = p.arguments;
+        html += section('执行命令', command);
+        if (Object.keys(args).length) html += section('其他输入参数', args);
+      } else html += section('输入参数', p.arguments ?? '未记录');
+    } else {
+      let result = failed ? (p.error ?? p.result) : p.result;
+      if (res.source === 'agent_messages' && ['text', 'json'].includes(result?.type)) result = result.content;
+      if (failed && result?.message) html += section('错误信息', result.message);
+      else html += section(failed ? '错误信息' : '输出结果', result === undefined ? '未记录' : result);
+    }
+    html += '</div>';
+  }
+  if (res.more) html += hint('同 ID 事件和计时各显示前 50 条。');
+  if (res.warnings?.length) html += hint(res.warnings.join(' '));
+  return html + fold('原始事件与计时 · ' + (res.source || '示例'), pretty(res));
+}
+async function loadTool(dest, cid, selected) {
   try {
-    const res = demo
+    const result = demo
       ? {
-          events: events.filter((r) => JSON.parse(r.payload).tool_call_id === cid),
-          timings: data.tools
-            .filter((t) => t.调用ID === cid)
-            .map((t) => ({ 开始: t.开始, 工具毫秒: t.工具毫秒 })),
+          events: events.filter((r) => parsed(r.payload)?.tool_call_id === cid),
+          timings: data.tools.filter((t) => t.调用ID === cid),
         }
-      : await api('call', { db, run_id: data.run.run_id, call_id: cid });
-    if (!dest.isConnected) return;
-    dest.innerHTML =
-      '<h3>同 ID 计时记录 · ' +
-      res.timings.length +
-      ' 条</h3>' +
-      pretty(res.timings) +
-      '<h3>请求与回调 · ' +
-      res.events.length +
-      ' 条</h3>' +
-      res.events
-        .map((r) => {
-          let payload = r.payload;
-          try {
-            payload = JSON.parse(payload);
-          } catch {}
-          return (
-            '<small>#' +
-            esc(r.sequence) +
-            ' · ' +
-            esc(r.event) +
-            (r.truncated ? ' · 已截断' : '') +
-            '</small>' +
-            pretty(payload)
-          );
-        })
-        .join('') +
-      (res.more ? '<small>每类最多显示前 50 条记录。</small>' : '');
+      : await api('call', { run_id: data.run.run_id, call_id: cid });
+    if (dest.isConnected) dest.innerHTML = toolHtml(result, cid, selected);
   } catch (e) {
     dest.textContent = e.message;
   }
 }
+function modelTools(row, record) {
+  const ids = record?.output_summary?.tool_call_ids;
+  if (Array.isArray(ids)) return ids.map((id) => ({ id, label: '模型请求的工具' }));
+  const items = data.timeline.filter(
+    (r) => r.执行方 === '主' && ['调用', '异常', '慢调用', '重试'].includes(r.重点),
+  );
+  const index = items.indexOf(row);
+  if (index < 0) return [];
+  const related = [];
+  for (const direction of [1, -1]) {
+    for (let i = index + direction; items[i] && items[i].动作 !== '模型'; i += direction) {
+      if (idOf(items[i]))
+        related.push({
+          id: idOf(items[i]),
+          label: (direction > 0 ? '后续' : '此前') + '工具 · ' + items[i].动作,
+        });
+    }
+  }
+  return related;
+}
+async function loadDetail(dest, row, eventId, cid) {
+  let detail = {},
+    html = '';
+  if (eventId && !demo) {
+    try {
+      detail = await api('detail', { run_id: data.run.run_id, event_id: eventId });
+    } catch (e) {
+      html += hint(e.message);
+    }
+  }
+  if (!dest.isConnected) return;
+  const record = detail.record,
+    input = record?.input_summary,
+    output = record?.output_summary;
+  const child =
+    input?.task_id ||
+    input?.agent === 'subagent' ||
+    (row.执行方 && row.执行方 !== '主') ||
+    (eventId && !record && row.执行方或任务ID && row.执行方或任务ID !== 'main');
+  const model = record?.event_name === 'model.call' || row.动作 === '模型' || row.详情?.模型调用;
+  if (record?.error || output?.upstream_error)
+    html += section('调用错误', record.error || output.upstream_error);
+  let tools = [];
+  if (model) {
+    const timings = [
+      ['请求发出', output?.request_sent_ms],
+      ['收到响应头', output?.response_headers_ms],
+      ['首个响应体', output?.first_body_ms],
+      [
+        '首个有效块',
+        output?.first_chunk_ms ?? (row.首个有效块前秒 != null ? Math.round(row.首个有效块前秒 * 1000) : null),
+      ],
+      ['完成计时', record?.duration_ms ?? (row.耗时秒 != null ? Math.round(row.耗时秒 * 1000) : null)],
+    ].filter(([, v]) => v != null);
+    if (timings.length)
+      html +=
+        '<h3>调用计时 · 相对起点</h3><div class="timing-grid">' +
+        timings
+          .map(([label, ms]) => '<div><small>' + label + '</small><b>' + num(ms) + ' ms</b></div>')
+          .join('') +
+        '</div>';
+    html += '<p class="detail-note">计时日志未保存单次模型请求和回复的完整正文。</p>';
+    const timelineRow =
+      data.timeline.find((r) => eventId && String(r.关联ID).split(' ')[0] === String(eventId)) || row;
+    if (!child) tools = modelTools(timelineRow, record);
+    if (tools.length && !Array.isArray(output?.tool_call_ids))
+      html += hint('以下工具与本次模型调用时间相邻，仅供对照，无法据此确认调用关系。');
+    if (!tools.length && !child) html += '<p class="muted">未找到关联工具请求。</p>';
+  } else {
+    const toolId = input?.tool_call_id || cid;
+    if (toolId && !child) tools = [{ id: toolId, label: '' }];
+  }
+  if (child && (model || input?.tool_call_id || idOf(row)))
+    html += hint('子任务独立计时，不使用主任务同 ID 的工具事件。');
+  const seen = new Set();
+  tools = tools.filter((t) => {
+    if (typeof t.id !== 'string' || !t.id || seen.has(t.id)) return false;
+    seen.add(t.id);
+    return true;
+  });
+  const selected = row.序号 ?? row.详情?.序号 ?? row.sequence ?? row.关联ID?.match(/^SSE#(\d+)/)?.[1];
+  html += tools
+    .map(
+      (t, i) =>
+        '<section class="tool-trace">' +
+        (t.label ? '<h3>' + esc(t.label) + '</h3>' : '') +
+        '<div class="trace-body">' +
+        (i < 2
+          ? '正在加载…'
+          : '<button data-load-tool="' + esc(t.id) + '">查看输入与输出 · ' + esc(short(t.id)) + '</button>') +
+        '</div></section>',
+    )
+    .join('');
+  if (model) {
+    html += '<h3>本轮对话 <small>整个 Run 的消息</small></h3>';
+    if (detail.warnings?.length) html += hint('读取 agent_messages 失败。' + detail.warnings.join(' '));
+    if (!detail.messages?.length) html += '<p class="muted">未获取到本轮用户输入或助手回复。</p>';
+    for (const m of detail.messages || []) {
+      const blocks = parsed(m.payload);
+      const value = Array.isArray(blocks)
+        ? blocks.map((b) => (b?.type === 'text' ? b.text : JSON.stringify(b, null, 2))).join('\n')
+        : blocks;
+      html += section(
+        (m.role === 'user' ? '用户输入' : '助手回复') + (m.truncated ? ' · 已截断' : ''),
+        value,
+      );
+    }
+  }
+  if (record) {
+    if (!model && !tools.length) {
+      if (input) html += section('输入摘要', input);
+      if (output) html += section('输出摘要', output);
+    }
+    html += fold('日志摘要与请求 ID · #' + record.id, pretty(record));
+  }
+  dest.innerHTML = html;
+  dest.querySelectorAll('.trace-body').forEach((el, i) => {
+    if (i < 2) loadTool(el, tools[i].id, selected);
+  });
+}
+
 function kind(row) {
   if (row.重点 === '异常' || ['failed', 'timeout', 'error'].includes(row.状态)) return '异常';
   if (row.重点 === '排队') return '排队';
@@ -991,7 +1138,7 @@ async function loadEvents() {
   eventError = '';
   render();
   try {
-    const res = await api('events', { db, run_id: data.run.run_id, after: events.at(-1)?.sequence || 0 });
+    const res = await api('events', { run_id: data.run.run_id, after: events.at(-1)?.sequence || 0 });
     if (ticket !== revision) return;
     events.push(...res.rows);
     eventMore = res.more;
@@ -1078,8 +1225,8 @@ $('search').oninput = () => {
   if (!$('search').value) list();
 };
 $('status').onchange = () => list();
-$('settings').onclose = () => {
-  $('connection').elements.password.value = '';
+$('userId').oninput = () => {
+  if (!$('userId').value) list();
 };
 document.addEventListener('change', (e) => {
   const el = e.target;
@@ -1119,7 +1266,10 @@ document.addEventListener('click', async (e) => {
   if (!el) return;
   const ds = el.dataset;
   if ('close' in ds) return el.closest('dialog').close();
-  if ('mode' in ds) return setMode(ds.mode);
+  if ('loadTool' in ds) {
+    el.disabled = true;
+    return loadTool(el.parentElement, ds.loadTool);
+  }
   if ('info' in ds) return details(refs[ds.info]);
   if ('run' in ds) return loadRun(recent[ds.run].run_id);
   if (ds.focus) {
@@ -1133,12 +1283,8 @@ document.addEventListener('click', async (e) => {
     return;
   }
   switch (el.id) {
-    case 'callInfo':
-      return relatedCall(el);
-    case 'demo':
-      return showDemo();
-    case 'connect':
-      return settings();
+    case 'retryList':
+      return list();
     case 'reload':
       return list(offset);
     case 'next':
@@ -1165,4 +1311,4 @@ document.addEventListener('click', async (e) => {
       }
   }
 });
-showDemo().catch(() => notice('示例加载失败，请连接数据库。'));
+initialize();

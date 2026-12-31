@@ -1,10 +1,12 @@
-"""Local, read-only run inspector. Deliberately independent of app.main and its startup hooks."""
+"""Read-only run inspector, independent of app.main and its startup hooks."""
 
+import base64
 import os
 import re
-import tempfile
+import secrets
 from contextlib import contextmanager
 from functools import lru_cache
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Literal
 
@@ -65,18 +67,22 @@ class Database(BaseModel):
 
 class Query(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    db: Database | None = None
+    env: Literal["default", "dev", "test", "prod"] = "default"
 
 
 class Recent(Query):
     search: str = Field(default="", max_length=200)
     status: str = Field(default="", max_length=32)
     offset: int = Field(default=0, ge=0, le=1000000)
-    save: bool = False
+    user_id: str = Field(default="", max_length=256)
 
 
 class Inspect(Query):
     run_id: str = Field(min_length=1, max_length=200)
+
+
+class Detail(Inspect):
+    event_id: int = Field(gt=0, le=2**63 - 1)
 
 
 class Call(Inspect):
@@ -87,18 +93,26 @@ class Events(Inspect):
     after: int = Field(default=0, ge=0, le=2**63 - 1)
 
 
-def environment():
-    # Pick a complete file. Never combine credentials from different databases.
-    path = LOCAL_ENV if LOCAL_ENV.exists() else ROOT_ENV
-    values = dotenv_values(path, interpolate=False) if path.exists() else {}
+def environment(env="default"):
+    # A named environment never inherits credentials from another file.
+    if env not in ("default", "dev", "test", "prod"):
+        raise HTTPException(422, "未知环境。")
+    if env == "default":
+        path = LOCAL_ENV if LOCAL_ENV.exists() else ROOT_ENV
+    else:
+        path = LOCAL_ENV.with_name(f".env.{env}")
+        if not path.is_file():
+            raise HTTPException(
+                422, f"未配置 {env} 环境，请检查 scripts/run_inspector/.env.{env}。"
+            )
+    try:
+        values = dotenv_values(path, interpolate=False) if path.is_file() else {}
+    except (OSError, UnicodeError):
+        raise HTTPException(422, "无法读取服务端环境配置。") from None
 
     def read(name, default=""):
         key = "PG_" + name.upper()
-        return (
-            values.get(key, os.getenv(key, default))
-            if path == ROOT_ENV
-            else values.get(key, default)
-        )
+        return values.get(key, os.getenv(key, default) if path == ROOT_ENV else default)
 
     try:
         return Database(
@@ -110,26 +124,7 @@ def environment():
             sslmode=read("sslmode", "prefer"),
         )
     except ValidationError:
-        raise HTTPException(
-            422, "本地 .env 缺少有效的 PG_* 配置，请切换到手动连接。"
-        ) from None
-
-
-def save_environment(db):
-    values = {**db.model_dump(), "password": db.password.get_secret_value()}
-    with tempfile.NamedTemporaryFile(
-        mode="w", prefix=".env.", dir=LOCAL_ENV.parent, encoding="utf8", delete=False
-    ) as f:
-        temp = Path(f.name)
-        try:
-            for k, v in values.items():
-                # dotenv single-quoted strings support escaped backslash and single quote.
-                value = str(v).replace("\\", "\\\\").replace("'", "\\'")
-                f.write(f"PG_{k.upper()}='{value}'\n")
-            f.close()
-            temp.replace(LOCAL_ENV)
-        finally:
-            temp.unlink(missing_ok=True)
+        raise HTTPException(422, f"服务端 {path.name} 缺少有效的 PG_* 配置。") from None
 
 
 @contextmanager
@@ -206,11 +201,20 @@ def recent(conn, q):
         f"""
         SELECT {RUN_COLUMNS} FROM agent_runs
         WHERE (%s='' OR status=%s)
-          AND (%s='' OR strpos(lower(run_id),lower(%s))>0 OR strpos(lower(thread_id),lower(%s))>0
-                     OR strpos(lower(user_id),lower(%s))>0)
+          AND (%s='' OR user_id=%s)
+          AND (%s='' OR strpos(lower(run_id),lower(%s))>0 OR strpos(lower(thread_id),lower(%s))>0)
         ORDER BY created_at DESC,run_id DESC LIMIT 31 OFFSET %s
     """,
-        (q.status, q.status, term, term, term, term, q.offset),
+        (
+            q.status,
+            q.status,
+            q.user_id.strip(),
+            q.user_id.strip(),
+            term,
+            term,
+            term,
+            q.offset,
+        ),
     ).fetchall()
     return {"runs": rows[:30], "more": len(rows) > 30}
 
@@ -283,21 +287,52 @@ def stream_events(conn, run_id, after):
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.state.remote_password = None
+
+
+def allowed_host(host, remote):
+    match = re.fullmatch(r"(localhost|[0-9.]+)(?::[0-9]{1,5})?", host)
+    if not match:
+        return False
+    address = match.group(1)
+    if address in ("localhost", "127.0.0.1"):
+        return True
+    if remote:
+        try:
+            IPv4Address(address)
+            return True
+        except ValueError:
+            return False
+    return False
 
 
 @app.middleware("http")
-async def local_only(request: Request, call_next):
+async def check_access(request: Request, call_next):
     host = request.headers.get("host", "")
     origin = request.headers.get("origin")
+    password = app.state.remote_password
     if (
-        not re.fullmatch(r"(?:localhost|127\.0\.0\.1)(?::\d{1,5})?", host)
+        not allowed_host(host, bool(password))
         or (origin and origin != "http://" + host)
         or (
             request.url.path.startswith("/api/")
             and request.headers.get("x-inspector") != "1"
         )
     ):
-        return JSONResponse({"detail": "只允许本机页面访问。"}, status_code=403)
+        return JSONResponse({"detail": "不允许该来源访问。"}, status_code=403)
+    if password:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        expected = base64.b64encode(f"inspector:{password}".encode())
+        if scheme.lower() != "basic" or not secrets.compare_digest(
+            token.encode(), expected
+        ):
+            return JSONResponse(
+                {"detail": "请使用诊断台账号登录。"},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": 'Basic realm="Inspector", charset="UTF-8"'
+                },
+            )
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Security-Policy"] = (
@@ -310,9 +345,7 @@ async def local_only(request: Request, call_next):
 
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request, exc):
-    return JSONResponse(
-        {"detail": "请检查连接字段、端口、SSL 模式或查询条件。"}, status_code=422
-    )
+    return JSONResponse({"detail": "请检查环境和查询条件。"}, status_code=422)
 
 
 @app.get("/")
@@ -322,50 +355,80 @@ def index():
 
 @app.get("/api/config")
 def config():
-    try:
-        db = environment().model_dump(exclude={"password"})
-    except HTTPException:
-        db = None
-    return {
-        "config": db,
-        "source": "scripts/run_inspector/.env"
-        if LOCAL_ENV.exists()
-        else "项目 .env / 环境变量",
-    }
+    available = []
+    for env in ("default", "dev", "test", "prod"):
+        try:
+            environment(env)
+        except HTTPException:
+            continue
+        available.append(env)
+    return {"available": available}
 
 
 @app.post("/api/runs")
 def runs(q: Recent):
-    db = q.db or environment()
-    with connection(db) as conn:
-        result = recent(conn, q)
-    if q.save and q.db:
-        try:
-            save_environment(db)
-        except OSError:
-            raise HTTPException(
-                500, "连接成功，但无法保存本地配置，请检查目录写入权限。"
-            ) from None
-    return result
+    with connection(environment(q.env)) as conn:
+        return recent(conn, q)
 
 
 @app.post("/api/inspect")
 def inspect(q: Inspect):
-    with connection(q.db or environment()) as conn:
+    with connection(environment(q.env)) as conn:
         return inspect_run(conn, q.run_id)
 
 
 @app.post("/api/events")
 def events(q: Events):
-    with connection(q.db or environment()) as conn:
+    with connection(environment(q.env)) as conn:
         return stream_events(conn, q.run_id, q.after)
+
+
+def optional_rows(conn, sql, params, warnings):
+    try:
+        with conn.transaction():
+            return conn.execute(sql, params).fetchall()
+    except psycopg.Error as exc:
+        warnings.append(sql_error(exc))
+        return []
+
+
+@app.post("/api/detail")
+def detail(q: Detail):
+    with connection(environment(q.env)) as conn:
+        record = conn.execute(
+            """
+            SELECT id, event_name, status, request_id, created_at, duration_ms,
+                   input_summary, output_summary, error
+            FROM agent_event_logs WHERE run_id=%s AND id=%s
+            """,
+            (q.run_id, q.event_id),
+        ).fetchone()
+        if not record:
+            raise HTTPException(404, "当前运行中没有这条记录。")
+        messages, warnings = [], []
+        if record["event_name"] == "model.call":
+            messages = optional_rows(
+                conn,
+                """
+                SELECT role, left(content::text, 16000) AS payload,
+                       length(content::text)>16000 AS truncated
+                FROM agent_messages WHERE run_id=%s AND role IN ('user','assistant')
+                ORDER BY sequence, id LIMIT 10
+            """,
+                (q.run_id,),
+                warnings,
+            )
+        return {"record": record, "messages": messages, "warnings": warnings}
 
 
 @app.post("/api/call")
 def call(q: Call):
-    # Preserve every occurrence. A tool_call_id can be reused by the model.
-    with connection(q.db or environment()) as conn:
-        rows = conn.execute(
+    # A tool_call_id may appear more than once. Do not pair by position.
+    warnings = []
+    params = (q.run_id, q.call_id)
+    with connection(environment(q.env)) as conn:
+        rows = optional_rows(
+            conn,
             """
             SELECT sequence,created_at,event,left(data::text,32000) AS payload,
                    length(data::text)>32000 AS truncated
@@ -374,9 +437,30 @@ def call(q: Call):
               AND event IN ('tool.call.started','tool.call.completed','tool.call.failed')
             ORDER BY sequence LIMIT 51
         """,
-            (q.run_id, q.call_id),
-        ).fetchall()
-        timings = conn.execute(
+            params,
+            warnings,
+        )
+        source = "agent_run_events"
+        if not rows:
+            source = "agent_messages"
+            rows = optional_rows(
+                conn,
+                """
+                SELECT id AS sequence,created_at,
+                       CASE WHEN role='tool_call' THEN 'tool.call.started'
+                            WHEN content#>>'{0,status}'='error' THEN 'tool.call.failed'
+                            ELSE 'tool.call.completed' END AS event,
+                       left((content->0)::text,32000) AS payload,
+                       length((content->0)::text)>32000 AS truncated
+                FROM agent_messages WHERE run_id=%s AND content#>>'{0,tool_call_id}'=%s
+                  AND role IN ('tool_call','tool_callback')
+                ORDER BY sequence,message_order,id LIMIT 51
+            """,
+                params,
+                warnings,
+            )
+        timings = optional_rows(
+            conn,
             """
             SELECT id,status,duration_ms,input_summary->>'tool_run_id' AS tool_run_id,
                    input_summary->>'started_at' AS started_at, input_summary->>'ended_at' AS ended_at
@@ -386,11 +470,14 @@ def call(q: Call):
               AND coalesce(input_summary->>'agent','main')='main'
             ORDER BY id LIMIT 51
         """,
-            (q.run_id, q.call_id),
-        ).fetchall()
+            params,
+            warnings,
+        )
     return {
         "events": rows[:50],
         "timings": timings[:50],
+        "source": source,
+        "warnings": warnings,
         "more": len(rows) > 50 or len(timings) > 50,
     }
 
