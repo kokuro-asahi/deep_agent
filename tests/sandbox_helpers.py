@@ -174,6 +174,8 @@ def sandbox(tmp_path, monkeypatch):
         return guards.setdefault(key, FakeGuard(*key))
 
     monkeypatch.setattr("app.sandbox.manager.get_run_guard", get_guard)
+    monkeypatch.setattr("app.run_guard.parent_model_options", lambda run_id, user_id, thread_id:
+                        getattr(get_guard(dict(run_id=run_id, user_id=user_id, thread_id=thread_id)), "model_options", {}))
     return SimpleNamespace(config=config, store=store, provider=provider, manager=manager, guard=get_guard)
 
 

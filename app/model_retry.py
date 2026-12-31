@@ -94,7 +94,7 @@ class Attempt:
     retries: int = 0
     timer: asyncio.Timeout | None = None
     deadline: float = 0.0
-    on_dispatch: Callable[[], None] | None = None
+    on_dispatch: Callable[[], Callable[[str], None] | None] | None = None
     on_monitor_start: Callable[[], None] | None = None
 
     def start_stream_timer(self):
@@ -111,7 +111,7 @@ class Attempt:
 current_attempt = ContextVar("model_attempt", default=None)
 
 
-def model_request_started(request: httpx.Request):
+def _request_marker(request: httpx.Request):
     # HTTPX runs this hook immediately before handing the request to the transport.
     attempt = current_attempt.get()
     if attempt is None or request.method != "POST":
@@ -121,11 +121,91 @@ def model_request_started(request: httpx.Request):
     if attempt.on_monitor_start:
         attempt.on_monitor_start()
     if attempt.on_dispatch:
-        attempt.on_dispatch()
+        return attempt.on_dispatch()
+
+
+def _body_trace(mark):
+    # A proxy CONNECT can precede the POST. Only the start event carries the request.
+    sending_post = False
+
+    def observe(event, info):
+        nonlocal sending_post
+        if event.endswith(".send_request_body.started"):
+            sending_post = getattr(info.get("request"), "method", None) == b"POST"
+        elif sending_post and event.endswith(".send_request_body.complete"):
+            mark("request_sent_ms")
+
+    return observe
+
+
+def model_request_started(request: httpx.Request):
+    if mark := _request_marker(request):
+        observe = _body_trace(mark)
+        previous = request.extensions.get("trace")
+
+        def trace(event, info):
+            if previous:
+                previous(event, info)
+            observe(event, info)
+
+        request.extensions.update(trace=trace, model_mark=mark)
 
 
 async def async_model_request_started(request: httpx.Request):
-    model_request_started(request)
+    if mark := _request_marker(request):
+        observe = _body_trace(mark)
+        previous = request.extensions.get("trace")
+
+        async def trace(event, info):
+            if previous:
+                await previous(event, info)
+            observe(event, info)
+
+        request.extensions.update(trace=trace, model_mark=mark)
+
+
+class _TimedStream(httpx.SyncByteStream):
+    def __init__(self, stream, mark):
+        self.stream, self.mark = stream, mark
+
+    def __iter__(self):
+        for data in self.stream:
+            if data and self.mark:
+                self.mark("first_body_ms")
+                self.mark = None
+            yield data
+
+    def close(self):
+        self.stream.close()
+
+
+class _TimedAsyncStream(httpx.AsyncByteStream):
+    def __init__(self, stream, mark):
+        self.stream, self.mark = stream, mark
+
+    async def __aiter__(self):
+        async for data in self.stream:
+            if data and self.mark:
+                self.mark("first_body_ms")
+                self.mark = None
+            yield data
+
+    async def aclose(self):
+        await self.stream.aclose()
+
+
+def model_response_started(response: httpx.Response):
+    if mark := response.request.extensions.get("model_mark"):
+        mark("response_headers_ms")
+        if not response.is_stream_consumed:
+            response.stream = _TimedStream(response.stream, mark)
+
+
+async def async_model_response_started(response: httpx.Response):
+    if mark := response.request.extensions.get("model_mark"):
+        mark("response_headers_ms")
+        if not response.is_stream_consumed:
+            response.stream = _TimedAsyncStream(response.stream, mark)
 
 
 @contextmanager

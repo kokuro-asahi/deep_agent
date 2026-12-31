@@ -118,11 +118,16 @@ def start_task(scope: dict, subagent_type: str, instructions: str) -> dict:
     if settings.sandbox_enabled:
         from app.run_guard import get_run_guard
         get_run_guard(scope)
-        # RunGuard is process-local. Never let another API worker execute file
-        # operations without the parent's live guard and directory locks.
+    from app.run_guard import parent_model_options
+    # Reuse the existing worker lease for process-local run settings, even without files.
+    options = parent_model_options(scope.get("run_id"), scope["user_id"], scope["thread_id"])
+    if scope.get("requires_model_context") and not options:
+        raise ValueError("父运行的模型配置已失效，无法分派子任务")
+    pinned = settings.sandbox_enabled or options is not None
+    if pinned:
         scope = {**scope, "sandbox_worker_id": subagent_worker.worker_id}
     task = public_task(subagent_store.enqueue(scope, subagent_type, instructions))
-    if settings.sandbox_enabled:
+    if pinned:
         subagent_worker.sandbox_parents.add(scope["run_id"])
     return task
 
@@ -322,17 +327,22 @@ class SubagentWorker:
 
     async def execute(self, row: dict) -> None:
         guard = ExecutionGuard(self.settings, row.get("parent_run_id"), child=True)
-        with cancellation_scope() as signal:
+        from app.credential_redaction import model_credentials
+        from app.run_guard import parent_model_options
+
+        options = parent_model_options(row.get("parent_run_id"), row["user_id"], row["thread_id"])
+        spec = (options or {}).get("model_spec")
+        with cancellation_scope() as signal, model_credentials(spec.api_key if spec else None):
             token = current_guard.set(guard)
             try:
-                await self._execute(row)
+                await self._execute(row, options)
             except asyncio.CancelledError:
                 signal.set()
                 raise
             finally:
                 current_guard.reset(token)
 
-    async def _execute(self, row: dict) -> None:
+    async def _execute(self, row: dict, model_options=None) -> None:
         from app.agent import _tool_callback_record
         from app.errors import classify_run_error
         from app.observability import log_agent_event, run_context
@@ -359,10 +369,14 @@ class SubagentWorker:
             deadline = monotonic() + self.settings.subagent_timeout_seconds
             with run_context(run_id=row.get("parent_run_id"), user_id=row["user_id"], thread_id=row["thread_id"]):
                 agent_runtime = self.runtime or runtime
-                if row.get("sandbox_worker_id"):
+                if row.get("sandbox_worker_id") and row["sandbox_worker_id"] != self.worker_id:
+                    raise RuntimeError("子任务的父运行进程不匹配")
+                if row.get("sandbox_worker_id") and model_options is None:
+                    raise RuntimeError("子任务的父运行配置已失效")
+                if row.get("sandbox_worker_id") and self.settings.sandbox_enabled:
                     from app.sandbox.subagents import SubagentWorkspaceBackend
                     manager = agent_runtime.get_sandbox_manager()
-                    if manager is None or row["sandbox_worker_id"] != self.worker_id:
+                    if manager is None:
                         raise RuntimeError("子任务的父运行沙箱不可用")
                     workspace = SubagentWorkspaceBackend(manager, row, self.worker_id, self.store)
                     if contract is not None:
@@ -378,6 +392,7 @@ class SubagentWorker:
                 elif contract is not None:
                     raise ValueError("结构化任务缺少有效的沙箱工作区")
                 graph = agent_runtime.get_subagent(row["active_skill_ids"], row["agent_name"],
+                                                  **(model_options or {}),
                                                   **({"workspace": workspace} if workspace else {}))
                 instructions = load_subagent_prompt(row["agent_name"])
                 if workspace:

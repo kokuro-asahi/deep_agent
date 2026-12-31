@@ -334,3 +334,53 @@ def test_novel_partial_stream_timeout_never_replays(monkeypatch, continuous):
 
     asyncio.run(run())
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_transport_timing_precedes_visible_output(monkeypatch, asynchronous):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    from app.config import Settings
+    from app.model_retry import attempt_scope
+    from app.runtime import AgentRuntime
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for delta in ({"reasoning_content": "hidden"}, {"content": "ok"}):
+                payload = {"id": "test", "model": "m", "object": "chat.completion.chunk",
+                           "created": 1, "choices": [{"index": 0, "delta": delta}]}
+                self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        monkeypatch.setattr("app.models.model_connection", lambda *args: {
+            "model": "m", "base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key": "test",
+        })
+        model = AgentRuntime(Settings()).create_model()
+        timings = GraphTimings(task_id="child")
+        config = {"callbacks": [timings]}
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        async def consume():
+            return "".join([part.content async for part in model.astream("hello", config)])
+
+        try:
+            with attempt_scope():
+                text = asyncio.run(consume()) if asynchronous else "".join(
+                    part.content for part in model.stream("hello", config))
+        finally:
+            server.shutdown()
+            thread.join()
+    assert text == "ok"
+    output = timings.rows[0][-1]
+    assert output["before_http_ms"] >= 0
+    assert 0 <= output["request_sent_ms"] <= output["response_headers_ms"] <= output["first_body_ms"]
+    assert output["first_body_ms"] <= output["first_chunk_ms"]
+    assert "hidden" not in str(output)

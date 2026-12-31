@@ -205,3 +205,47 @@ def test_guard_receives_this_turns_model_and_thinking_parameters(monkeypatch, se
     assert captured[0]['model'] == 'model-a'
     assert captured[0]['extra_body'] == {'enable_thinking': False}
     assert captured[0]['temperature'] == 0
+
+
+def test_background_child_uses_parent_connection_and_thinking(monkeypatch, settings):
+    calls = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        calls.append((request.url.host, body['model'], body.get('enable_thinking')))
+        return httpx.Response(200, json={'id': 'test', 'object': 'chat.completion', 'created': 1,
+            'model': body['model'], 'choices': [{'index': 0, 'message': {'role': 'assistant',
+            'content': 'ok'}, 'finish_reason': 'stop'}]})
+
+    runtime = AgentRuntime(settings)
+    runtime.checkpointer = InMemorySaver()
+    monkeypatch.setattr('deepagents.create_deep_agent', lambda **kwargs: kwargs['model'])
+    monkeypatch.setattr('langchain.agents.create_agent', lambda **kwargs: kwargs['model'])
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr('langchain_openai.ChatOpenAI', lambda **kwargs: ChatOpenAI(http_client=client, **kwargs))
+        agent = AgentClient(settings)
+        agent.model_spec = ModelConnectionSpec('custom', 'https://custom.invalid/v1', 'test')
+        agent.thinking_options = ThinkingOptions(False)
+        default_child = runtime.get_subagent([])
+        runtime.get_agent([], **agent.model_options()).invoke('hello')
+        runtime.get_subagent([], **agent.model_options()).invoke('hello')
+        assert runtime.get_subagent([]) is default_child
+        default_child.invoke('hello')
+    assert calls == [('custom.invalid', 'custom', False)] * 2 + [('gateway.invalid', 'model-a', None)]
+
+
+def test_direct_clients_only_for_configured_dashscope(monkeypatch, settings):
+    monkeypatch.setattr(settings, 'dashscope_direct', True)
+    monkeypatch.setattr(settings, 'openai_base_url', 'https://dashscope.aliyuncs.com/compatible-mode/v1')
+    runtime = AgentRuntime(settings)
+    direct = runtime.create_model()
+    other = runtime.create_model(model_spec=ModelConnectionSpec('custom', settings.openai_base_url, 'test'))
+    sync, asynchronous = runtime._direct_clients
+    try:
+        assert direct.root_client._client is sync and not sync.trust_env
+        assert direct.root_async_client._client is asynchronous and not asynchronous.trust_env
+        assert other.root_client._client is not sync
+        assert other.root_async_client._client is not asynchronous
+    finally:
+        asyncio.run(runtime.close_model_clients())
+    assert sync.is_closed and asynchronous.is_closed

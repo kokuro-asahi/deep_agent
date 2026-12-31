@@ -32,6 +32,9 @@ class AgentClient:
             return None
         if self.settings.agent_backend != "deepagents":
             raise ValueError(f"Unsupported AGENT_BACKEND: {self.settings.agent_backend}")
+        return runtime.get_agent(active_skill_ids, **self.model_options())
+
+    def model_options(self):
         options = {}
         if self.thinking_options is not None:
             options["thinking_options"] = self.thinking_options
@@ -39,7 +42,7 @@ class AgentClient:
             options["model_spec"] = self.model_spec
         if self.model_id is not None:
             options["model_id"] = self.model_id
-        return runtime.get_agent(active_skill_ids, **options)
+        return options
 
     async def ainvoke(
         self,
@@ -58,7 +61,8 @@ class AgentClient:
             }
 
         agent = self._ensure_agent(active_skill_ids)
-        config = _agent_config(messages, user_id, thread_id, context_version, active_skill_ids)
+        config = _agent_config(messages, user_id, thread_id, context_version, active_skill_ids,
+                               requires_model_context=bool(self.model_options()))
         timings = GraphTimings()
         config["callbacks"] = [*config.get("callbacks", []), timings]
         status = "completed"
@@ -105,7 +109,8 @@ class AgentClient:
             return
 
         agent = self._ensure_agent(active_skill_ids)
-        config = _agent_config(messages, user_id, thread_id, context_version, active_skill_ids)
+        config = _agent_config(messages, user_id, thread_id, context_version, active_skill_ids,
+                               requires_model_context=bool(self.model_options()))
         timings = GraphTimings()
         config["callbacks"] = [*config.get("callbacks", []), timings]
         stream = agent.stream({"messages": messages}, config, stream_mode=["messages", "updates"])
@@ -195,13 +200,14 @@ class AgentClient:
                 await timings.save(status)
 
 
-def _agent_config(messages, user_id, thread_id, context_version, active_skill_ids):
+def _agent_config(messages, user_id, thread_id, context_version, active_skill_ids, *, requires_model_context=False):
     from uuid import uuid4
 
     config = runtime.config(user_id, thread_id, context_version)
     tool_limit = getattr(runtime.settings, "max_tool_calls", 10)
     config["recursion_limit"] = max(50, tool_limit * 8 + 16) if tool_limit > 0 else 1000
     config["configurable"]["subagent_scope"] = {
+        "requires_model_context": requires_model_context,
         "user_id": user_id, "thread_id": thread_id, "context_version": context_version,
         "run_id": run_id_var.get() or f"invoke_{uuid4().hex}", "active_skill_ids": list(active_skill_ids),
         "role_prompt": next((m["content"] for m in reversed(messages) if m.get("role") == "system"), ""),

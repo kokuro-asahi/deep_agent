@@ -65,6 +65,45 @@ DELIVERY_TOOLS = {"write_file", "edit_file", "batch_edit_file", "execute", "publ
                   "read_file", "ls", "download_video"}
 
 
+def novel_command_error(command):
+    inline = re.search(r"\bpython(?:3(?:\.\d+)?)?\s+(?:-c\b|(?:-\s*)?<<)", command)
+    long_text = len(re.findall(r"[一-鿿]", command)) >= 100
+    heredoc = re.search(r"""<<-?\s*['"]?(\w+)""", command)
+    if heredoc and (inline or re.search(r"\.py\b", command)):
+        if long_text or heredoc[1] not in command.splitlines()[1:]:
+            return ("Python here-document 含长正文或缺少结束标记，请用 write_file 或 "
+                    "edit_file 保存正文和独立脚本。修改 JSON 请直接使用 edit_file")
+    if inline and (long_text or
+                   (".json" in command and re.search(r"json\.dump\s*\(|(?:write_text|\.write)\s*\(", command))):
+        return ("请用 edit_file 修改 JSON，长正文先用 write_file 保存。"
+                "需要批量处理时运行独立脚本，不要反复执行内联 Python")
+
+
+# Only duplicate literal paths. Never evaluate shell expansions twice.
+_PATH = r"""(?:[\w./-]+|'[\w ./-]+'|"[\w ./-]+")"""
+_SCRIPT = re.compile(
+    rf"^(?:\s*cd\s+{_PATH}\s*&&\s*)?\s*(?P<python>python(?:3(?:\.\d+)?)?)\s+"
+    rf"(?P<path>{_PATH})(?=\s|$)"
+)
+
+
+def checked_script_request(request, guard):
+    call = request.tool_call
+    if not guard.novel or call["name"] != "execute":
+        return request
+    args = call["args"]
+    command = args.get("command", "")
+    match = _SCRIPT.match(command)
+    if not match or not match["path"].strip("'\"").endswith(".py"):
+        return request
+    # Skill directories can be read-only, so compile without writing a pyc.
+    check = (f"{match['python']} -I -S -c 'import sys; p=sys.argv[1]; "
+             f'compile(open(p,"rb").read(),p,"exec")\' {match["path"]} && ')
+    start = match.start("python")
+    args = {**args, "command": command[:start] + check + command[start:]}
+    return request.override(tool_call={**call, "args": args})
+
+
 def digest(value):
     data = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(data.encode()).digest()
@@ -213,8 +252,6 @@ class ExecutionGuard:
             text += f"交付文件已保存，请核对后立即用 edit_file 更新 {self.progress_path}，避免重复写入成果。"
         if self.pending_files:
             text += self.delivery_reminder()
-        if self.repeats >= self.warning:
-            text += "连续调用产生相同结果，请复用已有结果，改变处理方式。"
         tools = request.tools
         if self.reason:
             text += self.reason + "。仅用文字交接已保存成果、未完成项与续做位置，禁止宣称未核查内容已完成。"
@@ -228,6 +265,14 @@ class ExecutionGuard:
             text += "预算已消耗六成以上，减少重复检查，预留保存和发布额度。"
         if not self.child and any(getattr(t, "name", None) == "write_todos" for t in tools):
             text += PLAN_GUIDANCE + self.plan_reminder(request.state.get("todos") or [])
+        if self.repeats >= self.warning or self.stop_signature or self.reason:
+            if tools:
+                text += ("连续调用产生相同结果。禁止再次提交相同调用，复用已有结果或改用其他方法。"
+                         "如确需工具，本轮只允许通过原生 tool_calls 提交一个当前可用的工具，"
+                         "参数必须是符合工具定义的完整 JSON 对象。")
+            else:
+                text += "当前已禁用工具。只能用纯文本回复，禁止输出 tool_calls 或模拟工具调用。"
+            text += "严禁在正文或代码块中输出 DSML、XML 工具标签或工具调用 JSON。"
         system = request.system_message or SystemMessage(content="")
         return request.override(system_message=system.model_copy(update={
             "content": [*system.content_blocks, {"type": "text", "text": "\n\n" + text}],
@@ -259,7 +304,9 @@ class ExecutionGuard:
         tokens = usage_from_messages(response.result)["total_tokens"]
         if tokens:
             self.account(tokens=tokens)
-        if self.reason and (any(getattr(m, "tool_calls", None) for m in response.result)
+        if self.reason and (any(getattr(m, "tool_calls", None)
+                                or (isinstance(m, AIMessage) and dsml_offset(m.text) >= 0)
+                                for m in response.result)
                             or not any(getattr(m, "text", "") for m in response.result)):
             self.interrupted = True
             self.forced_handoff = True
@@ -276,6 +323,10 @@ class ExecutionGuard:
         with self.lock:
             if self.reason or self.fraction() >= 1:
                 return self.reason or "本轮执行预算已用尽"
+            if self.novel and name == "execute":
+                reason = novel_command_error(args.get("command", ""))
+                if reason:
+                    return reason
             if (self.novel and name == "execute" and self.novel_edit_count >= 2
                     and self.novel_edit[0] == digest(args)):
                 return "同一报告修改已两次返回相同结果，请核对现有字段并改用 edit_file 批量修正，仅处理未解决的错误"
@@ -472,7 +523,8 @@ class FormatErrors:
                 raise AppError(ErrorCode.MODEL_PROVIDER_FAILED, failure, retryable=True)
             if kind == "dsml" and guard and guard.novel:
                 prompt += ("本次只提交一个原生工具调用。保留已验证的分块和草稿，"
-                           "按最近一次校验错误继续，已通过的简介无需改写。")
+                           "按最近一次校验错误继续，已通过的简介无需改写。"
+                           "修改 JSON 只提交 edit_file，禁止重复内联脚本。")
             return prompt
         self.consecutive = 0
         return guard.retry_delivery(response) if guard else None
@@ -561,7 +613,7 @@ class ExecutionMiddleware(AgentMiddleware):
         reason = guard.admit(call)
         if reason:
             return guard.blocked(call, reason)
-        return guard.observe(call, handler(request))
+        return guard.observe(call, handler(checked_script_request(request, guard)))
 
     async def awrap_tool_call(self, request, handler):
         guard = current_guard.get()
@@ -571,4 +623,4 @@ class ExecutionMiddleware(AgentMiddleware):
         reason = await asyncio.to_thread(guard.admit, call)
         if reason:
             return guard.blocked(call, reason)
-        return guard.observe(call, await handler(request))
+        return guard.observe(call, await handler(checked_script_request(request, guard)))

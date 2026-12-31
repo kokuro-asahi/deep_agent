@@ -166,6 +166,7 @@ class Settings:
     subagent_concurrency: int = max(1, min(16, _int_env("SUBAGENT_CONCURRENCY", 4)))
     subagent_timeout_seconds: int = max(10, _int_env("SUBAGENT_TIMEOUT_SECONDS", 600))
     openai_api_key: str | None = getenv("OPENAI_API_KEY") or getenv("DASHSCOPE_API_KEY")
+    dashscope_direct: bool = _bool_env("DASHSCOPE_DIRECT", False)
     openai_base_url: str | None = getenv("OPENAI_BASE_URL") or getenv("BASE_URL")
     public_base_url: str = getenv("PUBLIC_BASE_URL", "http://127.0.0.1:8000")
     bocha_api_key: str | None = getenv("BOCHA_API_KEY")

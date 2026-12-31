@@ -24,6 +24,17 @@ _guards = {}
 _registry_lock = threading.Lock()
 
 
+def parent_model_options(run_id, user_id, thread_id):
+    """Look up the owning run without copying credentials to persistent task state."""
+    with _registry_lock:
+        guard = _guards.get(run_id)
+        if guard is None:
+            return None
+        if guard.closed or guard.failure or (guard.user_id, guard.thread_id) != (user_id, thread_id):
+            return None
+        return guard.model_options.copy()
+
+
 def get_run_guard(scope):
     with _registry_lock:
         guard = _guards.get(scope.get("run_id"))
@@ -54,6 +65,7 @@ class RunGuard:
         self.closed = False
         self.thread = None
         self.skill_upload = None
+        self.model_options = {}
 
     @property
     def scope(self):
@@ -144,6 +156,7 @@ class RunGuard:
         self.closed = True
         with _registry_lock:
             _guards.pop(self.run_id, None)
+            self.model_options.clear()
         if self.conn:
             try:
                 if clean:

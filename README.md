@@ -164,8 +164,10 @@ PDF 时可打开该 PDF。文本仅读取前 256 KB，图片、PDF、Excel 和 D
 和摘要 blob 是否仍保留；旧序列化格式无法解码时单独提示该条记录。
 
 主 Agent 和子 Agent 默认在有效输入上下文估算达到 **100,000 token** 时触发摘要，
-保留最近 6 条消息。通过 `.env` 的 `AGENT_SUMMARY_TRIGGER_TOKENS` 可修改阈值，
+保留最近 10 条消息（工具调用和返回分别计数，切分时保留完整调用组）。通过 `.env` 的 `AGENT_SUMMARY_TRIGGER_TOKENS` 可修改阈值，
 修改后重启后端生效。阈值检查前仍会按框架策略缩减旧工具调用的大参数。
+
+主 Agent 和子 Agent 在默认摘要格式中记录任务阶段、完成依据、文件覆盖范围、产物和下一步。压缩后结合最近消息继续执行，仅按需核实缺口。上述行为由提示词引导。
 
 开发时先启动后端，再运行：
 
@@ -209,7 +211,7 @@ PPT 预览、登录失效清理、请求竞态和管理员账户操作。
 Key 不写入会话、消息或运行元数据；请求对象与运行连接隐藏 Key，模型异常和审计错误中的 Key 会脱敏。
 修改本轮参数无需重启；对外调用生产接口时使用 HTTPS 传输。
 
-本轮自定义连接用于主 Agent、上下文摘要和模型识别检查；后台子 Agent 继续使用默认连接。
+本轮主 Agent、后台子 Agent、上下文摘要和模型识别检查使用同一模型连接。子任务绑定父运行进程，凭据只在内存中传递。
 原有默认配置和 `AGENT_MODELS` / `AGENT_MODEL_CONFIGS` 预设仍可使用：
 只传 `model` 时选择后端预设，三个参数都不传时使用默认值。
 模型列表接口为 `GET /v1/models`（内置前端使用登录后的 `GET /_ui/v1/models`），
@@ -237,8 +239,12 @@ Key 不写入会话、消息或运行元数据；请求对象与运行连接隐�
 思考参数可以和默认模型、预设模型或自定义连接一起使用。`enable_thinking` 必须为 JSON
 布尔值，不能用字符串 `"false"`。
 各服务的扩展参数经 SDK 的 `extra_body` 传入，SDK 会把它们合并到实际 HTTP 请求体。
-本轮设置用于主 Agent、上下文摘要和模型识别检查；后台子 Agent 继续使用默认设置。
+主 Agent 和后台子 Agent 使用相同的模型、地址、凭据、思考开关和参数格式。未指定时，两者均使用服务默认配置。
 切换为「默认」后不会继承上一轮发送的开关；对话上下文仍会保留。
+
+`DASHSCOPE_DIRECT=true` 可让使用服务默认地址的 DashScope 模型直连，仅匹配
+`dashscope.aliyuncs.com`。此时模型 HTTP 客户端忽略环境代理和环境证书配置，仍校验 TLS。
+请求中传入的自定义连接及其他工具不受影响。该选项默认关闭，修改后需重启服务。
 
 支持 OpenAI 格式并不保证支持所有思考参数或能够关闭思考，部分模型始终思考。
 格式和能力说明见 [阿里云百炼](https://help.aliyun.com/zh/model-studio/deep-thinking/) 和
@@ -789,12 +795,26 @@ tool calls, retry attempts, durations, summaries, and error payloads.
 | 整轮持久状态 | `agent_runs.created_at`、`completed_at`、`status`。两时间之差从创建运行记录算到写入终态，适合包含失败和取消的统计。 |
 | 后台调度与首段正文 | `agent_event_logs` 的 `run.background_wait`、`run.execution`、`run.first_text`。分别计后台任务调度等待、执行时间、流式执行开始到后端产出首段非空正文。 |
 | 附件、图片、前置检查、收尾 | `attachments.import`、`attachments.parse`、`images.preflight`、`model_guard.check`、`sandbox.sync`。结果落库沿用 `save_trace_messages`、`save_assistant_message`、`complete_run` 等现有 DB 事件。 |
-| 每次模型调用 | `model.call`。在 `input_summary` 读 `model_call_id`、`agent`、子任务的 `task_id`。在 `output_summary` 读 `first_chunk_ms`、`retry_count`、`retry_wait_ms`。首片段可来自正文、思考或工具请求，无有效流式片段时没有首片段值。重试统计取框架上报的重试。 |
+| 每次模型调用 | `model.call`。在 `input_summary` 读 `model_call_id`、`agent`、子任务的 `task_id`。在 `output_summary` 读 `first_chunk_ms`、`retry_count`、`retry_wait_ms`。首片段指框架可见的正文、思考或工具请求。适配器可能过滤思考帧，无有效流式片段时没有首片段值。重试统计取框架上报的重试。 |
 | 每次工具执行 | `tool.execution`。在 `input_summary` 读 `tool_call_id`、`tool_name` 及所属 Agent。父 Agent 的 `task` 工具耗时包含等待该子任务返回的时间，并行工具的耗时会重叠。博查搜索的计划退避时间仍从 `retry` 事件的 `input_summary.next_delay_seconds` 读取。 |
 | 视频执行 | 按 `tool_name` 查看提交、状态查询或等待、下载三类工具耗时。拿到视频任务标识时可按 `output_summary.video_task_id` 跨轮关联。供应商返回的 `elapsed_seconds`、`inference_time_s` 保存在 `agent_video_jobs.details`。 |
 | 子任务排队与执行 | `agent_subtasks` 按 `parent_run_id` 查找。排队是 `started_at - created_at`，执行是 `completed_at - started_at`。旧任务或从未开始的任务，`started_at` 为空。 |
 | 流式执行计划 | `plan.step` 记录已经进入「执行中」的待办。用 `input_summary.step_id` 识别该次执行，`position` 是开始时的计划位置。按模型上报的状态变化计时，步骤被改写或删除时会记录为 `replanned`。 |
 | 网页首段正文与终态 | `browser.first_text_rendered`、`browser.terminal_received` 的 `duration_ms` 从该网页发起 POST 算起，分别到 React 提交正文到 DOM、网页收到 SSE 终态或终态快照。每轮每项最多入库一条。刷新后恢复旧运行时没有本次提交的浏览器起点。 |
+
+当 `input_summary.timing_source=http_request` 时，`started_at` 为 HTTPX 交给传输层之前的时间。
+`output_summary.before_http_ms` 记录框架模型回调开始到该时间的耗时。
+以下字段均为相对 `started_at` 的毫秒数，结束时写入，未观测到的阶段省略。
+
+| 字段 | 记录时机 |
+| --- | --- |
+| `request_sent_ms` | HTTP 传输层完成 POST 请求体写入。包含连接池等待和建连时间，无法证明服务端已收到 |
+| `response_headers_ms` | HTTPX 收到响应头 |
+| `first_body_ms` | 客户端读取到首个非空响应体字节块，可能为心跳或元数据 |
+| `first_chunk_ms` | 框架报告首个有效输出 |
+
+对齐模型端日志时可用 `started_at + request_sent_ms` 估算客户端写完请求的时间。
+`first_chunk_ms - first_body_ms` 可以帮助识别已经收到数据但尚无有效输出的情况。
 
 ```sql
 SELECT event_name, status, duration_ms, input_summary, output_summary

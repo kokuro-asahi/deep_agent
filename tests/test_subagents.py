@@ -521,3 +521,57 @@ def test_monitor_counts_tool_chunks_and_parallel_tools_without_exposing_paramete
         assert waiting["last_chunk_at_ms"] is None and not waiting["tools"]
 
     asyncio.run(model())
+
+
+def test_worker_inherits_private_run_options_without_storing_credentials(monkeypatch):
+    from app.models import ModelConnectionSpec, ThinkingOptions
+    from app.run_guard import RunGuard
+    from app.subagents import start_task
+    from app.credential_redaction import redact_credentials
+
+    queue = MemoryQueue()
+    config = settings()
+    seen = {}
+
+    class ChildGraph:
+        def __init__(self, options):
+            self.options = options
+
+        async def astream(self, inputs, config, **kwargs):
+            await asyncio.sleep(0)
+            spec = self.options.get("model_spec")
+            if spec:
+                assert redact_credentials(spec.api_key.get_secret_value()) == "[REDACTED]"
+            seen[inputs["messages"][-1]["content"]] = self.options
+            yield "updates", {"model": {"messages": [AIMessage(content="完成")]}}
+
+    worker = SubagentWorker(config, queue, SimpleNamespace(get_subagent=lambda skills, name, **kw: ChildGraph(kw)))
+    monkeypatch.setattr("app.subagents.subagent_worker", worker)
+    monkeypatch.setattr("app.subagents.subagent_store", queue)
+    monkeypatch.setattr("app.subagents.get_settings", lambda: config)
+    guards = {}
+    monkeypatch.setattr("app.run_guard._guards", guards)
+    rows = []
+    for name, options in [
+        ("A", dict(model_spec=ModelConnectionSpec("custom", "https://custom.invalid", "private-token"),
+                   thinking_options=ThinkingOptions(False, "chat_template_kwargs"))),
+        ("B", dict(model_id="preset", thinking_options=ThinkingOptions(True))),
+        ("C", dict(model_id="expired")),
+    ]:
+        guard = RunGuard(None, "alice", name)
+        guard.model_options = options
+        guards[guard.run_id] = guard
+        start_task({**SCOPE, **guard.scope}, "researcher", name)
+        assert queue.claim("another-worker", 4) is None
+        rows.append(queue.claim(worker.worker_id, 4))
+    assert "private-token" not in json.dumps(rows)
+    guard.close(False)
+    with pytest.raises(ValueError, match="模型配置已失效"):
+        start_task({**SCOPE, **guard.scope, "requires_model_context": True}, "researcher", "expired")
+
+    async def run():
+        await asyncio.gather(*(worker.execute(row) for row in rows))
+
+    asyncio.run(run())
+    assert seen == {guard.thread_id: guard.model_options for guard in guards.values()}
+    assert queue.rows[rows[-1]["task_id"]]["status"] == "failed"
