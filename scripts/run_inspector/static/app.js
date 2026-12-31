@@ -1,0 +1,1168 @@
+'use strict';
+const $ = (id) => document.getElementById(id);
+const esc = (value) =>
+  String(value ?? '').replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+  );
+const icons = {
+  db: 'M4 6v12c0 5 16 5 16 0V6M4 6c0-5 16-5 16 0s-16 5-16 0m0 6c0 5 16 5 16 0',
+  search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',
+  refresh: 'M20 11a8 8 0 1 0-2 7M20 4v7h-7',
+  lock: 'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 4v3',
+  x: 'M5 5l14 14M5 19 19 5',
+  copy: 'M9 9h11v12H9zM15 6V3H4v12h2',
+  clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2',
+  model: 'M5 5h14v14H5zM9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z',
+  tool: 'M3 4h18v16H3zM7 9l3 3-3 3m6 0h4',
+  child: 'M9 3h6v5H9zM3 16h6v5H3zm12 0h6v5h-6zM12 8v4m-6 4v-4h12v4',
+  tokens: 'M12 2l9 5-9 5-9-5zm-9 10 9 5 9-5M3 17l9 5 9-5',
+  list: 'M3 6h2m4 0h12M3 12h2m4 0h12M3 18h2m4 0h12',
+  download: 'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',
+};
+const icon = (name) =>
+  '<i><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="' +
+  icons[name] +
+  '"/></svg></i>';
+document.querySelectorAll('[data-icon]').forEach((el) => (el.outerHTML = icon(el.dataset.icon)));
+const statusNames = {
+  completed: '已完成',
+  failed: '失败',
+  running: '运行中',
+  pending: '排队中',
+  started: '已开始',
+  cancelled: '已取消',
+  cancelling: '取消中',
+  timeout: '超时',
+  interrupted: '中断',
+  blocked: '拦截',
+  error: '异常',
+  success: '成功',
+};
+function tag(s) {
+  const cls = ['completed', 'success'].includes(s)
+    ? 'good'
+    : ['failed', 'error', 'timeout', 'blocked', 'interrupted', '异常'].includes(s)
+      ? 'bad'
+      : ['running', 'started', '示例数据'].includes(s)
+        ? 'live'
+        : ['pending', 'cancelling', '慢调用', '重试', '排队'].includes(s)
+          ? 'warn'
+          : '';
+  return s
+    ? '<span class="tag ' + cls + '">' + esc(Object.hasOwn(statusNames, s) ? statusNames[s] : s) + '</span>'
+    : '—';
+}
+const num = (n) => (n == null ? '—' : Number(n).toLocaleString('zh-CN'));
+const sec = (n) => (n == null ? '—' : num(n) + ' s');
+const short = (s) => (s.length > 18 ? s.slice(0, 9) + '…' + s.slice(-5) : s);
+const when = (s) => (s ? s.replace('T', ' ').slice(0, 19) : '—');
+const pretty = (value) =>
+  '<pre>' + esc(typeof value === 'string' ? value : JSON.stringify(value, null, 2)) + '</pre>';
+const empty = (msg) => '<div class="empty">' + esc(msg) + '</div>';
+const modes = {
+  timeline: '执行时间线',
+  children: '子任务',
+  repeat: '重复命令',
+  performance: '性能分析',
+  errors: '异常与重试',
+  events: '流事件',
+};
+const palette = {
+  模型: '#756adb',
+  工具: '#188f7c',
+  委派: '#4989d8',
+  排队: '#e6a238',
+  异常: '#dc534d',
+  步骤: '#9aa9be',
+};
+let data,
+  info,
+  db = null,
+  demo = true,
+  tab = 'timeline',
+  refs = [],
+  recent = [],
+  offset = 0,
+  more = false;
+let mode = 'env',
+  auto = false,
+  timer,
+  revision = 0,
+  busy = false,
+  focus = 'all',
+  actor = '',
+  term = '',
+  base = 0;
+let events = [],
+  eventMore = false,
+  eventBusy = false,
+  eventError = '',
+  activeRun = '',
+  lastList = 0;
+const byGroup = (g) => data.summary.filter((r) => r.分组.startsWith(g));
+const calls = () =>
+  data.timeline.filter(
+    (r) =>
+      !data.legacy &&
+      ['异常', '重试', '慢调用', '调用'].includes(r.重点) &&
+      !['API'].includes(r.执行方) &&
+      !r.关联ID?.startsWith('SSE#'),
+  );
+const isRetry = (r) => r.重点 === '重试' || r.说明?.split(' · ').includes('重试');
+const queue = () => data.timeline.filter((r) => r.重点 === '排队');
+const children = () => data.timeline.filter((r) => r.重点 === '子任务');
+const errors = () =>
+  data.legacy && !byGroup('02').length
+    ? data.timeline
+        .filter((r) => r.重点 === '异常')
+        .map((r) => ({
+          项目: r.动作,
+          状态: r.状态,
+          执行方或任务ID: r.执行方,
+          北京时间: r.开始或事件时间,
+          秒: r.耗时秒,
+          详情: { 错误: r.说明 },
+        }))
+    : byGroup('02');
+function repeatCount() {
+  const seen = new Set(),
+    repeated = new Set();
+  for (const row of data.repeat) {
+    if (row.命令组 == null) continue;
+    if (seen.has(row.命令组)) repeated.add(row.命令组);
+    seen.add(row.命令组);
+  }
+  return repeated.size;
+}
+const idOf = (row) => (row.关联ID || '').split(' ').slice(1).join(' ');
+const mono = (value) => '<span class="mono">' + esc(value ?? '—') + '</span>';
+function notice(msg = '') {
+  $('notice').textContent = msg;
+  $('notice').hidden = !msg;
+}
+async function api(path, body) {
+  const res = await fetch('/api/' + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'Content-Type': 'application/json', 'X-Inspector': '1' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok)
+    throw new Error((await res.json().catch(() => ({}))).detail || '查询失败，请检查本机诊断服务。');
+  return res.json();
+}
+function setMode(next) {
+  mode = next;
+  $('fields').hidden = $('fields').disabled = mode !== 'manual';
+  $('envInfo').hidden = mode !== 'env';
+  document
+    .querySelectorAll('[data-mode]')
+    .forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+  $('connError').hidden = true;
+}
+async function settings() {
+  try {
+    info = await api('config');
+    const cfg = info.config;
+    $('envInfo').innerHTML = cfg
+      ? '<h3>' +
+        esc(info.source) +
+        '</h3>' +
+        pretty(
+          cfg.user + ' @ ' + cfg.host + ':' + cfg.port + ' / ' + cfg.database + '\nSSL · ' + cfg.sslmode,
+        ) +
+        '<small>密码只由本机服务读取，不返回浏览器。</small>'
+      : empty('没有找到有效的 .env 配置。');
+    const source = db || cfg || {};
+    for (const key of ['host', 'port', 'database', 'user', 'sslmode']) {
+      if (source[key] != null) $('connection').elements[key].value = source[key];
+    }
+    $('save').checked = false;
+    $('connection').elements.password.value = '';
+    setMode(db || !cfg ? 'manual' : 'env');
+    $('settings').showModal();
+  } catch (e) {
+    notice(e.message);
+  }
+}
+function paintList() {
+  $('source').innerHTML = demo
+    ? tag('示例数据')
+    : '<span class="dot" style="color:#119673"></span>' + esc((db || info?.config)?.database || 'PostgreSQL');
+  $('demo').hidden = demo;
+  $('runs').innerHTML =
+    recent
+      .map(
+        (r, i) =>
+          '<button class="run ' +
+          (activeRun === r.run_id ? 'active' : '') +
+          '" data-run="' +
+          i +
+          '" title="' +
+          esc(r.run_id) +
+          '"><div class="space">' +
+          mono(short(r.run_id)) +
+          tag(r.status) +
+          '</div><div class="space"><span class="user ellipsis">' +
+          esc(r.user_id) +
+          '</span><span>' +
+          sec(r.seconds) +
+          '</span></div><div class="space"><span>' +
+          esc(when(r.created_at)) +
+          '</span></div></button>',
+      )
+      .join('') || empty('没有匹配的运行记录');
+  $('pager').innerHTML =
+    offset || more
+      ? '<div class="space"><button id="prev" ' +
+        (!offset ? 'disabled' : '') +
+        '>上一页</button><small>第 ' +
+        (offset / 30 + 1) +
+        ' 页</small><button id="next" ' +
+        (!more ? 'disabled' : '') +
+        '>下一页</button></div>'
+      : '';
+}
+function resetView() {
+  clearTimeout(timer);
+  revision++;
+  busy = false;
+  auto = false;
+  zoom = 1;
+  repeatsOnly = false;
+  tab = 'timeline';
+  activeRun = '';
+  data = null;
+  $('metrics').innerHTML = $('tabs').innerHTML = $('mainHead').innerHTML = '';
+  $('view').innerHTML = '';
+  notice();
+  $('details').close();
+}
+async function showDemo() {
+  const ticket = ++lastList;
+  const sample = await (await fetch('/static/sample.json')).json();
+  if (ticket !== lastList) return;
+  resetView();
+  demo = true;
+  db = null;
+  offset = 0;
+  more = false;
+  $('search').value = '';
+  $('status').value = '';
+  recent = [sample.run];
+  activeRun = sample.run.run_id;
+  data = sample;
+  events = sample.events.rows;
+  eventMore = false;
+  eventBusy = false;
+  eventError = '';
+  base = 0;
+  term = actor = '';
+  focus = 'all';
+  paintList();
+  paint();
+}
+async function list(page = 0) {
+  if (demo) {
+    if (!data) return;
+    const r = data.run;
+    recent =
+      (!$('status').value || $('status').value === r.status) &&
+      [r.run_id, r.user_id, r.thread_id].some((v) =>
+        v.toLowerCase().includes($('search').value.trim().toLowerCase()),
+      )
+        ? [r]
+        : [];
+    paintList();
+    return;
+  }
+  const ticket = ++lastList;
+  try {
+    const res = await api('runs', { db, search: $('search').value, status: $('status').value, offset: page });
+    if (ticket !== lastList) return;
+    recent = res.runs;
+    offset = page;
+    more = res.more;
+    paintList();
+    if (recent.length === 1 && $('search').value.trim() === recent[0].run_id) loadRun(recent[0].run_id);
+  } catch (e) {
+    if (ticket === lastList) notice(e.message);
+  }
+}
+$('connection').onsubmit = async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  const config = mode === 'manual' ? Object.fromEntries(new FormData(form)) : null;
+  const save = !!config && $('save').checked;
+  $('submit').disabled = true;
+  $('connError').hidden = true;
+  try {
+    const result = await api('runs', { db: config, save });
+    lastList++;
+    resetView();
+    if (save) info = { config: { database: config.database } };
+    db = save ? null : config;
+    demo = false;
+    recent = result.runs;
+    more = result.more;
+    offset = 0;
+    $('search').value = '';
+    $('status').value = '';
+    form.elements.password.value = '';
+    $('settings').close();
+    paintList();
+    if (recent.length) loadRun(recent[0].run_id);
+    else $('view').innerHTML = empty('连接成功，当前数据库没有运行记录。');
+  } catch (err) {
+    $('connError').textContent = err.message;
+    $('connError').hidden = false;
+  } finally {
+    $('submit').disabled = false;
+  }
+};
+function schedule() {
+  clearTimeout(timer);
+  if (auto && !busy && !demo)
+    timer = setTimeout(
+      () => ($('details').open || $('settings').open ? schedule() : loadRun(activeRun, true)),
+      10000,
+    );
+}
+async function loadRun(id, refresh = false) {
+  if (demo) return showDemo();
+  if (refresh && busy) return;
+  clearTimeout(timer);
+  if (!refresh) {
+    resetView();
+    activeRun = id;
+    term = actor = '';
+    focus = 'all';
+    base = 0;
+    paintList();
+    $('view').innerHTML = empty('正在查询运行记录…');
+  }
+  const ticket = ++revision;
+  busy = true;
+  if ($('refresh')) $('refresh').disabled = true;
+  try {
+    const result = await api('inspect', { db, run_id: id });
+    if (ticket !== revision) return;
+    data = result;
+    events = [];
+    eventMore = true;
+    eventBusy = false;
+    eventError = '';
+    recent = recent.map((r) => (r.run_id === id ? data.run : r));
+    if (data.run.completed_at) auto = false;
+    paintList();
+    paint();
+    if (tab === 'events') await loadEvents();
+  } catch (e) {
+    if (ticket !== revision) return;
+    auto = false;
+    if ($('auto')) $('auto').checked = false;
+    notice(e.message + (refresh ? ' 当前仍显示上一次查询结果。' : ''));
+    if (!refresh) $('view').innerHTML = '<button id="retry">重新查询</button>';
+  } finally {
+    if (ticket === revision) {
+      busy = false;
+      if ($('refresh')) $('refresh').disabled = false;
+      schedule();
+    }
+  }
+}
+let childByID = new Map();
+function paint() {
+  childByID = new Map(byGroup('03 子任务').map((r) => [r.执行方或任务ID, r]));
+  const r = data.run,
+    d = byGroup('01')[0]?.详情 || {};
+  const list = calls(),
+    models = list.filter((x) => x.动作 === '模型');
+  const warnings = Object.entries(data.warnings).map(([k, v]) => k + ' · ' + v);
+  if (data.truncated.length)
+    warnings.push(data.truncated.join('、') + ' 仅显示前 5,000 行，以下统计可能不完整。');
+  notice(
+    data.legacy ? '当前库不支持完整时间线，已改用日志记录时间。' + warnings.join(' ') : warnings.join(' '),
+  );
+  $('mainHead').innerHTML =
+    '<div class="title"><div><div class="row"><h1>运行详情</h1>' +
+    tag(r.status) +
+    '<button id="copy" class="run-id" title="复制运行 ID">' +
+    esc(r.run_id) +
+    icon('copy') +
+    '</button></div><div class="meta"><span>用户 ' +
+    esc(r.user_id) +
+    '</span><span>会话 ' +
+    esc(r.thread_id) +
+    '</span><span>' +
+    esc(when(r.created_at)) +
+    ' 开始 · 北京时间</span></div></div><div class="tools">' +
+    (!demo && !r.completed_at
+      ? '<label class="check muted"><input id="auto" type="checkbox" ' +
+        (auto ? 'checked' : '') +
+        '>10 秒刷新</label>'
+      : '') +
+    (!demo ? '<button id="refresh">' + icon('refresh') + '刷新</button>' : '') +
+    '<button id="export" title="导出当前诊断快照，不含连接信息和原始流事件">' +
+    icon('download') +
+    '导出 JSON</button></div></div>';
+  const hasTimeline = !data.warnings['run_timeline.sql'];
+  const items = [
+    [
+      'clock',
+      '运行耗时',
+      sec(r.seconds),
+      r.completed_at ? '结束于 ' + when(r.completed_at).slice(11) : '截至本次查询',
+    ],
+    [
+      'model',
+      '模型调用',
+      num(hasTimeline ? models.length : null),
+      hasTimeline ? '重试 ' + models.filter((x) => isRetry(x)).length + ' 次' : '缺少调用记录',
+    ],
+    [
+      'tool',
+      '工具调用',
+      num(hasTimeline ? list.length - models.length : null),
+      '主任务计时 ' + num(data.warnings['run_tool_loops.sql'] ? null : data.tools.length) + ' 次',
+    ],
+    [
+      'child',
+      '子任务',
+      num(d.子任务数 ?? (hasTimeline ? children().length : null)),
+      hasTimeline ? '最长排队 ' + sec(queue().reduce((m, x) => Math.max(m, duration(x)), 0)) : '缺少排队记录',
+    ],
+    [
+      'tokens',
+      'Tokens',
+      num(d.预算计数tokens ?? r.usage?.total_tokens),
+      d.预算计数tokens != null ? '主、子任务合计' : '主任务用量',
+    ],
+  ];
+  $('metrics').innerHTML = items
+    .map(
+      ([ic, name, value, sub]) =>
+        '<div class="metric"><div class="row">' +
+        icon(ic) +
+        name +
+        '</div><strong>' +
+        esc(value) +
+        '</strong><small>' +
+        esc(sub) +
+        '</small></div>',
+    )
+    .join('');
+  render();
+}
+function panel(title, html, extra = '', note = '') {
+  return (
+    '<article class="panel"><div class="space panel-head"><h2>' +
+    title +
+    '</h2>' +
+    extra +
+    '</div>' +
+    html +
+    (note ? '<div class="note">' + esc(note) + '</div>' : '') +
+    '</article>'
+  );
+}
+function link(row, label) {
+  const index = refs.push(row) - 1;
+  return ' data-info="' + index + '" tabindex="0" title="' + esc(label || '查看详情') + '"';
+}
+function table(headers, rows, blank = '暂无符合条件的记录') {
+  if (!rows.length) return empty(blank);
+  return (
+    '<div class="table-box"><table><thead><tr>' +
+    headers.map((h) => '<th>' + esc(h) + '</th>').join('') +
+    '</tr></thead><tbody>' +
+    rows
+      .map(
+        ([row, ...cells]) =>
+          '<tr' + link(row) + '>' + cells.map((v) => '<td>' + (v ?? '—') + '</td>').join('') + '</tr>',
+      )
+      .join('') +
+    '</tbody></table></div>'
+  );
+}
+function details(row) {
+  let html = '';
+  const cid = row.调用ID || (row.执行方 === '主' && row.动作 !== '模型' ? idOf(row) : '');
+  if (cid)
+    html +=
+      '<div id="related"><button id="callInfo" data-cid="' +
+      esc(cid) +
+      '">' +
+      icon('list') +
+      '查看同 ID 请求、回调与计时</button></div>';
+  $('detailTitle').textContent = row.动作 || row.项目 || row.工具 || row.event || '调用详情';
+  if (row.关联ID && row.执行方 === '主') {
+    const id = idOf(row);
+    const related = id ? data.tools.filter((t) => t.调用ID === id) : [];
+    if (related.length) html += '<h3>主任务工具记录</h3>' + pretty(related);
+  }
+  if (row.调用ID && row.工具) {
+    const matched = data.repeat.filter((r) => r.调用ID === row.调用ID);
+    if (matched.length) html += '<h3>流事件对照</h3>' + pretty(matched);
+  }
+  if (row.重点 === '子任务' || row.重点 === '排队') {
+    const child = byGroup('03 子任务').find((c) => c.执行方或任务ID === row.关联ID);
+    if (child) html += '<h3>子任务记录</h3>' + pretty(child);
+  }
+  if (!data.legacy && row.关联ID) {
+    const err = byGroup('02').find((x) => String(x.详情?.event_id) === String(row.关联ID).split(' ')[0]);
+    if (err) html += '<h3>异常与后续尝试</h3>' + pretty(err);
+  }
+  if (row.payload) {
+    let value = row.payload;
+    try {
+      value = JSON.parse(value);
+    } catch {}
+    html += '<h3>事件内容' + (row.truncated ? ' · 已截断' : '') + '</h3>' + pretty(value);
+  }
+  const { payload, ...rest } = row;
+  $('content').innerHTML = '<h3>记录字段</h3>' + pretty(rest) + html;
+  $('details').showModal();
+  $('details').scrollTop = 0;
+}
+async function relatedCall(button) {
+  const dest = $('related');
+  const cid = button.dataset.cid;
+  button.disabled = true;
+  try {
+    const res = demo
+      ? {
+          events: events.filter((r) => JSON.parse(r.payload).tool_call_id === cid),
+          timings: data.tools
+            .filter((t) => t.调用ID === cid)
+            .map((t) => ({ 开始: t.开始, 工具毫秒: t.工具毫秒 })),
+        }
+      : await api('call', { db, run_id: data.run.run_id, call_id: cid });
+    if (!dest.isConnected) return;
+    dest.innerHTML =
+      '<h3>同 ID 计时记录 · ' +
+      res.timings.length +
+      ' 条</h3>' +
+      pretty(res.timings) +
+      '<h3>请求与回调 · ' +
+      res.events.length +
+      ' 条</h3>' +
+      res.events
+        .map((r) => {
+          let payload = r.payload;
+          try {
+            payload = JSON.parse(payload);
+          } catch {}
+          return (
+            '<small>#' +
+            esc(r.sequence) +
+            ' · ' +
+            esc(r.event) +
+            (r.truncated ? ' · 已截断' : '') +
+            '</small>' +
+            pretty(payload)
+          );
+        })
+        .join('') +
+      (res.more ? '<small>每类最多显示前 50 条记录。</small>' : '');
+  } catch (e) {
+    dest.textContent = e.message;
+  }
+}
+function kind(row) {
+  if (row.重点 === '异常' || ['failed', 'timeout', 'error'].includes(row.状态)) return '异常';
+  if (row.重点 === '排队') return '排队';
+  if (row.动作 === '模型') return '模型';
+  if (row.动作 === '委派 task') return '委派';
+  if (['步骤', '阶段', '事件'].includes(row.重点)) return '步骤';
+  return '工具';
+}
+function duration(row) {
+  if (row.耗时秒 != null) return row.耗时秒;
+  if (row.重点 === '排队') {
+    const child = childByID.get(row.关联ID);
+    if (child) return child.详情.排队秒;
+  }
+  if (row.重点 === '排队' || row.状态 === 'running') return Math.max(0, data.run.seconds - row.第几秒);
+  return 0;
+}
+function waterfall() {
+  const total = Math.max(data.run.seconds, 0.001),
+    rows = data.timeline;
+  if (!rows.length) return empty('没有可用时间线。请检查数据表和计时记录。');
+  const groups = new Map([['主', []]]);
+  const tasks = new Map(children().map((t) => [t.执行方, t]));
+  for (const row of rows) {
+    if (
+      ['阶段', '子任务', '终点'].includes(row.重点) ||
+      ['run.execution', 'run.first_text', 'plan.step'].some((s) => row.动作?.startsWith(s))
+    )
+      continue;
+    if (!groups.has(row.执行方)) groups.set(row.执行方, []);
+    groups.get(row.执行方).push(row);
+  }
+  const tick = Array.from(
+    { length: 6 },
+    (_, i) =>
+      '<span class="tick" style="left:' + i * 20 + '%">' + num(+((total * i) / 5).toFixed(2)) + 's</span>',
+  ).join('');
+  const pos = (a, d) => {
+    const start = Math.max(0, Math.min(99.8, (100 * a) / total));
+    return 'left:' + start + '%;width:' + Math.max(0, Math.min(100 - start, (100 * d) / total)) + '%;';
+  };
+  let html =
+    '<div class="scroll"><div class="chart" style="width:' +
+    zoom * 100 +
+    '%"><div class="track axis"><span>执行方</span><div class="lane">' +
+    tick +
+    '</div></div>';
+  for (const [name, items] of groups) {
+    const task = tasks.get(name);
+    const ends = [];
+    let bars =
+      task && task.状态 !== 'pending'
+        ? '<div class="band" style="' + pos(task.第几秒, duration(task)) + '"></div>'
+        : '';
+    for (const row of items) {
+      const a = row.第几秒,
+        d = duration(row),
+        color = kind(row);
+      let level = ends.findIndex((end) => end <= a);
+      if (level < 0) level = ends.length;
+      ends[level] = a + Math.max(total * 0.003, d);
+      const title =
+        name + ' · ' + row.动作 + ' · +' + sec(a) + ' · ' + (row.耗时秒 == null ? '未结束或无计时' : sec(d));
+      bars +=
+        '<button' +
+        link(row, title) +
+        ' aria-label="' +
+        esc(title) +
+        '" class="bar ' +
+        (row.重点 === '重试' ? 'retry' : '') +
+        (row.耗时秒 == null ? ' live' : '') +
+        '" style="--bar:' +
+        palette[color] +
+        ';top:' +
+        (9 + level * 23) +
+        'px;' +
+        pos(a, d) +
+        '">' +
+        (d / total > 0.1 ? sec(d) : '') +
+        '</button>';
+    }
+    html +=
+      '<div class="track"><div class="track-name"><b>' +
+      esc(name === '主' ? '主 Agent' : name) +
+      '</b><em>' +
+      esc(task?.动作 || '') +
+      '</em></div><div class="lane" style="height:' +
+      Math.max(38, 14 + ends.length * 23) +
+      'px">' +
+      bars +
+      '</div></div>';
+  }
+  return html + '</div></div>';
+}
+function timelineRows() {
+  const q = term.toLowerCase();
+  const rows = data.timeline.filter(
+    (r) =>
+      (focus === 'all' ||
+        (focus === 'phase' ? r.重点 === '阶段' : ['慢调用', '异常', '重试', '排队'].includes(r.重点))) &&
+      (!actor || r.执行方 === actor) &&
+      (!q || JSON.stringify(r).toLowerCase().includes(q)),
+  );
+  return table(
+    ['时间 / 北京', '相对时间', '执行方', '动作', '类型', '状态', '耗时', '首块耗时', '说明'],
+    rows.map((r) => [
+      r,
+      mono(r.开始或事件时间),
+      mono('+' + num(r.第几秒) + 's'),
+      esc(r.执行方),
+      '<b>' + esc(r.动作) + '</b>',
+      tag(r.重点),
+      tag(r.状态),
+      mono(sec(r.耗时秒)),
+      mono(sec(r.首个有效块前秒)),
+      esc(r.说明 || '—'),
+    ]),
+  );
+}
+let chartRefs = 0,
+  zoom = 1,
+  repeatsOnly = false;
+function timeline() {
+  const legend =
+    '<div class="legend">' +
+    Object.entries(palette)
+      .map(([name, color]) => '<span><b style="background:' + color + '"></b>' + name + '</span>')
+      .join('') +
+    '</div>';
+  const filters =
+    '<div class="filters"><div class="seg">' +
+    [
+      ['all', '全部'],
+      ['focus', '重点'],
+      ['phase', '阶段'],
+    ]
+      .map(
+        ([k, v]) =>
+          '<button data-focus="' + k + '" class="' + (k === focus ? 'active' : '') + '">' + v + '</button>',
+      )
+      .join('') +
+    '</div>' +
+    '<select id="actor" aria-label="筛选执行方"><option value="">全部执行方</option>' +
+    [...new Set(data.timeline.map((r) => r.执行方))]
+      .map((a) => '<option ' + (a === actor ? 'selected' : '') + '>' + esc(a) + '</option>')
+      .join('') +
+    '</select>' +
+    '<label class="search">' +
+    icon('search') +
+    '<input type="search" id="term" placeholder="筛选动作、ID、说明" value="' +
+    esc(term) +
+    '"></label></div>';
+  const chart = data.legacy ? '' : waterfall();
+  chartRefs = refs.length;
+  return (
+    (data.legacy
+      ? ''
+      : panel(
+          '执行瀑布图',
+          chart,
+          '<div class="tools">' +
+            legend +
+            '<select id="zoom" aria-label="时间轴缩放">' +
+            [1, 2, 4, 8]
+              .map(
+                (z) => '<option value="' + z + '" ' + (zoom === z ? 'selected' : '') + '>' + z + '×</option>',
+              )
+              .join('') +
+            '</select></div>',
+          '点击色块查看调用详情。委派时长包含子任务等待和执行，平行区间不能相加。',
+        )) +
+    panel(
+      '事件明细<small>' + num(data.timeline.length) + ' 条</small>',
+      '<div id="timelineRows">' + timelineRows() + '</div>',
+      filters,
+    )
+  );
+}
+function childView() {
+  const rows = byGroup('03 子任务');
+  if (data.warnings['diagnose_run.sql']) return empty('子任务汇总查询不可用。');
+  const intervals = rows
+    .filter((r) => r.详情.执行秒 != null)
+    .flatMap((r) => {
+      const t = Date.parse(r.北京时间 + '+08:00') / 1000 + r.详情.排队秒;
+      return [
+        [t, 1],
+        [t + r.详情.执行秒, -1],
+      ];
+    })
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let peak = 0,
+    current = 0;
+  for (const [, delta] of intervals) peak = Math.max(peak, (current += delta));
+  return (
+    panel(
+      '子任务调度<small>峰值并行 ' +
+        num(peak) +
+        ' 个 · 当前排队 ' +
+        rows.filter((r) => r.状态 === 'pending').length +
+        ' 个</small>',
+      table(
+        ['子任务', '角色', '状态', '创建时间', '排队', '执行', '总耗时', '模型', '工具', '重试', '最后阶段'],
+        rows.map((r) => {
+          const d = r.详情;
+          return [
+            r,
+            mono(r.执行方或任务ID),
+            esc(r.项目),
+            tag(r.状态),
+            mono(when(r.北京时间)),
+            sec(d.排队秒),
+            sec(d.执行秒),
+            sec(r.秒),
+            num(d.模型次数),
+            num(d.工具次数),
+            num(d.重试次数),
+            esc(d.最后阶段 || '—'),
+          ];
+        }),
+        '未记录子任务。',
+      ),
+    ) + panel('并行区间', waterfall(), '', '峰值按已开始的子任务区间计算，包含等待模型和工具的时间。')
+  );
+}
+function repeatView() {
+  const list = data.repeat;
+  const baseline = list[base] || list[0];
+  const counts = new Map();
+  for (const r of list) if (r.命令组 != null) counts.set(r.命令组, (counts.get(r.命令组) || 0) + 1);
+  const equal = (a, b) =>
+    a == null || b == null ? '—' : a === b ? tag('相同') : '<span style="color:#b76018">不同</span>';
+  const picker = list.length
+    ? '<label class="filters">对比基准<select id="base">' +
+      list
+        .map(
+          (r, i) =>
+            '<option value="' +
+            i +
+            '" ' +
+            (r === baseline ? 'selected' : '') +
+            '>事件 #' +
+            num(r.序号) +
+            '</option>',
+        )
+        .join('') +
+      '</select></label>'
+    : '';
+  const toolCounts = new Map();
+  for (const t of data.tools) if (t.调用ID) toolCounts.set(t.调用ID, (toolCounts.get(t.调用ID) || 0) + 1);
+  const rows = list
+    .filter((r) => !repeatsOnly || counts.get(r.命令组) > 1)
+    .map((r) => {
+      const count = data.warnings['run_tool_loops.sql'] || !r.调用ID ? null : toolCounts.get(r.调用ID) || 0;
+      return [
+        r,
+        mono('#' + r.序号),
+        mono(r.命令预览),
+        num(counts.get(r.命令组)),
+        equal(r.参数组, baseline.参数组),
+        equal(r.返回组, baseline.返回组),
+        tag(r.回调状态.replace('tool.call.', '')),
+        num(count),
+        r.同ID请求数 > 1 ? tag('ID 复用') : mono(r.调用ID),
+        esc(r.返回预览),
+      ];
+    });
+  return (
+    panel(
+      'Shell 请求对照<small>' + list.length + ' 条 execute · ' + repeatCount() + ' 组重复命令</small>',
+      table(
+        [
+          '序号',
+          '命令预览',
+          '同命令请求',
+          '参数对比',
+          '结果对比',
+          '回调',
+          '同 ID 计时行',
+          '调用 ID',
+          '返回预览',
+        ],
+        rows,
+        repeatsOnly ? '没有重复命令。' : '本次运行没有 execute 流事件。',
+      ),
+      '<div class="tools"><label class="check"><input id="repeatsOnly" type="checkbox" ' +
+        (repeatsOnly ? 'checked' : '') +
+        '>仅显示重复</label>' +
+        picker +
+        '</div>',
+      '按完整参数和返回值比对，预览会截短。流开始数和框架计时行数都不能单独证明远端写入次数。ID 复用时请核对原始事件。',
+    ) +
+    panel(
+      '主任务工具顺序',
+      table(
+        [
+          '次序',
+          '开始',
+          '工具',
+          '命令或参数',
+          '同命令次数',
+          '连续相同',
+          '参数组',
+          '返回组',
+          '耗时',
+          '回调',
+          '调用 ID',
+        ],
+        data.tools.map((r) => [
+          r,
+          r.工具次序,
+          mono(r.开始),
+          esc(r.工具),
+          mono(r.命令或参数预览),
+          num(r.同命令总次数),
+          r.连续相同次数 >= 3 ? tag('连续 ' + r.连续相同次数 + ' 次') : num(r.连续相同次数),
+          num(r.参数编号),
+          num(r.返回编号),
+          sec(r.工具毫秒 == null ? null : r.工具毫秒 / 1000),
+          tag(r.回调.replace('tool.call.', '')),
+          mono(r.调用ID),
+        ]),
+      ),
+      '',
+      '按工具开始时间排序。连续相同要求相邻工具名、完整参数和成功返回值一致。计时可能在运行收尾时才写入。',
+    )
+  );
+}
+const records = (rows) =>
+  table(
+    ['北京时间', '执行方', '项目', '状态', '耗时', '详情'],
+    rows.map((r) => [
+      r,
+      mono(when(r.北京时间)),
+      esc(r.执行方或任务ID),
+      esc(r.项目),
+      tag(r.状态),
+      mono(sec(r.秒)),
+      esc(r.详情?.错误 || JSON.stringify(r.详情)),
+    ]),
+  );
+function performanceView() {
+  const bars = byGroup('04')
+    .map(
+      (r) =>
+        '<div class="coverage"><span>' +
+        esc(r.项目) +
+        '</span><div class="meter"><div style="width:' +
+        Math.max(0, Math.min(100, Number(r.详情.占主任务百分比) || 0)) +
+        '%"></div></div><span class="num mono">' +
+        sec(r.秒) +
+        ' · ' +
+        num(r.详情.占主任务百分比) +
+        '%</span></div>',
+    )
+    .join('');
+  return (
+    panel('耗时覆盖', bars || empty('没有可用计时区间。'), '', '同类并行区间已合并，不同类别可以相互重叠。') +
+    panel(
+      '累计工作量',
+      table(
+        ['角色', '调用', '次数', '累计耗时', '平均', '最慢', '平均首块', '失败或超时', '重试', '退避'],
+        byGroup('05').map((r) => {
+          const d = r.详情;
+          return [
+            r,
+            esc(r.执行方或任务ID),
+            esc(r.项目),
+            num(d.次数),
+            sec(r.秒),
+            sec(d.平均秒),
+            sec(d.最慢秒),
+            sec(d.平均首包秒),
+            num(d.失败或超时),
+            num(d.重试请求数),
+            sec(d.累计退避秒),
+          ];
+        }),
+      ),
+    ) +
+    panel('最慢调用', records(byGroup('06'))) +
+    panel('最后调用', records(byGroup('07'))) +
+    panel('执行阶段', records(byGroup('03 阶段')))
+  );
+}
+function errorView() {
+  return (
+    (data.run.error ? panel('运行错误', pretty(data.run.error)) : '') +
+    panel(
+      '异常记录',
+      records(errors()),
+      '',
+      '同一故障可同时产生工具、流事件和 API 记录。点击行查看错误内容与后续重试。',
+    ) +
+    panel(
+      '模型重试',
+      table(
+        ['开始', '执行方', '状态', '耗时', '首块', '关联 ID', '说明'],
+        data.timeline
+          .filter((r) => r.动作 === '模型' && isRetry(r))
+          .map((r) => [
+            r,
+            mono(r.开始或事件时间),
+            esc(r.执行方),
+            tag(r.状态),
+            sec(r.耗时秒),
+            sec(r.首个有效块前秒),
+            mono(r.关联ID),
+            esc(r.说明),
+          ]),
+      ),
+    )
+  );
+}
+async function loadEvents() {
+  if (demo || eventBusy || !eventMore || !data) return;
+  const ticket = revision;
+  const scrollTop = $('view').querySelector('.table-box')?.scrollTop || 0;
+  eventBusy = true;
+  eventError = '';
+  render();
+  try {
+    const res = await api('events', { db, run_id: data.run.run_id, after: events.at(-1)?.sequence || 0 });
+    if (ticket !== revision) return;
+    events.push(...res.rows);
+    eventMore = res.more;
+  } catch (e) {
+    if (ticket === revision) eventError = e.message;
+  } finally {
+    if (ticket === revision) {
+      eventBusy = false;
+      if (tab === 'events') {
+        render();
+        const box = $('view').querySelector('.table-box');
+        if (box) box.scrollTop = scrollTop;
+      }
+    }
+  }
+}
+function eventView() {
+  return panel(
+    '原始流事件<small>' + events.length + ' 条已加载</small>',
+    (eventError ? empty(eventError) : '') +
+      table(
+        ['序号', '落库时间', '事件', '内容预览'],
+        events.map((r) => [
+          r,
+          mono('#' + r.sequence),
+          mono(when(r.created_at)),
+          esc(r.event),
+          mono(r.payload),
+        ]),
+        eventBusy ? '查询中…' : '没有更多事件。',
+      ) +
+      (eventMore
+        ? '<div class="empty"><button id="loadMore" ' +
+          (eventBusy ? 'disabled' : '') +
+          '>继续加载 50 条</button></div>'
+        : ''),
+    '',
+    '按事件序号排列，点击查看内容。单条最多显示 16,000 个字符。',
+  );
+}
+function render() {
+  refs = [];
+  const counts = { children: byGroup('03 子任务').length, errors: errors().length, repeat: repeatCount() };
+  $('tabs').innerHTML = Object.entries(modes)
+    .map(
+      ([k, v]) =>
+        '<button data-tab="' +
+        k +
+        '" class="' +
+        (tab === k ? 'active' : '') +
+        '">' +
+        v +
+        (counts[k] ? '<span class="count">' + counts[k] + '</span>' : '') +
+        '</button>',
+    )
+    .join('');
+  $('view').innerHTML = {
+    timeline,
+    children: childView,
+    performance: performanceView,
+    repeat: repeatView,
+    errors: errorView,
+    events: eventView,
+  }[tab]();
+}
+function exportReport() {
+  const { events: ignored, ...snapshot } = data;
+  if (!demo && !confirm('诊断快照包含用户 ID、错误、命令和输出预览，可能含有敏感业务内容。确认保存到本机？'))
+    return;
+  const url = URL.createObjectURL(
+    new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' }),
+  );
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = (demo ? 'sample-' : '') + data.run.run_id + '.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+$('searchForm').onsubmit = (e) => {
+  e.preventDefault();
+  list();
+};
+$('search').oninput = () => {
+  if (!$('search').value) list();
+};
+$('status').onchange = () => list();
+$('settings').onclose = () => {
+  $('connection').elements.password.value = '';
+};
+document.addEventListener('change', (e) => {
+  const el = e.target;
+  if (el.id === 'zoom') {
+    zoom = Number(el.value);
+    document.querySelector('.chart').style.width = zoom * 100 + '%';
+  }
+  if (el.id === 'repeatsOnly') {
+    repeatsOnly = el.checked;
+    render();
+  }
+  if (el.id === 'actor') {
+    actor = el.value;
+    render();
+  }
+  if (el.id === 'base') {
+    base = Number(el.value);
+    render();
+  }
+  if (el.id === 'auto') {
+    auto = el.checked;
+    schedule();
+  }
+});
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'term') {
+    term = e.target.value;
+    refs.length = chartRefs;
+    $('timelineRows').innerHTML = timelineRows();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.matches('tr[data-info]')) e.target.click();
+});
+document.addEventListener('click', async (e) => {
+  const el = e.target.closest('button,[data-info]');
+  if (!el) return;
+  const ds = el.dataset;
+  if ('close' in ds) return el.closest('dialog').close();
+  if ('mode' in ds) return setMode(ds.mode);
+  if ('info' in ds) return details(refs[ds.info]);
+  if ('run' in ds) return loadRun(recent[ds.run].run_id);
+  if (ds.focus) {
+    focus = ds.focus;
+    return render();
+  }
+  if (ds.tab) {
+    tab = ds.tab;
+    render();
+    if (tab === 'events' && !events.length) loadEvents();
+    return;
+  }
+  switch (el.id) {
+    case 'callInfo':
+      return relatedCall(el);
+    case 'demo':
+      return showDemo();
+    case 'connect':
+      return settings();
+    case 'reload':
+      return list(offset);
+    case 'next':
+      return list(offset + 30);
+    case 'prev':
+      return list(Math.max(0, offset - 30));
+    case 'refresh':
+      return loadRun(activeRun, true);
+    case 'retry':
+      return loadRun(activeRun);
+    case 'export':
+      return exportReport();
+    case 'loadMore':
+      return loadEvents();
+    case 'copy':
+      try {
+        await navigator.clipboard.writeText(data.run.run_id);
+        el.innerHTML = '已复制';
+        setTimeout(() => {
+          if (el.isConnected) el.innerHTML = esc(data.run.run_id) + icon('copy');
+        }, 1200);
+      } catch {
+        notice('无法访问剪贴板，请选择运行 ID 手动复制。');
+      }
+  }
+});
+showDemo().catch(() => notice('示例加载失败，请连接数据库。'));
