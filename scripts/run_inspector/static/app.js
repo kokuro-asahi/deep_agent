@@ -231,6 +231,11 @@ function chooseEnvironment() {
   $('env').classList.toggle('production', env === 'prod');
   return $('statistics').hidden ? list() : loadStats();
 }
+function showVersionMismatch() {
+  $('source').textContent = '版本不匹配';
+  $('env').disabled = $('reload').disabled = $('statsPage').disabled = true;
+  notice('页面与诊断服务的接口版本不匹配，请重启诊断服务后刷新页面。');
+}
 async function initialize() {
   if (location.protocol === 'file:') {
     notice('直接打开 HTML 文件无法连接数据库。请先启动诊断服务。');
@@ -240,12 +245,7 @@ async function initialize() {
   }
   try {
     const config = await api('config');
-    if (!Array.isArray(config?.available)) {
-      $('source').textContent = '版本不匹配';
-      $('env').disabled = $('reload').disabled = true;
-      notice('页面与诊断服务的接口版本不匹配，请重启诊断服务后刷新页面。');
-      return;
-    }
+    if (!Array.isArray(config?.available)) return showVersionMismatch();
     const { available } = config;
     for (const opt of $('env').options) {
       if (opt.value !== 'demo' && !available.includes(opt.value)) {
@@ -311,6 +311,13 @@ async function list(page = 0) {
       result = await api('runs', { user_id, search, status, offset: page });
     }
     if (ticket !== lastList) return;
+    // Older servers serve the new static files but omit both prompts and lookup warnings.
+    if (!result.warnings?.length && result.runs.some((r) => !Object.hasOwn(r, 'user_input'))) {
+      resetView();
+      $('runs').innerHTML = empty('请重启诊断服务后刷新页面');
+      $('pager').replaceChildren();
+      return showVersionMismatch();
+    }
     if ($('statistics').hidden) $('source').textContent = demo ? '离线示例' : '已连接 · 只读';
     recent = result.runs;
     offset = page;

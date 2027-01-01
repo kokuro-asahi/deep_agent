@@ -61,6 +61,23 @@ def test_prompt_lookup_by_owner_thread_and_run(inspector_db):
     assert server.recent(conn, server.Recent())["runs"][0]["session_title"] == "director"
 
 
+def test_title_skips_file_only_opening_and_blank_text(inspector_db):
+    conn = inspector_db
+    conn.execute("""
+        UPDATE agent_messages SET content='[{"type":"file","url":"secret"}]' WHERE sequence=1;
+        UPDATE agent_messages SET content='[{"type":"text","text":"  "},
+            {"type":"text","text":"第一句"},{"type":"text","text":"第二句"}]' WHERE sequence=2;
+        INSERT INTO agent_runs(run_id, user_id, thread_id, status, created_at)
+        VALUES ('previous','demo','thread_story_review','completed',now());
+    """)
+    result = server.recent(conn, server.Recent())
+    assert not result["warnings"]
+    runs = {r["run_id"]: r for r in result["runs"]}
+    assert runs["previous"]["session_title"] == runs[sample.RUN]["session_title"] == "第一句"
+    assert runs["previous"]["user_input"] is None
+    assert server.inspect_run(conn, sample.RUN)["run"]["session_title"] == "第一句"
+
+
 def test_stats_calendar_boundaries_and_statuses(inspector_db):
     conn = inspector_db
     conn.execute("""
