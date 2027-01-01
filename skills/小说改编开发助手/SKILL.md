@@ -39,13 +39,13 @@ metadata:
 
 按 [报告字段](references/report-schema.md) 写好工作目录下的 `user_intent.json`。正常流程只用下面三个命令，分别在对应阶段执行。使用独立项目目录时，在每条命令的阶段名后、可选参数前插入同一个项目绝对路径。报错后修正数据并重跑当前阶段，不重写脚本、不跳过校验、不替换成无关引文。
 
-先确定批量大小 N，取系统提示中当前用户的子任务并发上限与 16 的较小值，未提供上限时用 4。用户指定更小批量时从其要求。以下命令中的 N 必须替换为实际整数。
+split 和 status 自动按当前用户的子任务并发上限计算批量，每批最多 16 块。仅当用户明确要求更小批量时，在这两个命令末尾追加 `--batch-size N`，将 N 替换为用户指定的整数。
 
-1. 切分原文：`python3 /skills/小说改编开发助手/scripts/workflow.py split --batch-size N`
+1. 切分原文：`python3 /skills/小说改编开发助手/scripts/workflow.py split`
 2. 按 [全书拆解](references/extraction.md) 提取并收齐各块后合并：`python3 /skills/小说改编开发助手/scripts/workflow.py merge`
 3. 完成下方研究并填好脚本生成的四份草稿 后生成交付物：`python3 /skills/小说改编开发助手/scripts/workflow.py deliver`
 
-续做时执行同目录的 `workflow.py status --batch-size N`，按原文指纹和逐块校验结果更新 `workflow_state.json`，只处理 next_batch（默认 4 块，可用 `--batch-size 1` 至 `--batch-size 16` 调整）。每批保存后也用相同的 --batch-size 参数运行 status，pending 清空才执行 merge。已有报告草稿时先核对现有进度，保留已完成内容。上游提取修改后重跑 merge，核对受影响的分析。
+续做时执行同目录的 `workflow.py status`，按原文指纹和逐块校验结果更新 `workflow_state.json`，只处理 next_batch。每批保存后运行 status，pending 清空才执行 merge。已有报告草稿时先核对现有进度，保留已完成内容。上游提取修改后重跑 merge，核对受影响的分析。
 直接执行入口命令，禁止追加管道或 tail。把所有校验错误按文件归组，一次修正同一文件的相关字段，使用 edit_file，禁止循环运行内联 Python 改写或测字数。简介建议 250–300 字，允许 160–420 字，警告不返工。连续两次修复仍无进展时保留草稿并报告具体阻塞字段。
 
 ### 分块批量派发
@@ -54,7 +54,7 @@ metadata:
 
 1. 以 split 或 status 返回的 next_batch 为准，已有成果按 issues 修复。确认本批缺失块可派发后，单独调用一次 `batch_task(work_dir="/workspace/novel-adaptation")`，独立项目传入实际工作目录。用可选参数 `exclude` 排除正在执行、已完成或已达到重试上限的块，例如 `["chunk_002"]`。
 2. 后端自动读取本批模板，每块生成一个独立 task 并行执行。无需逐份读取或复述模板，禁止先发一块试跑。只有工具不可用时，才读齐本批可派发的 tasks/chunk_NNN.json，同一轮发出多个 task，description 原样使用对应 JSON。
-3. 整批返回后先保存全部成功成果，再执行 `workflow.py status --batch-size N`。允许重试的块与下一批其他就绪块一起派发，避免因单块失败暂停其他独立任务。
+3. 整批返回后先保存全部成功成果，再执行 `workflow.py status`。允许重试的块与下一批其他就绪块一起派发，避免因单块失败暂停其他独立任务。
 
 默认模式下，个别子任务超时或模型调用失败时，先保存同批成功的成果并执行 status。若失败块仍缺失且时间充足，仅用原任务描述重派该块一次，保留其他成果。再次失败则记录缺失块编号和错误，不循环重派。进入收尾或剩余时间不足上一批耗时，停止新派发，保存已返回成果，执行 status，交代已验证数量、待处理块和续做路径，不宣称全书已完成。默认模式下，合并会跳过引文无法可靠定位的场面，出现此类 [WARN] 时继续后续流程，不重派该块。先收齐并合并，主 Agent 先读工作目录下的 analysis_digest.md（merge 成功后生成，不能从 references 读取）（全量情节点与名场面索引，长文件分段读一次），核对人物别名、跨块因果和结局；按 source_id 回查相关 raw 记录和原文，避免重复加载整份引文。
 

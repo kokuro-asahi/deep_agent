@@ -157,6 +157,7 @@ class TencentProvider:
         wrapped = f"timeout --signal=TERM --kill-after=5 {int(timeout)}s bash -c {shlex.quote(command)}"
         try:
             return sandbox.commands.run(wrapped, user=user or self.settings.sandbox_user, cwd=cwd,
+                                        envs={"SUBAGENT_CONCURRENCY": str(getattr(self.settings, "subagent_concurrency", 4))},
                                         timeout=timeout + 15, request_timeout=30)
         except CommandExitException as exc:
             return exc

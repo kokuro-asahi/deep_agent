@@ -18,7 +18,7 @@ from app.config import Settings
 from app.main import create_app
 from app.runtime import AgentRuntime
 from app.schemas import CurrentUser
-from app.subagents import CONTROL_TOOLS, SubagentWorker
+from app.subagents import CONTROL_TOOLS, SubagentWorker, load_subagent_prompt
 
 
 class MemoryQueue:
@@ -109,6 +109,26 @@ SCOPE = {"user_id": "alice", "thread_id": "chat", "context_version": 1, "run_id"
          "active_skill_ids": [], "role_prompt": "沿用角色约束"}
 
 
+def test_worker_ignores_legacy_parent_role_and_keeps_task_requirements():
+    queue = MemoryQueue()
+    task = "仅整理第一章的人物关系，每条附原文依据。"
+    queue.enqueue(SCOPE, "writer", task)
+    received = []
+
+    class ChildGraph:
+        async def astream(self, inputs, config, **kwargs):
+            received.extend(inputs["messages"])
+            yield "updates", {"model": {"messages": [AIMessage(content="完成")]}}
+
+    worker = SubagentWorker(settings(), queue, SimpleNamespace(get_subagent=lambda skills, name: ChildGraph()))
+    asyncio.run(worker.execute(queue.claim(worker.worker_id, 1)))
+    system, user = received
+    assert system["role"] == "system"
+    assert load_subagent_prompt("writer") in system["content"]
+    assert SCOPE["role_prompt"] not in system["content"]
+    assert user == {"role": "user", "content": task}
+
+
 def test_tool_identity_is_injected_and_never_model_supplied():
     for tool in CONTROL_TOOLS:
         schema = convert_to_openai_tool(tool)["function"]["parameters"]
@@ -139,6 +159,7 @@ def test_parent_dispatches_parallel_tasks_waits_and_synthesizes(monkeypatch, str
 
     class ChildGraph:
         async def astream(self, inputs, config, **kwargs):
+            assert "沿用角色约束" not in str(inputs["messages"])
             started.append(inputs["messages"][-1]["content"])
             peak[0] = max(peak[0], len(started))
             while len(started) < task_count:
@@ -166,6 +187,7 @@ def test_parent_dispatches_parallel_tasks_waits_and_synthesizes(monkeypatch, str
             assert len(collected) == task_count
             assert {json.loads(message.content)["result"] for message in collected} == {"成果：" + text for text in descriptions}
             system_text = "\n".join(message.text for message in parent_model.received[0] if message.type == "system")
+            assert "沿用角色约束" in system_text
             assert f"子任务并发上限为 {task_count}" in system_text
             assert [message.text for message in parent_model.received[-1] if message.type == "human"] == ["并行处理并汇总"]
             assert all(row["status"] == "completed" and row["result"].startswith("成果") for row in queue.rows.values())
@@ -176,7 +198,7 @@ def test_parent_dispatches_parallel_tasks_waits_and_synthesizes(monkeypatch, str
     assert peak[0] == task_count
     assert all("task" in tools and "start_async_task" not in tools for tools in parent_model.offered)
     assert {row["tool_call_id"] for row in queue.rows.values()} == {call["id"] for call in calls}
-    assert all(row["active_skill_ids"] == [] and row["role_prompt"] == "沿用角色约束" for row in queue.rows.values())
+    assert all(row["active_skill_ids"] == [] and "role_prompt" not in row for row in queue.rows.values())
 
 
 def test_worker_stops_invalidated_task_while_other_task_completes():

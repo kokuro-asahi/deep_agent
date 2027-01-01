@@ -61,7 +61,7 @@ class AgentClient:
             }
 
         agent = self._ensure_agent(active_skill_ids)
-        config = _agent_config(messages, user_id, thread_id, context_version, active_skill_ids,
+        config = _agent_config(user_id, thread_id, context_version, active_skill_ids,
                                requires_model_context=bool(self.model_options()))
         timings = GraphTimings()
         config["callbacks"] = [*config.get("callbacks", []), timings]
@@ -109,7 +109,7 @@ class AgentClient:
             return
 
         agent = self._ensure_agent(active_skill_ids)
-        config = _agent_config(messages, user_id, thread_id, context_version, active_skill_ids,
+        config = _agent_config(user_id, thread_id, context_version, active_skill_ids,
                                requires_model_context=bool(self.model_options()))
         timings = GraphTimings()
         config["callbacks"] = [*config.get("callbacks", []), timings]
@@ -201,7 +201,7 @@ class AgentClient:
                 await timings.save(status)
 
 
-def _agent_config(messages, user_id, thread_id, context_version, active_skill_ids, *, requires_model_context=False):
+def _agent_config(user_id, thread_id, context_version, active_skill_ids, *, requires_model_context=False):
     from uuid import uuid4
 
     config = runtime.config(user_id, thread_id, context_version)
@@ -211,7 +211,6 @@ def _agent_config(messages, user_id, thread_id, context_version, active_skill_id
         "requires_model_context": requires_model_context,
         "user_id": user_id, "thread_id": thread_id, "context_version": context_version,
         "run_id": run_id_var.get() or f"invoke_{uuid4().hex}", "active_skill_ids": list(active_skill_ids),
-        "role_prompt": next((m["content"] for m in reversed(messages) if m.get("role") == "system"), ""),
     }
     if getattr(runtime.settings, "sandbox_enabled", False):
         config["configurable"]["sandbox_scope"] = {

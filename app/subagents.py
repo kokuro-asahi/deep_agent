@@ -431,8 +431,6 @@ class SubagentWorker:
                             workspace.input_aliases, ensure_ascii=False)
                 if tool_limit > 0:
                     instructions += f"\n本次子任务最多 {tool_limit} 次工具调用；为自检和交付预留调用。"
-                if row.get("role_prompt"):
-                    instructions += "\n\n父会话的角色与约束：\n" + row["role_prompt"]
                 task_message = row["instructions"]
                 if workspace and contract and (source := _novel_chunk_path(workspace, contract)):
                     if workspace.novel_card:

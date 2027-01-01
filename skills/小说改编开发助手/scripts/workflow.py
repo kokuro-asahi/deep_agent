@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -59,7 +60,7 @@ def _deliver(root, title):
     print(f"[PASS] PDF 共 {pages} 页，附件两份。清单已生成，禁止重写。抽查后直接调用 publish_sandbox_files，manifest_path={manifest}")
 
 
-def run(stage, root, batch_size=4):
+def run(stage, root, batch_size=None):
     intent = load_object(root / "user_intent.json")
     if not isinstance(intent.get("book_title"), str) or not intent["book_title"].strip():
         raise ValueError("请在 user_intent.json 填写 book_title")
@@ -91,6 +92,12 @@ def run(stage, root, batch_size=4):
             prepare_tasks(chunks)
         state = {"total": total, "verified": total - len(tasks), "pending": tasks}
         state["issues"] = issues
+        # The sandbox receives the same per-user limit as the scheduler.
+        capacity = os.getenv("SUBAGENT_CONCURRENCY")
+        if capacity is not None:
+            batch_size = min(batch_size or 16, max(1, int(capacity)))
+        elif batch_size is None:
+            batch_size = 4
         state["next_batch"] = tasks[:batch_size]
         save(root / "workflow_state.json", state)
         print(f"提取来源 {source}，已验证 {state['verified']}/{total} 块。")
@@ -124,9 +131,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("split", "status", "merge", "deliver"))
     parser.add_argument("work_dir", type=Path, nargs="?", default=Path("/workspace/novel-adaptation"))
-    parser.add_argument("--batch-size", type=int, default=4, help="本次建议处理的最大分块数")
-    args = parser.parse_args()
-    if not 1 <= args.batch_size <= 16:
+    parser.add_argument("--batch-size", type=int, help="用户指定的更小批量，默认按并发上限自动计算")
+    args = parser.parse_intermixed_args()
+    if args.batch_size is not None and not 1 <= args.batch_size <= 16:
         parser.error("--batch-size 范围为 1–16")
     try:
         run(args.stage, args.work_dir.resolve(), args.batch_size)

@@ -93,11 +93,11 @@ class SubagentStore:
                     return existing
             row = conn.execute("""
                 INSERT INTO agent_subtasks (task_id, user_id, thread_id, parent_run_id, tool_call_id, context_version,
-                    agent_name, instructions, role_prompt, active_skill_ids, sandbox_worker_id, lease_until, status)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                    agent_name, instructions, active_skill_ids, sandbox_worker_id, lease_until, status)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
                     CASE WHEN %s::text IS NOT NULL THEN now()+interval '30 seconds' END,'pending') RETURNING *
             """, (f"sub_{uuid4().hex}", scope["user_id"], scope["thread_id"], scope.get("run_id"),
-                  scope.get("tool_call_id"), scope["context_version"], agent_name, instructions, scope.get("role_prompt", ""),
+                  scope.get("tool_call_id"), scope["context_version"], agent_name, instructions,
                   Jsonb(scope.get("active_skill_ids", [])), scope.get("sandbox_worker_id"),
                   scope.get("sandbox_worker_id"))).fetchone()
             conn.commit()

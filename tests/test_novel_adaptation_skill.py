@@ -8,11 +8,13 @@ from contextlib import redirect_stdout
 import io
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,6 +166,21 @@ class NovelAdaptationTest(unittest.TestCase):
         result = self.run_script("workflow.py", "deliver", self.root, success=False)
         self.assertIn("421", result.stderr)
         self.assertIn("outline[10].hook", result.stderr)
+
+    def test_automatic_batch_size_for_split_and_resume(self):
+        project = self.root / "new"
+        project.mkdir()
+        save(project / "user_intent.json", self.data["user_intent"])
+        self.source.write_text("".join(f"第{i}章 归乡\n" + "春雨。" * 5000 + "\n" for i in range(1, 12)))
+        state = project / "workflow_state.json"
+        with patch.dict(os.environ, SUBAGENT_CONCURRENCY="32"):
+            self.run_script("workflow.py", "split", project)
+            self.assertEqual(len(json.loads(state.read_text())["next_batch"]), 11)
+            self.run_script("workflow.py", "status", "--batch-size", "2", project)
+            self.assertEqual(len(json.loads(state.read_text())["next_batch"]), 2)
+        with patch.dict(os.environ, SUBAGENT_CONCURRENCY="6"):
+            self.run_script("workflow.py", "status", project)
+            self.assertEqual(len(json.loads(state.read_text())["next_batch"]), 6)
 
     def test_resume_excludes_verified_chunks_and_checks_source(self):
         self.run_script("workflow.py", "status", self.root)
