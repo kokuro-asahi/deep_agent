@@ -216,10 +216,14 @@ def add_prompts(conn, runs, limit):
                left(prompt.body, %s) AS user_input, length(prompt.body) > %s AS input_truncated
         FROM agent_runs r
         LEFT JOIN LATERAL (
-            SELECT jsonb_path_query_first(m.content, '$[*] ? (@.type == "text").text') #>> '{}' AS title
+            SELECT block->>'text' AS title
             FROM agent_messages m
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(m.content)='array' THEN m.content ELSE '[]'::jsonb END
+            ) WITH ORDINALITY AS parts(block, ord)
             WHERE m.user_id=r.user_id AND m.thread_id=r.thread_id AND m.role='user'
-            ORDER BY m.sequence, m.message_order, m.id LIMIT 1
+              AND block->>'type'='text' AND block->>'text' ~ '[^[:space:]]'
+            ORDER BY m.sequence, m.message_order, m.id, ord LIMIT 1
         ) first_prompt ON true
         LEFT JOIN LATERAL (
             SELECT string_agg(block->>'text', E'\\n' ORDER BY m.sequence, m.message_order, m.id, ord) AS body
