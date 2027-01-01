@@ -57,7 +57,7 @@ def test_planning_preserves_role_prompt_and_checkpoint(monkeypatch, stream):
     kwargs = runtime.deep_agent_kwargs()
     assert [middleware.name for middleware in kwargs['middleware']] == [
         'RunCancellationMiddleware', 'RolePromptMiddleware', 'TodoListMiddleware', 'BochaSearchErrorMiddleware',
-        'ExecutionMiddleware', 'SummarizationMiddleware',
+        'ExecutionMiddleware', 'SummarizationMiddleware', 'OutputGuardMiddleware',
     ]
     graph = create_deep_agent(**kwargs)
     monkeypatch.setattr(runtime, 'get_agent', lambda skills: graph)

@@ -10,6 +10,7 @@ from app.config import Settings
 from app.models import ModelConnectionSpec, ThinkingOptions
 from app.errors import AppError, ErrorCode
 from app.observability import run_id_var
+from app.output_guard import SummaryPrefix
 from app.run_timing import GraphTimings, timing_status
 from app.runtime import extract_text, normalize_todos, runtime
 from app.usage import TokenUsage, add_usage, empty_usage, has_reported_usage, usage_from_message
@@ -129,6 +130,7 @@ class AgentClient:
             tool_callbacks = 0
             total_usage = empty_usage()
             text_filter = _StreamTextFilter()
+            prefix = SummaryPrefix()
             while True:
                 event = await join_thread(_next_stream_item, stream)
                 if event is _STREAM_DONE:
@@ -136,19 +138,25 @@ class AgentClient:
                 mode, event = event
                 if mode == "updates":
                     timings.record_compression(event)
-                    # Raw model chunks include rejected middleware attempts. Only the
-                    # accepted graph update may supply a report's final answer.
-                    if deferred and isinstance(event.get("model"), dict):
-                        for message in event["model"].get("messages") or []:
-                            for record in _tool_call_records(message):
-                                if record["tool_name"] in deferred and _trace_key(record) not in emitted_tool_calls:
-                                    emitted_tool_calls.add(_trace_key(record))
+                    # Raw chunks may include rejected attempts. For ambiguous
+                    # prefixes and file deliveries publish only accepted updates.
+                    if isinstance(model := event.get("model"), dict):
+                        buffered = guard.deliveries or prefix.hold or prefix.pending
+                        for message in model.get("messages") or []:
+                            if deferred or prefix.hold:
+                                for record in _tool_call_records(message):
+                                    key = _trace_key(record)
+                                    if key in emitted_tool_calls or (not prefix.hold and record["tool_name"] not in deferred):
+                                        continue
+                                    emitted_tool_calls.add(key)
                                     yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
-                    if guard.deliveries and isinstance(event.get("model"), dict):
-                        for message in event["model"].get("messages") or []:
-                            if not getattr(message, "tool_calls", None) and (text := _extract_stream_text(message)):
-                                guard.check_delivery()
-                                yield {"type": "text", "text": text}
+                            if buffered and not getattr(message, "tool_calls", None):
+                                if text := _extract_stream_text(message):
+                                    guard.check_delivery()
+                                    yield {"type": "text", "text": text}
+                        prefix = SummaryPrefix()
+                        if buffered:
+                            text_filter = _StreamTextFilter()
                     for update in event.values():
                         if isinstance(update, dict) and "todos" in update:
                             yield {"type": "plan", "todos": normalize_todos(update["todos"])}
@@ -158,8 +166,10 @@ class AgentClient:
                 if has_reported_usage(usage):
                     add_usage(total_usage, usage)
                     yield {"type": "usage", "usage": usage}
-                text = "" if guard.deliveries else text_filter.feed(candidate)
-                if text:
+                text = prefix.feed(text_filter.feed(candidate))
+                if prefix.hold:
+                    continue
+                if text and not guard.deliveries:
                     yield {"type": "text", "text": text}
                 for record in _extract_stream_tool_calls(candidate, tool_call_chunks):
                     key = _trace_key(record)
@@ -182,8 +192,8 @@ class AgentClient:
                     yield {"type": "trace", "message": {"role": "tool_callback", "content": [callback]}}
 
             guard.check_delivery()
-            if text_filter.pending:
-                yield {"type": "text", "text": text_filter.pending}
+            if not guard.deliveries and not prefix.hold and (prefix.pending or text_filter.pending):
+                yield {"type": "text", "text": prefix.pending + text_filter.pending}
             for record in _flush_tool_call_chunks(tool_call_chunks):
                 key = _trace_key(record)
                 if guard.reason or record["tool_name"] in deferred or key in emitted_tool_calls:

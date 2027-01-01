@@ -179,10 +179,12 @@ class AgentRuntime:
             kwargs["skills"] = ["/"]
         if not child:
             from deepagents.backends.state import StateBackend
+            from app.output_guard import OutputGuardMiddleware
 
             backend = kwargs.setdefault("backend", StateBackend())
             # DeepAgents replaces its built-in middleware by matching name.
             kwargs["middleware"].append(self.create_summary_middleware(kwargs["model"], backend))
+            kwargs["middleware"].append(OutputGuardMiddleware())
         return kwargs
 
     def create_summary_middleware(self, model, backend):
