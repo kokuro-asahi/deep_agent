@@ -62,6 +62,8 @@ PG_SSLMODE=prefer
 
 脚本自动查找诊断台目录或仓库根目录的 `.venv_inspector`，也可复用已激活的虚拟环境、项目 `.venv` 或系统 Python。需要 Bash 和 curl。默认监听 `0.0.0.0:8096`，如需换端口可用 `INSPECTOR_PORT=8097 ./start.sh`。脚本检查服务就绪后显示进程号，重复执行不会重复启动。日志追加到 `scripts/run_inspector/inspector.log`。
 
+脚本通过 `127.0.0.1` 检查远程模式的 401 登录挑战。如果同一端口已有本机模式的诊断台或其他服务，脚本会在启动前报出冲突。请先停止旧服务，或在仓库根目录执行 `INSPECTOR_PORT=8097 ./scripts/run_inspector/start.sh` 使用另一端口。
+
 首次启动按提示设置登录密码，脚本会将其明文保存在当前用户的 `~/.config/deep_agent/inspector.password`（权限 600），下次自动读取。若已设置环境变量 `INSPECTOR_PASSWORD`，则优先使用该值且不写入文件。访问 `http://服务器IPv4地址:8096/`，用户名为 `inspector`。HTTP 不加密，请仅在可信内网或 VPN 中使用。
 
 ### 手动启动

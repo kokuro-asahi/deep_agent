@@ -13,7 +13,9 @@ command -v curl >/dev/null || { echo "启动检查需要 curl" >&2; exit 1; }
 
 inspector_ready() {
     curl -q --noproxy '*' --max-time 1 -s -D - -o /dev/null "http://127.0.0.1:$port/" |
-        grep -i '^www-authenticate: Basic realm="Inspector"' >/dev/null
+        awk 'NR == 1 { unauthorized = ($2 == 401) }
+             tolower($0) ~ /^www-authenticate: basic realm="inspector"/ { challenge = 1 }
+             END { exit !(unauthorized && challenge) }'
 }
 
 if inspector_ready; then
@@ -41,13 +43,17 @@ import socket
 import sys
 
 port = int(sys.argv[1])
-with socket.socket() as sock:
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.bind(("0.0.0.0", port))
-        sock.listen()
-    except OSError as exc:
-        sys.exit(f"启动失败，无法监听端口 {port}（{exc}）。可用 INSPECTOR_PORT 指定其他端口。")
+# macOS can allow a wildcard bind alongside a loopback listener. The latter
+# would receive our readiness probes instead of the newly launched server.
+for host in ("127.0.0.1", "0.0.0.0"):
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+            sock.listen()
+        except OSError as exc:
+            sys.exit(f"启动失败，无法监听 {host}:{port}（{exc}）。"
+                     "请检查已有的本机服务，或用 INSPECTOR_PORT 指定其他端口。")
 PY
 
 password_file="$HOME/.config/deep_agent/inspector.password"
