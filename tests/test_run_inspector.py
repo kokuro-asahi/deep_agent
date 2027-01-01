@@ -4,6 +4,8 @@ import re
 import subprocess
 import sys
 from contextlib import contextmanager, nullcontext
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from types import SimpleNamespace
 
 import pytest
@@ -85,6 +87,57 @@ def test_remote_start_requires_password():
     )
     assert result.returncode == 2
     assert "INSPECTOR_PASSWORD" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "status,realm,ready",
+    [
+        (200, None, False),
+        (200, "Inspector", False),
+        (401, "Other", False),
+        (401, "Inspector", True),
+    ],
+)
+def test_start_script_checks_loopback_listener(tmp_path, status, realm, ready):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            if realm:
+                self.send_header(
+                    "WWW-Authenticate", f'Basic realm="{realm}", charset="UTF-8"'
+                )
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as listener:
+        port = str(listener.server_port)
+        thread = Thread(target=listener.serve_forever, args=(0.05,))
+        thread.start()
+        try:
+            result = subprocess.run(
+                ["bash", "start.sh"],
+                cwd=server.HERE,
+                env={
+                    **os.environ,
+                    "HOME": str(tmp_path),
+                    "INSPECTOR_PORT": port,
+                    "INSPECTOR_PASSWORD": "",
+                    "VIRTUAL_ENV": sys.prefix,
+                },
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        finally:
+            listener.shutdown()
+            thread.join()
+    if ready:
+        assert result.returncode == 0
+        assert "无需重复启动" in result.stdout
+    else:
+        assert result.returncode == 1
+        assert f"127.0.0.1:{port}" in result.stderr
+        assert "INSPECTOR_PORT" in result.stderr
 
 
 def test_server_managed_environments(client, monkeypatch):
