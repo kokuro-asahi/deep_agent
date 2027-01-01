@@ -169,6 +169,7 @@ class Settings:
     progress_thresholds = getenv("PROGRESS_THRESHOLDS", "5,8,12,20")
     tool_repeat_warning_threshold = max(1, _int_env("TOOL_REPEAT_WARNING_THRESHOLD", 3))
     tool_repeat_block_threshold = max(1, _int_env("TOOL_REPEAT_BLOCK_THRESHOLD", 5))
+    tool_repeat_diagnostics = _bool_env("TOOL_REPEAT_DIAGNOSTICS", True)
     run_finalize_reserve_ratio = _ratio_env("RUN_FINALIZE_RESERVE_RATIO", 0.15)
     subagent_max_tool_calls: int | None = (
         _int_env("SUBAGENT_MAX_TOOL_CALLS", max_tool_calls) if getenv("SUBAGENT_MAX_TOOL_CALLS") else None

@@ -135,3 +135,49 @@ def test_schema_lookup_alone_does_not_require_publication():
     command = "python3 -X utf8 /skills/input-tv-evaluation/scripts/build_report.py --schema collection"
     guard.observe(dict(name="execute", args=dict(command=command)), ToolMessage(content="{}", tool_call_id="1"))
     guard.check_delivery()
+
+
+def test_old_tasks_keep_distinct_non_dispatchable_receipts():
+    import pytest
+    from app.task_contract import parse_task_contract
+
+    calls, replies = [], []
+    for i in range(4):
+        description = json.dumps(dict(version=1, objective="按提取卡分析" * 65,
+            outputs=[dict(id=f"chunk_{i}", path=f"{i}.json", acceptance=["完整"])]), ensure_ascii=False)
+        calls.append(dict(name="task", id=f"call_{i}", args=dict(description=description, subagent_type="general-purpose")))
+        replies.append(ToolMessage(name="task", tool_call_id=f"call_{i}", content=json.dumps(
+            dict(task_id=f"sub_{i}", status="failed" if i == 3 else "completed"))))
+    raw = [AIMessage(content="", tool_calls=calls), *replies, *pair(6, "ls", "ok"), *pair(7, "ls", "ok")]
+    history = view(raw)
+    assert len({x["args"]["description"] for x in history[0].tool_calls}) == 4
+    for i, item in enumerate(history[0].tool_calls):
+        text = item["args"]["description"]
+        assert item["id"] == history[i+1].tool_call_id
+        assert f"chunk_{i}" in text and f"sub_{i}" in text and "历史参数共" not in text
+        assert ("failed" if i == 3 else "completed") in text
+        with pytest.raises(ValueError, match="历史"):
+            parse_task_contract(text)
+        assert parse_task_contract(raw[0].tool_calls[i]["args"]["description"]).outputs[0].id == f"chunk_{i}"
+    assert view(raw[:-2])[0] is raw[0]
+
+
+def test_short_structured_tasks_remain_distinct_across_batches():
+    from app.task_contract import TASK_HISTORY_PREFIX
+
+    raw = []
+    for batch in range(2):
+        calls = []
+        replies = []
+        for i in range(4):
+            key = f"chunk_{batch}_{i}"
+            description = json.dumps(dict(version=1, objective="extract",
+                outputs=[dict(id=key, path=f"{key}.json", acceptance=["complete"])]))
+            calls.append(dict(name="task", id=key, args=dict(description=description)))
+            replies.append(ToolMessage(tool_call_id=key, content=json.dumps(dict(status="completed", task_id=key))))
+        raw += [AIMessage(content="", tool_calls=calls), *replies]
+    history = view(raw + pair(9, "ls", "ok") + pair(10, "ls", "ok"))
+    for batch, message in enumerate((history[0], history[5])):
+        refs = [json.loads(c["args"]["description"].removeprefix(TASK_HISTORY_PREFIX)) for c in message.tool_calls]
+        assert {r["batch_id"] for r in refs} == {f"chunk_{batch}_0"}
+        assert [r["units"] for r in refs] == [[f"chunk_{batch}_{i}"] for i in range(4)]

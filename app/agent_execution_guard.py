@@ -16,12 +16,13 @@ from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
 from app.config import Settings
 from app.task_progress import ProgressState, TaskProgress, thresholds
+from app.tool_repetition import RepetitionMonitor
 from app.skills import SkillRegistry
 from app.model_retry import ainvoke_with_retry, invoke_with_retry
 from app.run_cancellation import check_cancelled
 from app.errors import AppError, ErrorCode
 from app.tool_sse import file_artifacts_from_tool_trace
-from app.task_contract import parse_task_contract
+from app.task_contract import is_task_history, parse_task_contract
 from app.usage import usage_from_messages
 
 
@@ -116,8 +117,6 @@ class RetryableTaskNotice(str):
 
 def task_units(args):
     description = args.get("description", "")
-    if not isinstance(description, str):
-        return []
     contract = parse_task_contract(description)
     if contract and contract.delivery == "file":
         # Output paths are relative to each child's private directory. Parallel
@@ -154,10 +153,12 @@ def scene_page(content):
 
 
 class ExecutionGuard:
-    def __init__(self, settings, run_id, *, child=False, active_skill_ids=None, user_text=""):
+    def __init__(self, settings, run_id, *, child=False, active_skill_ids=None, user_text="", timings=None):
         self.child = child
         self.run_id = run_id
         self.lock = Lock()
+        self.monitor = (RepetitionMonitor(timings.record_repetition)
+                        if timings and getattr(settings, "tool_repeat_diagnostics", True) else None)
         self.started = monotonic()
         self.local_limit = 0 if child else settings.max_tool_calls
         self.seconds = getattr(settings, "run_max_duration_seconds", Settings.run_max_duration_seconds)
@@ -476,14 +477,14 @@ class ExecutionGuard:
             if self.closing() and name not in DELIVERY_TOOLS:
                 return "已进入收尾阶段，请保存并交付现有成果"
             if name == "task":
-                if key in self.completed_tasks:
-                    return self.completed_tasks[key]
-                if key in self.pending_tasks:
-                    return RetryableTaskNotice("本批已派发相同任务，请等待已有结果")
                 try:
                     units = task_units(args)
                 except ValueError as exc:
                     return RetryableTaskNotice(f"{exc}，请修正后重新提交")
+                if key in self.completed_tasks:
+                    return self.completed_tasks[key]
+                if key in self.pending_tasks:
+                    return RetryableTaskNotice("本批已派发相同任务，请等待已有结果")
                 if any(self.units[key] >= 1 + self.revisions for key in units):
                     return "交付单元已达返工上限，请复用已有成果，仅派发缺失单元"
             if not self.account(tool=True):
@@ -721,6 +722,16 @@ class ExecutionGuard:
                 self.track_delivery(name, call["args"], message, payload, error)
                 if name == "execute":
                     self.observe_check(call["args"].get("command", ""), content, error)
+            if self.monitor:
+                try:
+                    self.monitor.observe(
+                        call, signature, error, self.progress, result_key[1] if result_key else None,
+                        len(self.output_paths - self.saved) if self.output_paths else None,
+                    )
+                except Exception:
+                    # Diagnostics must not change the result of a successful tool call.
+                    self.monitor = None
+                    logger.warning("Disabled repetition diagnostics after an observation error")
             if name == "task" and error:
                 if signature in self.batch_task_errors:
                     return result
@@ -789,6 +800,17 @@ def _format_error(message):
                 "核对对象与数组的闭合、字段层级和字符串转义。工具成功前不得标记任务完成。")
     for index, call in enumerate(message.tool_calls):
         name = call.get("name")
+        if name == "task":
+            description = call["args"].get("description")
+            try:
+                parse_task_contract(description)
+            except ValueError as exc:
+                if is_task_history(description):
+                    return ("task_history", "重复使用历史任务索引，未派发子任务",
+                            "历史任务索引或缩略参数不可派发，整批未执行。核对已完成单元，只用完整原始模板派发缺失单元。"
+                            "若有 batch_task，刷新工作流状态后单独调用它。缺少模板时报告阻塞，不猜测字段。")
+                return ("task_template", "子任务说明无效，未派发子任务",
+                        f"第 {index + 1} 个调用的 description 无效，整批未执行。{str(exc)[:300]}。请修正后重新提交完整批次。")
         if name == "batch_edit_file":
             return ("internal_tool", "模型调用了内部工具", "请仅使用 edit_file 提交编辑，系统会自动合并。")
         if not isinstance(name, str) or not name.strip():

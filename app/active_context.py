@@ -5,9 +5,11 @@ from urllib.parse import urldefrag
 
 from langchain_core.messages import AIMessage, ToolMessage
 
+from app.task_contract import TASK_HISTORY_PREFIX, parse_task_contract
+
 ARG_FIELDS = {
     "write_file": ("content",), "edit_file": ("old_string", "new_string"),
-    "batch_edit_file": ("edits",), "execute": ("command",), "task": ("description",),
+    "batch_edit_file": ("edits",), "execute": ("command",),
 }
 
 
@@ -45,8 +47,36 @@ def search_view(message, seen, old):
     return message.model_copy(update={"content": json.dumps(data, ensure_ascii=False)})
 
 
-def compact_call(call, obsolete_plan):
+def task_history(call, result, batch_id):
+    """Keep the native call/result pair but never present a partial dispatch template."""
+    description = call["args"].get("description")
+    if not isinstance(description, str) or description.startswith(TASK_HISTORY_PREFIX):
+        return call
+    try:
+        contract = parse_task_contract(description)
+    except ValueError:
+        contract = None
+    if contract is None and len(description) <= 320:
+        return call
+    try:
+        receipt = json.loads(result.text) if result else {}
+    except ValueError:
+        receipt = {}
+    if not isinstance(receipt, dict):
+        receipt = {}
+    ref = {"batch_id": batch_id, "call_id": call.get("id"), "task_id": receipt.get("task_id"),
+           "status": receipt.get("status", "unknown")}
+    if contract:
+        ref["units"] = [item.id[:80] for item in contract.outputs[:12]]
+        ref["unit_count"] = len(contract.outputs)
+    text = TASK_HISTORY_PREFIX + json.dumps(ref, ensure_ascii=False)
+    return {**call, "args": {**call["args"], "description": text}}
+
+
+def compact_call(call, obsolete_plan, result=None, batch_id=None):
     args = call["args"]
+    if call["name"] == "task":
+        return task_history(call, result, batch_id)
     if obsolete_plan:
         return {**call, "args": {"todos": []}}
     updates = {}
@@ -94,6 +124,7 @@ def active_messages(messages, preview, retained_end=0, checked=None):
         old = turns >= 2
         turns += 1
         calls = []
+        batch_id = msg.id or next((c.get("id") for c in msg.tool_calls if c["name"] == "task"), None)
         for call in msg.tool_calls:
             index = results.pop(call.get("id"), None)
             if index is None:
@@ -122,10 +153,10 @@ def active_messages(messages, preview, retained_end=0, checked=None):
                 result = result.model_copy(update={"content": "历史计划已由更新的清单替代。"})
             elif success and name == "bocha_search" and isinstance(result.content, str):
                 result = search_view(result, seen_hits, old)
+            calls.append(compact_call(call, obsolete, result, batch_id) if success and (old or obsolete) else call)
             if old and index >= retained_end:
                 result = preview(result, result_limit(call, checked))
             view[index] = result
-            calls.append(compact_call(call, obsolete) if success and (old or obsolete) else call)
         # Leave provider-native signed content blocks intact.
         if calls != msg.tool_calls and (isinstance(msg.content, str) or not msg.content):
             extra = dict(msg.additional_kwargs)

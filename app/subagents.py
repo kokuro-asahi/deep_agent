@@ -336,8 +336,12 @@ class SubagentWorker:
             await asyncio.sleep(0.5)
 
     async def execute(self, row: dict) -> None:
-        guard = ExecutionGuard(self.settings, row.get("parent_run_id"), child=True,
-                               user_text=row.get("instructions") or "")
+        from app.run_timing import GraphTimings
+
+        # The complete assignment travels once as a human message. Do not copy
+        # a partial JSON template into every system message via progress.goal.
+        timings = GraphTimings(task_id=row["task_id"])
+        guard = ExecutionGuard(self.settings, row.get("parent_run_id"), child=True, timings=timings)
         from app.credential_redaction import model_credentials
         from app.run_guard import parent_model_options
 
@@ -346,18 +350,18 @@ class SubagentWorker:
         with cancellation_scope() as signal, model_credentials(spec.api_key if spec else None):
             token = current_guard.set(guard)
             try:
-                await self._execute(row, options)
+                await self._execute(row, options, timings)
             except asyncio.CancelledError:
                 signal.set()
                 raise
             finally:
                 current_guard.reset(token)
 
-    async def _execute(self, row: dict, model_options=None) -> None:
+    async def _execute(self, row: dict, model_options, timings) -> None:
         from app.agent import _tool_callback_record
         from app.errors import classify_run_error
         from app.observability import log_agent_event, run_context
-        from app.run_timing import GraphTimings, timing_status
+        from app.run_timing import timing_status
         from app.runtime import normalize_todos, runtime
         from app.tool_sse import artifacts_from_tool_trace
         from app.usage import add_usage, empty_usage, usage_from_message
@@ -371,7 +375,6 @@ class SubagentWorker:
         workspace = None
         tool_limit = subagent_tool_limit(self.settings)
         monitor = SubagentMonitor(tool_limit)
-        timings = GraphTimings(task_id=row["task_id"])
         timing_result = "completed"
         publisher = asyncio.create_task(monitor.publish(self.store, row["task_id"], self.worker_id))
         try:
@@ -429,8 +432,6 @@ class SubagentWorker:
                     if workspace.input_aliases:
                         instructions += "\n读取或搜索上传文件时优先使用只读短路径（键为短路径，值为原路径）：" + json.dumps(
                             workspace.input_aliases, ensure_ascii=False)
-                if tool_limit > 0:
-                    instructions += f"\n本次子任务最多 {tool_limit} 次工具调用；为自检和交付预留调用。"
                 task_message = row["instructions"]
                 if workspace and contract and (source := _novel_chunk_path(workspace, contract)):
                     if workspace.novel_card:

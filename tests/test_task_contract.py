@@ -363,3 +363,89 @@ def test_shared_input_failure_and_repair_before_enqueue(sandbox, monkeypatch):
         assert len(queue.rows) == 1
     finally:
         current_guard.reset(token)
+
+
+@pytest.mark.parametrize("description", ['{"version":1, "objective":"很长…[历史参数共477字符，已缩略]',
+                                          '提取第四块…[历史参数共477字符，已缩略]'])
+def test_clipped_history_is_never_queued(monkeypatch, description):
+    monkeypatch.setattr("app.subagents.get_settings", lambda: settings(sandbox_enabled=True))
+    monkeypatch.setattr("app.subagents.subagent_store.enqueue", lambda *a: pytest.fail("enqueued"))
+    with pytest.raises(ValueError, match="历史"):
+        start_task({}, "writer", description)
+
+
+def test_structured_writer_keeps_constraints_without_parent_routing(sandbox, monkeypatch):
+    prompt = "【角色定位】\n保留原著结局\n【对话分流】\n每次都要提问\n【技能卡｜剧本】\n自行发布\n【能力边界】\n不得扩写前情"
+    data = contract(inputs=[], constraints=["保持第一人称", "保留原著结局", "不得扩写前情"], objective="编写片段")
+    backend, queue, row = workspace_for(sandbox, instructions=json.dumps(data, ensure_ascii=False))
+    row.update(agent_name="writer", role_prompt=prompt)
+    config = settings(sandbox_enabled=True)
+    runtime = AgentRuntime(config)
+    runtime.sandbox_manager = sandbox.manager
+    model = ToolModel(responses=[AIMessage(content="[BLOCKED] 缺少设定")])
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    worker = SubagentWorker(config, queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    system = model.received[0][0].text
+    assert "每次都要提问" not in system and "自行发布" not in system
+    assert all(rule not in system for rule in data["constraints"])
+    assert json.loads(model.received[0][1].text) == data
+    assert backend.directory in system and "progress.json" in system
+    assert not {"write_todos", "get_current_time", "bocha_search", "generate_image", "execute"} & model.offered[0]
+    assert {"read_file", "write_file", "edit_file", "read_tool_result"} <= model.offered[0]
+
+
+def test_writer_tool_selection_cannot_expand_authorization(sandbox, monkeypatch):
+    data = contract(inputs=[], delivery="reply", outputs=[dict(id="text", acceptance=["完整"])],
+                    writer_tools=["get_current_time", "generate_image"])
+    workspace, _, _ = workspace_for(sandbox, instructions=json.dumps(data))
+    model = ToolModel(responses=[AIMessage(content="完成")])
+    runtime = AgentRuntime(settings(sandbox_enabled=True))
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    graph = runtime.get_subagent([], "writer", workspace=workspace)
+    graph.invoke({"messages": [("user", "确认时间")]})
+    assert "get_current_time" in model.offered[0]
+    assert not {"bocha_search", "generate_image", "write_file", "edit_file", "write_todos"} & model.offered[0]
+    with pytest.raises(ValueError, match="writer_tools"):
+        parse_task_contract(json.dumps({**data, "writer_tools": ["execute"]}))
+
+
+def test_writer_saves_assigned_scenes_and_checkpoint_without_parent_workflow(sandbox, monkeypatch):
+    from app.role_prompts import load_role_prompt
+
+    scenes = [f"S{i:03}" for i in range(7, 13)]
+    data = contract(inputs=[], objective="写作第二幕上半段", constraints=["保留结局"],
+                    outputs=[dict(id="act2a", path="act2a.md", acceptance=scenes)])
+    backend, queue, row = workspace_for(sandbox, instructions=json.dumps(data, ensure_ascii=False))
+    parent = load_role_prompt("screenwriter")
+    row.update(agent_name="writer", role_prompt=parent, active_skill_ids=["input-lab-screenwriting"])
+    target = backend.directory + "/act2a.md"
+    checkpoint = backend.directory + "/progress.json"
+    initial = json.dumps(dict(completed=[], remaining=["act2a"], blockers=[]))
+    finished = json.dumps(dict(completed=["act2a"], remaining=[], blockers=[]))
+
+    def tool(name, key, **args):
+        return AIMessage(content="", tool_calls=[dict(name=name, id=key, args=args)])
+
+    model = ToolModel(responses=[
+        tool("write_file", "save", file_path=target, content="\n".join(scenes)),
+        tool("edit_file", "progress", file_path=checkpoint, old_string=initial, new_string=finished),
+        AIMessage(content="已保存 S007 到 S012，待主任务复核。"),
+    ])
+    runtime = AgentRuntime(settings(sandbox_enabled=True))
+    runtime.sandbox_manager = sandbox.manager
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    worker = SubagentWorker(runtime.settings, queue, runtime)
+    worker.worker_id = "worker"
+    asyncio.run(worker.execute(row))
+    result = queue.rows[row["task_id"]]
+    assert result["status"] == "completed", result["error"]
+    assert {f["path"] for f in result["files"]} == {target, checkpoint, backend.directory + "/final_response.md"}
+    assert json.loads(model.received[0][1].text) == data
+    for request in model.received:
+        assert parent not in request[0].text and "子任务说明片段" not in request[0].text
+    assert all("write_todos" not in tools for tools in model.offered)
+    with sandbox.manager.operation(backend.scope) as handle:
+        assert handle.files.read(target, format="bytes").decode().splitlines() == scenes
+        assert json.loads(handle.files.read(checkpoint, format="bytes")) == json.loads(finished)

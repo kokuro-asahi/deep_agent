@@ -67,7 +67,7 @@ class AgentClient:
         config["callbacks"] = [*config.get("callbacks", []), timings]
         status = "completed"
         guard = ExecutionGuard(self.settings, run_id_var.get(), active_skill_ids=active_skill_ids,
-                               user_text=_last_user_text(messages))
+                               user_text=_last_user_text(messages), timings=timings)
         token = current_guard.set(guard)
         try:
             result = await join_thread(_invoke_agent, agent, messages, config, usage, timings)
@@ -116,14 +116,16 @@ class AgentClient:
         stream = agent.stream({"messages": messages}, config, stream_mode=["messages", "updates"])
         status = "completed"
         guard = ExecutionGuard(self.settings, run_id_var.get(), active_skill_ids=active_skill_ids,
-                               user_text=_last_user_text(messages))
+                               user_text=_last_user_text(messages), timings=timings)
         token = current_guard.set(guard)
         try:
             tool_call_chunks: dict[str, dict[str, Any]] = {}
             emitted_tool_calls: set[str] = set()
-            # Raw deltas contain the pre-merge IDs. Publish edits only from
-            # the accepted model update, exactly as stored in the checkpoint.
-            deferred = {"edit_file", "batch_edit_file"} if getattr(self.settings, "sandbox_enabled", False) else set()
+            # Raw deltas may contain rejected tasks or pre-merge edits. Emit
+            # only accepted IDs for tools that the middleware can rewrite.
+            deferred = {"task", "batch_task"} if getattr(self.settings, "subagents_enabled", False) else set()
+            if getattr(self.settings, "sandbox_enabled", False):
+                deferred.update({"edit_file", "batch_edit_file"})
             tool_callbacks = 0
             total_usage = empty_usage()
             text_filter = _StreamTextFilter()

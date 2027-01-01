@@ -631,3 +631,35 @@ def test_worker_stops_renewing_after_finish_failure():
             await worker.stop()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("count,description,reason", [
+    (7, '{"version":1, "objective":"提取分块…[历史参数共477字符，已缩略]', "历史"),
+    (4, '[历史任务索引]{"task_id":"sub_1"}', "历史"),
+    (3, '{"version": 1, "objective":"不完整"}', "outputs"),
+])
+def test_invalid_delegation_batch_corrected_once_before_dispatch(monkeypatch, stream, count, description, reason):
+    from app.role_prompts import load_role_prompt
+
+    calls = [dict(name="task", id=f"bad_{i}", args=dict(subagent_type="writer",
+             description=description)) for i in range(count)]
+    model = ToolModel(responses=[AIMessage(content="", tool_calls=calls), AIMessage(content="需刷新批次")])
+    runtime = AgentRuntime(settings())
+    runtime.checkpointer = InMemorySaver()
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.agent.runtime", runtime)
+    monkeypatch.setattr("app.subagents.start_task", lambda *args: pytest.fail("invalid task dispatched"))
+    args = ([{"role": "system", "content": load_role_prompt("screenwriter")},
+             {"role": "user", "content": "继续"}], "alice", "chat", 1, [])
+
+    async def run():
+        client = AgentClient(runtime.settings)
+        if stream:
+            return [event async for event in client.astream_events(*args) if event["type"] == "trace"]
+        return (await client.ainvoke(*args))["trace_messages"]
+
+    assert not asyncio.run(run())
+    assert len(model.received) == 2
+    assert reason in model.received[1][0].text and "整批未执行" in model.received[1][0].text
+    assert not any(m.type == "tool" for m in model.received[1])

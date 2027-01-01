@@ -30,6 +30,10 @@ RESUME_PROMPT = """上下文压缩后，结合摘要和最近消息确定当前�
 复用仍有效的结论和产物，直接推进下一项未完成的工作。不得仅因压缩而重做已完成步骤或重新通读已覆盖的文件。
 若输入有变、证据冲突或缺少必要信息，先定位缺口，仅核实所需内容。操作结果不明时先查状态，避免重复提交或发布。"""
 
+CHILD_LANGUAGE_PROMPT = (
+    "默认使用简体中文。用户明确指定其他语言时按委派要求交付。保留引文、专名、代码和路径，遵守约定格式。"
+)
+
 
 class AgentRuntime:
     def __init__(self, settings: Settings):
@@ -102,12 +106,14 @@ class AgentRuntime:
             model_options["thinking_options"] = thinking_options
         kwargs: dict[str, Any] = {
             "model": self.create_model(**model_options),
-            "system_prompt": RESPONSE_LANGUAGE_PROMPT + "\n\n" + RESUME_PROMPT,
+            "system_prompt": (CHILD_LANGUAGE_PROMPT if child else RESPONSE_LANGUAGE_PROMPT) + "\n\n" + RESUME_PROMPT,
             "tools": get_agent_tools(() if child else active_skill_ids),
             "checkpointer": self.checkpointer,
-            "middleware": [RunCancellationMiddleware(), RolePromptMiddleware(), TodoListMiddleware(),
-                           BochaSearchErrorMiddleware()],
+            "middleware": [RunCancellationMiddleware(), RolePromptMiddleware()],
         }
+        if not child:
+            kwargs["middleware"].append(TodoListMiddleware())
+        kwargs["middleware"].append(BochaSearchErrorMiddleware())
         from app.agent_execution_guard import ExecutionMiddleware
         execution = ExecutionMiddleware(bound_stream=child and "小说改编开发助手" in active_skill_ids)
         kwargs["middleware"].append(execution)
@@ -273,6 +279,11 @@ class AgentRuntime:
                 skills = ["/skills/"] if selected else []
             if read_only:
                 kwargs["tools"] = [item for item in kwargs["tools"] if getattr(item, "name", getattr(item, "__name__", "")) in READ_TOOLS]
+            # Narrow the already authorized set. Never register tools from model-supplied names.
+            writer_tools = getattr(workspace, "writer_tools", None)
+            if agent_name == "writer" and writer_tools is not None:
+                kwargs["tools"] = [item for item in kwargs["tools"]
+                                   if getattr(item, "name", getattr(item, "__name__", "")) in writer_tools]
             from app.skill_tools import SkillToolRegistry
 
             child_tools = SkillToolRegistry(self.settings).subagent_tools_for(selected, agent_name, workspace)

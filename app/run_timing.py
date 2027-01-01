@@ -147,6 +147,10 @@ class GraphTimings(BaseCallbackHandler):
         self.rows = []
         self.lock = Lock()
 
+    def record_repetition(self, info):
+        with self.lock:
+            self._append((Timing(), info, {}), "diagnostic", "tool.repetition", "warning")
+
     def record_compression(self, updates):
         for update in updates.values():
             event = update.get("_summarization_event") if isinstance(update, dict) else None

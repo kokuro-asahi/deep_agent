@@ -84,6 +84,7 @@ class SubagentWorkspaceBackend(BackendProtocol):
         self.scope.update(run_id=row["parent_run_id"], worker_id=worker_id)
         self.directory = task_directory(row["task_id"])
         contract = parse_task_contract(row["instructions"])
+        self.writer_tools = frozenset(contract.writer_tools) if contract else None
         self.active_skill_ids = tuple(row.get("active_skill_ids") or ())
         self.novel_card = None
         self.reply_only = contract is not None and contract.delivery == "reply"

@@ -789,3 +789,118 @@ def test_pending_task_duplicates_do_not_force_handoff():
     guard.observe(task, ToolMessage(content="failed", status="error", tool_call_id="first"))
     assert not guard.pending_tasks
     assert guard.admit(dict(task, id="retry")) is None
+
+
+@pytest.mark.parametrize("child,kind,width", [(True, "read_file", 2), (True, "edit_file", 2),
+                                              (False, "execute", 13), (False, "mixed", 2)])
+def test_repetition_shadow_is_bounded_and_never_blocks(child, kind, width):
+    from app.run_timing import GraphTimings
+
+    timings = GraphTimings(task_id="sub_1" if child else None)
+    guard = ExecutionGuard(settings(max_tool_calls=500), None, child=child, timings=timings)
+    for i in range(253):
+        name = ("execute" if i % 2 else "write_file") if kind == "mixed" else kind
+        part = i % width
+        args = {"file_path": "/private/draft", "offset": part, "limit": 1}
+        if name == "edit_file":
+            args = dict(file_path="/private/draft", old_string=f"secret{part}", new_string=f"secret{1-part}")
+        if name == "execute":
+            args = {"command": f"private {part}"}
+        if name == "write_file":
+            args = dict(file_path="/private/draft", content="secret")
+        action = dict(name=name, args=args, id=str(i))
+        assert guard.admit(action) is None
+        result = ToolMessage(content=f"secret{part}", tool_call_id=str(i))
+        assert guard.observe(action, result) is result
+    assert not guard.reason and not guard.interrupted and guard.calls == 253
+    alerts = [r[4] for r in timings.rows if r[1] == "tool.repetition"]
+    assert [a["window"] for a in alerts] == ([12, 40] if width == 2 else [40])
+    assert alerts[0]["distinct_calls"] == width
+    assert alerts[0]["agent"] == ("subagent" if child else "main")
+    assert alerts[0].get("task_id") == ("sub_1" if child else None)
+    assert alerts[0]["reverse_edits"] == (11 if kind == "edit_file" else 0)
+    assert "secret" not in str(alerts) and "private" not in str(alerts)
+
+
+def test_repetition_shadow_ignores_new_evidence_and_rearms_after_change():
+    from app.run_timing import GraphTimings
+
+    timings = GraphTimings()
+    guard = ExecutionGuard(settings(), None, timings=timings)
+
+    def read(n, page, text):
+        guard.observe(dict(name="read_file", args=dict(file_path="/a", offset=page), id=str(n)),
+                      ToolMessage(content=text, tool_call_id=str(n)))
+
+    for i in range(60):
+        read(i, i % 2, str(i))
+    for i in range(60):
+        read(i, i, "same")
+    assert not timings.rows
+    for version in ("v1", "v2"):
+        for i in range(12):
+            read(i, i % 2, version + str(i % 2))
+        guard.observe(dict(name="write_todos", args={}), ToolMessage(content="ok", tool_call_id="plan"))
+    assert [r[4]["window"] for r in timings.rows] == [12, 12]
+
+
+def test_repetition_distinguishes_version_returns_from_new_edits():
+    from app.run_timing import GraphTimings
+
+    timings = GraphTimings(task_id="sub_1")
+    guard = ExecutionGuard(settings(), None, child=True, timings=timings)
+    path = "/private/act.md"
+    guard.output_paths = {path, "/private/remaining.md"}
+
+    def submit(name, **args):
+        guard.observe(dict(name=name, args={"file_path": path, **args}),
+                      ToolMessage(content="saved", tool_call_id="save"))
+
+    submit("write_file", content="secret: A")
+    for i in range(12):
+        # The same two edits append text each time. The file is still growing.
+        submit("edit_file", old_string="A", new_string=str(i % 2) + "A")
+    assert not timings.rows
+    for i in range(12):
+        submit("edit_file", old_string="AB"[i % 2], new_string="BA"[i % 2])
+    alert, = [r[4] for r in timings.rows]
+    assert alert["known_versions"] == 2 and alert["version_returns"] == 10
+    assert alert["unsaved_outputs"] == 1 and alert["missing_count"] is None
+    assert "secret" not in str(alert) and "private" not in str(alert)
+
+
+def test_file_version_replay_discards_uncertain_or_oversized_content():
+    from app.tool_repetition import FileVersions
+
+    versions = FileVersions()
+    args = {"file_path": "/a"}
+    original = versions.observe("write_file", dict(args, content="AB"), False)
+    assert original and versions.observe("read_file", args, False) == original
+    edits = [dict(old_string="A", new_string="C"), dict(old_string="C", new_string="A")]
+    assert versions.observe("batch_edit_file", dict(args, edits=edits), False) == original
+    versions.observe("execute", {}, True)
+    assert versions.observe("read_file", args, False) is None
+    assert versions.observe("batch_edit_file", dict(args, edits=edits), False) is None
+    versions.observe("write_file", dict(args, content="A" * 1000), False)
+    assert versions.observe("edit_file", dict(args, old_string="A", new_string="B" * 1000, replace_all=True), False) is None
+    assert not versions.files
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_repetition_tracks_validation_gaps_and_can_be_disabled(enabled):
+    from app.run_timing import GraphTimings
+
+    timings = GraphTimings()
+    guard = ExecutionGuard(settings(tool_repeat_diagnostics=enabled), None, timings=timings)
+    guard.progress.checked = dict(directory="/private", missing=["secret.md"])
+    for i in range(12):
+        guard.observe(dict(name="read_file", args=dict(file_path="/private/a", offset=i % 2)),
+                      ToolMessage(content=f"secret{i % 2}", tool_call_id=str(i)))
+    if not enabled:
+        assert guard.monitor is None and not timings.rows
+        return
+    row, = timings.rows
+    assert row[:3] == ("diagnostic", "tool.repetition", "warning")
+    assert row[4]["distinct_read_results"] == 2 and row[4]["missing_count"] == 1
+    assert row[4]["distinct_gap_sets"] == 1
+    assert "secret" not in str(row) and "private" not in str(row)
