@@ -139,7 +139,7 @@ def seed(conn):
     tool(12, 15, "read_file")
     model(15, 20)
     for i, (name, a, b) in enumerate(
-        [("researcher", 21, 48), ("writer", 24, 59), ("reviewer", 31, 53)]
+        [("researcher", 21, 48), ("general-purpose", 24, 59), ("reviewer", 31, 53)]
     ):
         child = f"sub_{i + 1:02}"
         log(

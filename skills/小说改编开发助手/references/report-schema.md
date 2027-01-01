@@ -97,6 +97,7 @@ merge 自动创建前三章骨架和 analysis.json，已有草稿不覆盖。按
 
 - `plot_takeaway`、`scene_takeaway` 分别是第四、五章结论。
 - 按 analysis_digest.md 中的全书情节点序号，按自然段落填写 segments，每段填 name、chapter_range、summary、rating、reason 和 end。end 是该段最后一条情节点在全书中的序号，从 1 开始，严格递增，末段等于总条数。例如共 12 条分两段，end 为 5、12。不要写 points。
+- 填写 analysis.json 前先选定全书精选名单，目标 8–12 场，不足按实际数量，合计最多 12 场。保留全部场景和顺序，仅精选项 must_keep 为 true。可单独调用 select_novel_scenes，file_path 指向当前项目的 analysis.json，source_ids 传完整精选名单，未列出项自动设为 false。不要与同文件编辑并发。
 - 对照 analysis_digest.md 名场面索引，按需核查名场面_raw.json，保留 scenes 全部 source_id 及顺序，逐条填写 must_keep 布尔值和 shoot_tip。不得统一套用泛化建议。无需复制原文。
 - deliver 自动生成以下两个文件，禁止直接编辑。旧项目无 analysis.json 时沿用原五章完整文件。
 

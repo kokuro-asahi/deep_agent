@@ -28,8 +28,11 @@ class TaskProgress:
     stalled: int = 0
     since_artifact: int = 0
     checked: dict = field(default_factory=dict)
+    repair: dict = field(default_factory=dict)
     published: list = field(default_factory=list)
     files: dict = field(default_factory=dict)
+    documents: dict = field(default_factory=dict)
+    writing: dict = field(default_factory=dict)
     evidence: deque = field(default_factory=lambda: deque(maxlen=5))
     failures: deque = field(default_factory=lambda: deque(maxlen=3))
     seen: deque = field(default_factory=lambda: deque(maxlen=128))
@@ -40,6 +43,11 @@ class TaskProgress:
             self.since_artifact = 0
         if self.checked and path.startswith(self.checked["directory"] + "/parts/"):
             self.checked.clear()
+        if self.repair and path.startswith(self.repair["directory"] + "/parts/"):
+            if self.repair.get("pages"):
+                self.repair["modified"] = True
+            else:
+                self.repair.clear()
         self.files.pop(path, None)
         self.files[path] = None
         if len(self.files) > 5:
@@ -79,6 +87,8 @@ class TaskProgress:
         self.sync_plan(todos)
         return {
             "goal": self.goal,
+            "documents": dict(self.documents),
+            "writing": dict(self.writing),
             "current": [str(t.get("content", ""))[:120] for t in todos if t.get("status") == "in_progress"][:3],
             "next": next((str(t.get("content", ""))[:120] for t in todos if t.get("status") == "pending"), None),
             "files": [p[-160:] for p in self.files],
@@ -87,5 +97,6 @@ class TaskProgress:
             "calls_since_progress": self.stalled,
             "calls_since_artifact": self.since_artifact,
             "validation": dict(self.checked),
+            "repair": dict(self.repair),
             "published": list(self.published),
         }

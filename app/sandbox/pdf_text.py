@@ -89,6 +89,8 @@ def extract(source, root, expected_sha, max_input_bytes):
             with (root / name).open("wb") as out:
                 out.write(data)
             files[name] = dict(size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            if name == "document.md":
+                files[name]["total_chars"] = len(data.decode("utf-8"))
     return dict(status="ready", total_pages=count, success_pages=count - len(failed),
                 failed_pages=failed, failed_page_count=len(failed), files=files)
 

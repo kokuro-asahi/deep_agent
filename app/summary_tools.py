@@ -6,7 +6,7 @@ from deepagents.middleware.summarization import SummarizationMiddleware
 from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from app.active_context import active_messages
+from app.active_context import RESULT_NOTICE, active_messages
 from app.request_view import model_view
 
 PREVIEW_CHARS = 2000
@@ -39,7 +39,7 @@ def _preview(message, limit=PREVIEW_CHARS):
         return message
     text = message.text
     ref = message.id or message.tool_call_id
-    notice = f"\n[工具结果共 {len(text)} 字符，已缩略。仅需核对细节时用 read_tool_result(result_id={ref!r}, offset=0) 分段读取。]"
+    notice = f"\n[工具结果共 {len(text)} {RESULT_NOTICE}{ref!r}, offset=0) 分段读取。]"
     room = limit - len(notice)
     body = _search_preview(text, room) if message.name == "bocha_search" else None
     if not body:
@@ -174,4 +174,7 @@ class RetainedToolSummaryMiddleware(SummarizationMiddleware):
                 messages = self._with_progress(request.override(messages=messages)).messages
         progress = request.state.get("task_progress") or {}
         validation = progress.get("validation") or {}
-        return active_messages(messages, _preview, retained_end, validation.get("checked"))
+        from app.agent_execution_guard import current_guard
+        guard = current_guard.get()
+        return active_messages(messages, _preview, retained_end, validation.get("checked"),
+                               progress.get("repair"), recovering=bool(guard and guard.format_errors.recovering))

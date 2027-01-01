@@ -198,6 +198,8 @@ def extract(source, root, expected_sha, max_input_bytes, kind, office_command):
                 line_count = data.count(b"\n")
             (root / name).write_bytes(data)
             files[name] = dict(size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            if name == "document.md":
+                files[name]["total_chars"] = len(data.decode("utf-8"))
     return dict(status="ready", line_count=line_count, warnings=warnings, files=files)
 
 

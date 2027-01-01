@@ -17,7 +17,7 @@
 ## 同轮发起写作任务
 
 读取系统给出的并发容量和工具预算，将已经有明确共同依据与进出状态的单元分给多个
-`writer`。一次模型工具调用中同时发起多个 `task(description, subagent_type="writer")`；
+`general-purpose`。一次模型工具调用中同时发起多个 `task(description, subagent_type="general-purpose")`；
 单个 `task` 会等该任务结束，不能先等第一位写作者交稿再启动本可并行的其他写作者。
 队列控制实际同时运行数，无需修改并发配置或为每个任务另开用户对话。
 

@@ -4,7 +4,7 @@ import re
 from pathlib import PurePosixPath
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
 def _resume_placeholder(text):
@@ -67,7 +67,9 @@ class TaskContract(BaseModel):
     inputs: list[TaskInput] = Field(default_factory=list)
     outputs: list[TaskOutput] = Field(min_length=1)
     constraints: list[str] = Field(default_factory=list)
-    writer_tools: list[Literal["bocha_search", "get_current_time", "generate_image"]] = Field(default_factory=list)
+    task_tools: list[Literal["bocha_search", "get_current_time", "generate_image"]] = Field(
+        default_factory=list, validation_alias=AliasChoices("task_tools", "writer_tools")
+    )
     resume: str = ""
 
     @model_validator(mode="before")
@@ -97,6 +99,7 @@ class TaskContract(BaseModel):
 
 
 TASK_HISTORY_PREFIX = "[历史任务索引]"
+HISTORY_ARGUMENT = re.compile(r"…\[历史参数共\d+字符，已缩略\]")
 
 
 def is_task_history(text):
@@ -104,7 +107,7 @@ def is_task_history(text):
     if not isinstance(text, str):
         return False
     text = text.strip()
-    return TASK_HISTORY_PREFIX in text or bool(re.search(r"…\[历史参数共\d+字符，已缩略\]", text))
+    return TASK_HISTORY_PREFIX in text or bool(HISTORY_ARGUMENT.search(text))
 
 
 def parse_task_contract(description):

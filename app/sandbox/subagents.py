@@ -14,7 +14,7 @@ from deepagents.backends.protocol import (
 from deepagents.backends.sandbox import BaseSandbox
 from app.task_contract import parse_task_contract
 
-from app.sandbox.edit_validation import UNCHANGED_EDIT, unchanged_edit
+from app.sandbox.edit_validation import UNCHANGED_EDIT, unchanged_edit, validate_write
 
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -84,7 +84,8 @@ class SubagentWorkspaceBackend(BackendProtocol):
         self.scope.update(run_id=row["parent_run_id"], worker_id=worker_id)
         self.directory = task_directory(row["task_id"])
         contract = parse_task_contract(row["instructions"])
-        self.writer_tools = frozenset(contract.writer_tools) if contract else None
+        self.recovered_paths = set()
+        self.task_tools = frozenset(contract.task_tools) if contract else None
         self.active_skill_ids = tuple(row.get("active_skill_ids") or ())
         self.novel_card = None
         self.reply_only = contract is not None and contract.delivery == "reply"
@@ -200,6 +201,8 @@ class SubagentWorkspaceBackend(BackendProtocol):
         if (not p.is_absolute() or ".." in p.parts or "\\" in path
                 or any(ord(c) < 32 for c in path) or not p.is_relative_to("/workspace")):
             raise PermissionError("路径必须位于本次任务获准访问的沙箱工作区")
+        if write and str(p) in self.recovered_paths:
+            raise PermissionError("已恢复的完成单元只读，请只补剩余文件")
         own = p.is_relative_to(self.directory)
         allowed = own or (not write and any(
             str(p) == value.rstrip("/") or (value.endswith("/") and p.is_relative_to(value))
@@ -280,6 +283,8 @@ class SubagentWorkspaceBackend(BackendProtocol):
     def write(self, file_path, content):
         if len(content.encode()) > MAX_FILE_BYTES:
             return WriteResult(error="单个任务文件不能超过 10 MiB")
+        if error := validate_write(file_path, content):
+            return WriteResult(error=error)
         return self._call("write", WriteResult, file_path, content, write=True)
 
     def edit(self, file_path, old_string, new_string, replace_all=False):
@@ -287,6 +292,9 @@ class SubagentWorkspaceBackend(BackendProtocol):
             return EditResult(error=UNCHANGED_EDIT)
         if len(new_string.encode()) > MAX_FILE_BYTES:
             return EditResult(error="单个任务文件不能超过 10 MiB")
+        if file_path.lower().endswith((".json", ".py")):
+            edits = [dict(old_string=old_string, new_string=new_string, replace_all=replace_all)]
+            return self.batch_edit(file_path, edits)
         return self._call("edit", EditResult, file_path, old_string, new_string, replace_all, write=True)
 
     def batch_edit(self, file_path, edits):

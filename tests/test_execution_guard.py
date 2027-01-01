@@ -17,6 +17,80 @@ def call(index, value="same"):
     return {"id": f"call-{index}", "name": "lookup", "args": {"value": value}}
 
 
+@pytest.mark.parametrize("name,field", [
+    ("write_file", "content"), ("edit_file", "new_string"), ("edit_file", "old_string"),
+    ("batch_edit_file", "edits"), ("execute", "command"),
+])
+def test_clipped_arguments_rejected_before_side_effects(name, field):
+    from app.agent_execution_guard import _format_error
+
+    guard = ExecutionGuard(settings(), None)
+    text = "PARTS_DI…[历史参数共1500字符，已缩略]"
+    value = [{"new_string": text}] if field == "edits" else text
+    action = dict(name=name, id="bad", args={field: value})
+    assert _format_error(AIMessage(content="", tool_calls=[call(1), action]))[0] == "clipped_arguments"
+    assert "缩略" in guard.admit(action)
+    assert guard.calls == 0 and not guard.reason
+    assert guard.admit(dict(name="write_file", args={"content": "正常省略号…"})) is None
+
+
+def test_reuse_successful_search_and_skip_duplicate_overwrite():
+    guard = ExecutionGuard(settings(), None)
+    search = dict(name="bocha_search", id="first", args={"query": "剧本", "count": 5})
+    hits = json.dumps({"results": [{"title": "source"}]})
+    original = ToolMessage(content=hits, tool_call_id="first")
+    guard.observe(search, original)
+    write = dict(name="write_file", id="save", args={"file_path": "/workspace/a", "content": "a"})
+    guard.observe(write, ToolMessage(content="saved", tool_call_id="save"))
+    retry = dict(search, id="second")
+    result = guard.blocked(retry, guard.admit(retry))
+    assert result.content == hits and result.tool_call_id == "second"
+    assert (original.id or original.tool_call_id) in guard.progress_context([], False)
+    assert "跳过" in guard.admit(write)
+    assert guard.admit(dict(write, args={**write["args"], "content": "b"})) is None
+    assert guard.admit(dict(search, args={**search["args"], "count": 10})) is None
+    guard.observe(dict(name="execute", args={"command": "update"}), ToolMessage(content="ok", tool_call_id="e"))
+    assert guard.admit(write) is None
+
+
+def test_interleaved_report_failures_require_repair_before_retry():
+    guard = ExecutionGuard(settings(), None, active_skill_ids=["input-tv-evaluation"])
+    root = "/workspace/tv-evaluation/task-001"
+    script = "/skills/input-tv-evaluation/scripts/build_report.py"
+    check = dict(name="execute", args={"command": f"python {script} --check {root}"})
+    build = dict(name="execute", args={"command": f"python {script} {root} 2>&1"})
+    for i, action in enumerate([build, check, build]):
+        assert guard.admit(action) is None
+        guard.observe(action, ToolMessage(content="meta.json title: Field required", status="error", tool_call_id=str(i)))
+        guard.observe(call(i), ToolMessage(content="ok", tool_call_id="r"))
+    assert "三次" in guard.admit(check) and not guard.reason
+    assert guard.progress.snapshot([])["repair"]["files"] == ["meta.json"]
+    write = dict(name="edit_file", args={"file_path": root + "/parts/meta.json"})
+    guard.observe(write, ToolMessage(content="ok", tool_call_id="fix"))
+    assert guard.admit(check) is None
+    guard.observe(check, ToolMessage(content=json.dumps(dict(status="checked", checked=["meta.json"], missing=[])),
+                                     tool_call_id="done"))
+    assert guard.progress.checked["checked"] == ["meta.json"] and not guard.progress.repair
+
+
+def test_repeated_read_pause_is_temporary_and_distinguishes_pages():
+    from types import SimpleNamespace
+
+    guard = ExecutionGuard(settings(tool_repeat_warning_threshold=3), None)
+    tools = [SimpleNamespace(name=name) for name in ("read_file", "edit_file")]
+    request = SimpleNamespace(system_message=None, tools=tools, tool_choice=None,
+                              override=lambda **kw: SimpleNamespace(**kw))
+    for i in range(6):
+        guard.observe(dict(name="read_file", args={"offset": i}),
+                      ToolMessage(content=str(i), tool_call_id=str(i)))
+    assert guard.prepare(request).tools == tools
+    for i in range(6):
+        guard.observe(dict(name="read_file", args={"offset": i % 2}),
+                      ToolMessage(content=str(i % 2), tool_call_id=str(i)))
+    assert guard.prepare(request).tools == tools[1:]
+    assert guard.prepare(request).tools == tools
+
+
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.parametrize("mode", ["repeat", "parallel", "ignores_stop"])
 def test_main_graph_stops_and_can_continue_next_turn(monkeypatch, stream, mode):
@@ -85,7 +159,7 @@ def test_revisions_track_individual_outputs_across_reworded_batches():
             dict(id="scene-01", path="01.md", acceptance=["完整"]),
             dict(id=f"other-{i}", path=f"other-{i}.md", acceptance=["完整"]),
         ]))
-        refusal = guard.admit(dict(name="task", args=dict(description=description, subagent_type="writer")))
+        refusal = guard.admit(dict(name="task", args=dict(description=description, subagent_type="general-purpose")))
         assert bool(refusal) == (i == 3)
     assert guard.tasks == 3
 
@@ -117,7 +191,7 @@ def test_native_file_result_reused_without_new_task_or_artifact():
     from langgraph.types import Command
 
     guard = ExecutionGuard(settings(), None)
-    task = dict(name="task", id="first", args={"description": "写第一章", "subagent_type": "writer"})
+    task = dict(name="task", id="first", args={"description": "写第一章", "subagent_type": "general-purpose"})
     assert guard.admit(task) is None
     content = json.dumps(dict(status="completed", task_id="sub-1", result="第一章",
                               files=[{"path": "/workspace/01.md"}], artifacts=[{"id": "old"}]))
@@ -362,7 +436,7 @@ def test_parallel_chunks_with_same_output_have_independent_revision_limits():
             inputs=[dict(path=path) for path in paths],
             outputs=[dict(id="extraction", path="extraction.json", acceptance=["完整"])],
         ))
-        return guard.admit(dict(name="task", args=dict(description=description, subagent_type="writer")))
+        return guard.admit(dict(name="task", args=dict(description=description, subagent_type="general-purpose")))
 
     for chunk in range(1, 6):
         assert dispatch(chunk, 0) is None
@@ -904,3 +978,66 @@ def test_repetition_tracks_validation_gaps_and_can_be_disabled(enabled):
     assert row[4]["distinct_read_results"] == 2 and row[4]["missing_count"] == 1
     assert row[4]["distinct_gap_sets"] == 1
     assert "secret" not in str(row) and "private" not in str(row)
+
+
+def test_layout_failure_survives_rewrites_and_relative_command():
+    guard = ExecutionGuard(settings(), None, active_skill_ids=["input-tv-evaluation"])
+    root = "/workspace/tv-evaluation/招惹-01-10集"
+    script = "/skills/input-tv-evaluation/scripts/build_report.py"
+    build = dict(name="execute", args={"command": f"cd {root} && python3 -X utf8 {script} . 2>&1"})
+    edit = dict(name="write_file", args={"file_path": root + "/parts/story_review.json"})
+    for i in range(3):
+        guard.observe(edit, ToolMessage(content="saved", tool_call_id=str(i)))
+        assert guard.admit(build) is None
+        guard.observe(build, ToolMessage(content=f"P5 内容溢出，高 {30-i}px，宽 0px，请精简 story_review.json",
+                                         status="error", tool_call_id=str(i)))
+    assert "三次" in guard.admit(build)
+    assert "换一种方法" in guard.progress_context([], False)
+    guard.observe(edit, ToolMessage(content="saved", tool_call_id="4"))
+    assert guard.admit(build) is None
+    guard.observe(build, ToolMessage(content="ok", tool_call_id="5"))
+    assert not guard.progress.repair
+
+
+def test_novel_parallel_inline_denials_allow_selection_then_delivery():
+    from types import SimpleNamespace
+
+    guard = ExecutionGuard(settings(), None, active_skill_ids=["小说改编开发助手"])
+    tools = [SimpleNamespace(name=name) for name in ("execute", "select_novel_scenes")]
+    request = SimpleNamespace(system_message=None, tools=tools, tool_choice=None,
+                              override=lambda **kw: SimpleNamespace(**kw))
+    for i in range(2):
+        blocked = dict(id=str(i), name="execute", args={"command": """python3 -c "json.dump(d,open('analysis.json','w'))" """})
+        assert guard.blocked(blocked, guard.admit(blocked)).status == "error"
+    assert not guard.reason and guard.denials == 0
+    assert guard.prepare(request).tools == tools[1:]
+    assert guard.prepare(request).tools == tools
+
+
+def test_novel_selection_atomic_update(tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+    from app.sandbox.batch_edit import apply_selection, scene_selection_tool, apply_edits
+
+    def execute(command):
+        result = subprocess.run(command, shell=True, capture_output=True, text=True)
+        return SimpleNamespace(exit_code=result.returncode, output=result.stdout + result.stderr)
+
+    transport = SimpleNamespace(execute=execute)
+    backend = SimpleNamespace(select_scenes=lambda path, ids: apply_selection(transport, path, ids))
+    tool = scene_selection_tool(backend)
+    path = tmp_path / "analysis.json"
+    ids = [f"chunk_001:s{i:04d}" for i in range(50)]
+    scenes = [dict(source_id=key, must_keep=i < 19, shoot_tip=str(i)) for i, key in enumerate(ids)]
+    doc = dict(scenes=scenes, scene_takeaway="保留")
+    path.write_text(json.dumps(doc))
+    original = path.read_bytes()
+    for invalid in (ids[:13], ids[:1] * 2, ["missing"]):
+        assert "未写入" in tool.invoke(dict(file_path=str(path), source_ids=invalid))
+        assert path.read_bytes() == original
+    assert "精选 12 场" in tool.invoke(dict(file_path=str(path), source_ids=ids[-12:]))
+    for scene in scenes:
+        scene["must_keep"] = scene["source_id"] in ids[-12:]
+    assert json.loads(path.read_text()) == doc
+    result = apply_edits(transport, str(path), [dict(old_string="保留", new_string="更新")])
+    assert result.occurrences == 1

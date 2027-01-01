@@ -167,10 +167,10 @@ def test_cancel_is_owned_idempotent_and_serializes_delegation_and_completion(run
     store.create_run("parent", "admin", thread["thread_id"], {})
     store.create_run("other", "admin", thread["thread_id"], {})
     scope = {"user_id": "admin", "thread_id": thread["thread_id"], "context_version": 1, "run_id": "parent"}
-    first = subagent_store.enqueue(scope, "writer", "执行中的任务")
+    first = subagent_store.enqueue(scope, "general-purpose", "执行中的任务")
     subagent_store.claim("worker", 4)
-    second = subagent_store.enqueue(scope, "writer", "排队中的任务")
-    untouched = subagent_store.enqueue({**scope, "run_id": "other"}, "writer", "其他轮次")
+    second = subagent_store.enqueue(scope, "general-purpose", "排队中的任务")
+    untouched = subagent_store.enqueue({**scope, "run_id": "other"}, "general-purpose", "其他轮次")
     reader = RunEventStore()  # Simulate a request handled by another process.
     assert reader.request_cancel("stranger", "parent") is None
     assert reader.get_run("admin", "parent")["status"] == "running"
@@ -180,7 +180,7 @@ def test_cancel_is_owned_idempotent_and_serializes_delegation_and_completion(run
         rows = {row["task_id"]: row["status"] for row in conn.execute("SELECT task_id,status FROM agent_subtasks").fetchall()}
     assert rows == {first["task_id"]: "cancelling", second["task_id"]: "cancelled", untouched["task_id"]: "pending"}
     with pytest.raises(ValueError, match="停止"):
-        subagent_store.enqueue(scope, "writer", "不允许再派发")
+        subagent_store.enqueue(scope, "general-purpose", "不允许再派发")
     assert store.complete_run("parent", "迟到的完成") is False
     store.fail_run("parent", "ERROR", "迟到的失败", False)
     assert reader.get_run("admin", "parent")["status"] == "cancelling"
@@ -227,7 +227,7 @@ def test_whole_round_cancel_saves_partial_history_drains_children_and_releases_l
     async def stream(self, *args):
         scope = {"user_id": "admin", "thread_id": thread["thread_id"], "context_version": 1, "run_id": run_id_var.get()}
         for description in ("执行中的子任务", "排队中的子任务"):
-            await asyncio.to_thread(subagent_store.enqueue, scope, "writer", description)
+            await asyncio.to_thread(subagent_store.enqueue, scope, "general-purpose", description)
         yield {"type": "text", "text": "保留这段部分回复"}
         yield {"type": "trace", "message": {"role": "tool_call", "content": [
             {"tool_call_id": "unfinished", "tool_name": "task", "arguments": {"description": "执行中的子任务"}}]}}

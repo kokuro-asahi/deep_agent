@@ -14,6 +14,7 @@ from uuid import uuid4
 from langchain.agents.middleware import AgentMiddleware, ModelResponse
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
+from app.active_context import has_clipped_arguments
 from app.config import Settings
 from app.task_progress import ProgressState, TaskProgress, thresholds
 from app.tool_repetition import RepetitionMonitor
@@ -23,7 +24,7 @@ from app.run_cancellation import check_cancelled
 from app.errors import AppError, ErrorCode
 from app.tool_sse import file_artifacts_from_tool_trace
 from app.task_contract import is_task_history, parse_task_contract
-from app.usage import usage_from_messages
+from app.usage import empty_usage, usage_from_messages
 
 
 _DSML_PREFIXES = ("<|DSML|", "</|DSML|", "<tool_call>", "</tool_call>")
@@ -63,7 +64,7 @@ NOVEL_DIR = "/workspace/novel-adaptation/"
 NOVEL_PDF_SUFFIX = "影视化改编开发评估报告.pdf"
 NOVEL_FILES = {NOVEL_PDF_SUFFIX, "全书情节点完整清单.md", "原著名场面完整摘录.md"}
 POLL_TOOLS = {"get_video_status", "list_subagent_tasks"}
-DELIVERY_TOOLS = {"write_file", "edit_file", "batch_edit_file", "execute", "publish_sandbox_files", "write_todos",
+DELIVERY_TOOLS = {"write_file", "edit_file", "batch_edit_file", "select_novel_scenes", "execute", "publish_sandbox_files", "write_todos",
                   "read_file", "ls", "download_video"}
 
 
@@ -115,6 +116,21 @@ class RetryableTaskNotice(str):
     """Report a skipped call without escalating it to a run-level denial."""
 
 
+CLIPPED_NOTICE = ("历史缩略参数不可执行。请用 read_file 读取当前文件，按实际内容局部修复。"
+                  "文件尚未创建时从原始材料重新生成完整内容。")
+REPORT_COMMAND = re.compile(
+    r"""(?:cd\s+["']?(?P<cwd>/workspace/tv-evaluation/[\w.-]+)/?["']?\s*&&\s*)?"""
+    r"python3?(?: -X utf8)? /skills/input-tv-evaluation/scripts/build_report\.py "
+    r"""(?:--check )?["']?(?P<target>/workspace/tv-evaluation/[\w.-]+|\.)/?["']?(?: --check)?(?: 2>&1)?"""
+)
+
+
+def report_directory(command):
+    match = REPORT_COMMAND.fullmatch(command.strip())
+    if match:
+        return match["cwd"] if match["target"] == "." else match["target"]
+
+
 def task_units(args):
     description = args.get("description", "")
     contract = parse_task_contract(description)
@@ -159,6 +175,7 @@ class ExecutionGuard:
         self.lock = Lock()
         self.monitor = (RepetitionMonitor(timings.record_repetition)
                         if timings and getattr(settings, "tool_repeat_diagnostics", True) else None)
+        self.document_usage = empty_usage()
         self.started = monotonic()
         self.local_limit = 0 if child else settings.max_tool_calls
         self.seconds = getattr(settings, "run_max_duration_seconds", Settings.run_max_duration_seconds)
@@ -169,6 +186,11 @@ class ExecutionGuard:
         self.calls = self.total = self.tokens = self.tasks = 0
         goal = user_text if len(user_text) <= 600 else user_text[:400] + "…" + user_text[-200:]
         self.recent_reads = []
+        self.search_results = {}
+        self.write_receipts = {}
+        self.reused_calls = Counter()
+        self.report_failure = None
+        self.report_attempts = 0
         self.progress = TaskProgress(goal, thresholds(getattr(settings, "progress_thresholds", Settings.progress_thresholds)))
         self.plan_snapshot = None
         self.plan_check_at = self.started
@@ -191,10 +213,12 @@ class ExecutionGuard:
         self.batch_ready = False
         self.novel_probes = 0
         self.novel_redirect = False
+        self.pause_novel_execute = False
         self.novel_edit = None
         self.novel_edit_count = 0
         self.progress_path = None
         self.output_paths = set()
+        self.checkpoint_at = None
         self.repeats = 0
         self.denials = 0
         self.reason = ""
@@ -286,8 +310,20 @@ class ExecutionGuard:
                 items = [str(t.get("content", ""))[:100] for t in todos if t.get("status") == status]
                 if items:
                     data[f"{status} 共{len(items)}项"] = items[-3:] if status == "completed" else items[:3]
+        if self.progress.writing:
+            data["最近写作任务（仅按当前用户要求续做）"] = self.progress.writing
+        if self.progress.documents:
+            data["文档提取记录（按 job_id 用 read_document_evidence 查询）"] = self.progress.documents
         if self.progress.checked:
             data["最近分段校验（仅限当时文件）"] = self.progress.checked
+        if self.progress.repair:
+            data["最近校验失败（按结果 ID 回读，局部修复后复验）"] = self.progress.repair
+        if self.search_results:
+            data["可复用搜索（查询、结果 ID）"] = [
+                (query, ref) for query, ref, _ in list(self.search_results.values())[-5:]
+            ]
+        if self.report_attempts >= 3:
+            data["修复要求"] = "同一问题多次未解决，请检查该页全部相关分段，换一种方法修复后再构建。"
         if self.progress.published:
             data["最近发布回执"] = self.progress.published
         if self.progress.files:
@@ -331,11 +367,23 @@ class ExecutionGuard:
             text += f"已尝试派发 {self.tasks} 次，单元最多返工 {self.revisions} 轮。"
             if self.local_limit > 0:
                 text += f"主任务工具剩余 {self.local_limit - self.calls}/{self.local_limit} 次。"
+        if self.checkpoint_at and monotonic() >= self.checkpoint_at:
+            text += "子任务即将进入超时恢复阶段，立即保存当前成果和 progress.json，只标记已完成的文件。"
         if self.progress_path and self.output_paths <= self.saved and self.progress_path not in self.saved:
             text += f"交付文件已保存，请核对后立即用 edit_file 更新 {self.progress_path}，避免重复写入成果。"
         if self.pending_files:
             text += self.delivery_reminder()
         tools = request.tools
+        if self.pause_novel_execute and request.tool_choice in (None, "auto"):
+            self.pause_novel_execute = False
+            alternatives = [t for t in tools if getattr(t, "name", None) != "execute"]
+            if alternatives:
+                tools = alternatives
+                text += "本轮暂停 execute。用 edit_file 修正字段，或用 write_file 保存独立脚本。"
+                if any(getattr(t, "name", None) == "select_novel_scenes" for t in tools):
+                    text += "精选超限时用 select_novel_scenes 提交完整名单，最多 12 场。"
+        if self.format_errors.recovering:
+            text += "上次写入被拒绝。按刚读回的原文和当前进度局部修复，文件不完整时先续读。"
         if self.reason:
             text += self.reason + "。仅用文字交接已保存成果、未完成项与续做位置，禁止宣称未核查内容已完成。"
             tools = []
@@ -371,6 +419,18 @@ class ExecutionGuard:
             tools = [t for t in tools if getattr(t, "name", None) != "execute"]
         can_plan = any(getattr(t, "name", None) == "write_todos" for t in tools)
         text += self.progress_context(getattr(request, "state", {}).get("todos") or [], can_plan)
+        if request.tool_choice in (None, "auto") and not self.closing():
+            paused = {name for name, count in self.reused_calls.items() if count >= self.warning}
+            if self.progress.stalled >= self.warning and self.recent_reads:
+                latest = self.recent_reads[-1]
+                if self.recent_reads.count(latest) >= self.warning:
+                    paused.add(latest[0])
+            available = [tool for tool in tools if getattr(tool, "name", None) not in paused]
+            if available and len(available) < len(tools):
+                tools = available
+                text += f"重复操作没有新增结果，本轮暂停 {', '.join(sorted(paused))}。请根据当前缺口继续。"
+                self.reused_calls.clear()
+                self.recent_reads.clear()
         if self.read_count >= self.read_warning and self.read_result:
             repeated = self.read_result[0]
             text += (f"{repeated} 连续 {self.read_count} 次返回相同内容。停止递增偏移或重复扫描，"
@@ -458,6 +518,8 @@ class ExecutionGuard:
 
     def admit(self, call):
         name, args = call["name"], call["args"]
+        if has_clipped_arguments(name, args):
+            return RetryableTaskNotice(CLIPPED_NOTICE)
         key = digest(args) if name == "task" else None
         with self.lock:
             if self.reason or self.fraction() >= 1:
@@ -467,7 +529,8 @@ class ExecutionGuard:
             if self.novel and name == "execute":
                 reason = novel_command_error(args.get("command", ""))
                 if reason:
-                    return reason
+                    self.pause_novel_execute = True
+                    return RetryableTaskNotice(reason)
             if (self.novel and name == "execute" and self.novel_edit_count >= 2
                     and self.novel_edit[0] == digest(args)):
                 return "同一报告修改已两次返回相同结果，请核对现有字段并改用 edit_file 批量修正，仅处理未解决的错误"
@@ -490,6 +553,19 @@ class ExecutionGuard:
             if not self.account(tool=True):
                 return self.reason
             self.calls += 1
+            if name == "bocha_search" and (cached := self.search_results.get(digest(args))):
+                self.reused_calls[name] += 1
+                return ToolMessage(content=cached[2], name=name, tool_call_id=call["id"],
+                                   additional_kwargs={"reused": True})
+            path = args.get("file_path")
+            if name == "write_file" and isinstance(path, str) and self.write_receipts.get(path) == digest(args):
+                self.reused_calls[name] += 1
+                return RetryableTaskNotice("同一路径已写入相同内容，跳过重复覆盖。请先读回文件核对")
+            if name == "execute" and self.progress.repair.get("attempts", 0) >= 3:
+                directory = report_directory(str(args.get("command", "")))
+                if (directory and self.progress.repair.get("directory") == directory
+                        and not self.progress.repair.get("modified")):
+                    return RetryableTaskNotice("相同校验错误已出现三次，请先修改对应分段再复验")
             if name == "task":
                 self.pending_tasks.add(key)
                 self.tasks += 1
@@ -497,6 +573,8 @@ class ExecutionGuard:
         return None
 
     def blocked(self, call, reason):
+        if isinstance(reason, ToolMessage):
+            return self.observe(call, reason)
         if isinstance(reason, RetryableTaskNotice):
             return ToolMessage(content=reason + "，本次调用未执行。", status="error",
                                name=call["name"], tool_call_id=call["id"],
@@ -522,7 +600,7 @@ class ExecutionGuard:
             return False
         if name == "publish_sandbox_files":
             return str(args.get("manifest_path", "")).startswith(NOVEL_DIR)
-        if name in {"write_file", "edit_file", "batch_edit_file"}:
+        if name in {"write_file", "edit_file", "batch_edit_file", "select_novel_scenes"}:
             path = str(args.get("file_path", ""))
             return path.startswith(NOVEL_DIR) and not path.endswith("/user_intent.json")
         if name == "task":
@@ -557,7 +635,7 @@ class ExecutionGuard:
         for directory, (skill_path, extensions) in self.deliveries.items():
             if directory == NOVEL_DIR:
                 continue
-            if name in {"write_file", "edit_file", "batch_edit_file"}:
+            if name in {"write_file", "edit_file", "batch_edit_file", "select_novel_scenes"}:
                 started = str(args.get("file_path", "")).startswith(directory)
             elif name == "execute":
                 command = str(args.get("command", ""))
@@ -577,14 +655,26 @@ class ExecutionGuard:
             if started:
                 self.pending_files.update(extensions)
 
-    def observe_check(self, command, content, error):
-        match = re.fullmatch(
-            r"python3(?: -X utf8)? /skills/input-tv-evaluation/scripts/build_report.py "
-            r"(/workspace/tv-evaluation/[\w.-]+) --check", command.strip())
-        if not match:
+    def observe_check(self, command, content, error, ref):
+        directory = report_directory(command)
+        if not directory:
             return
         self.progress.checked.clear()
-        if error or not isinstance(content, str):
+        if error:
+            pages = re.findall(r"P(\d+) 内容溢出", str(content))
+            failure = digest([directory, pages or content])
+            self.report_attempts = self.report_attempts + 1 if self.report_failure == failure else 1
+            self.report_failure = failure
+            files = re.findall(r"[\w.-]{1,100}\.(?:json|md)\b", str(content)[:8000])
+            self.progress.repair = dict(directory=directory, files=list(dict.fromkeys(files))[:10],
+                                        result_id=ref, attempts=self.report_attempts, pages=pages)
+            return True
+        # A schema-only check cannot resolve an outstanding layout failure.
+        if "--check" not in command or not self.progress.repair.get("pages"):
+            self.report_failure = None
+            self.report_attempts = 0
+            self.progress.repair.clear()
+        if "--check" not in command or not isinstance(content, str):
             return
         try:
             result = json.loads(content.rstrip().removesuffix("[Command succeeded with exit code 0]"))
@@ -597,7 +687,7 @@ class ExecutionGuard:
                    all(isinstance(n, str) and len(n) <= 100 for n in group)
                    for group in (checked, missing)):
             return
-        self.progress.checked = dict(directory=match[1], checked=checked, missing=missing)
+        self.progress.checked = dict(directory=directory, checked=checked, missing=missing)
 
     def observe(self, call, result):
         name = call["name"]
@@ -616,7 +706,7 @@ class ExecutionGuard:
                 message.status = "error"
         error = getattr(message, "status", None) == "error"
         payload = None
-        if name in {"task", "publish_sandbox_files", "bocha_search"} and isinstance(content, str):
+        if name in {"task", "publish_sandbox_files", "bocha_search", "process_long_document", "generate_long_document"} and isinstance(content, str):
             try:
                 payload = json.loads(content)
             except ValueError:
@@ -633,7 +723,7 @@ class ExecutionGuard:
         result_key = (name, digest(content)) if read else None
         # Count new observations, not repeated calls with different arguments.
         # Do not treat a successful write receipt as proof of final delivery.
-        write = name in {"write_file", "edit_file", "batch_edit_file"}
+        write = name in {"write_file", "edit_file", "batch_edit_file", "select_novel_scenes"}
         useful = bool(content) and str(content).strip().lower() not in {
             "", "[]", "{}", "null", "no matches found", "no matches found."
         }
@@ -651,8 +741,38 @@ class ExecutionGuard:
             key = digest([name, call["args"]]) if write else (search_key or result_key or (name, digest(content)))
         ref = str(getattr(message, "id", None) or call.get("id") or "")[:96]
         with self.lock:
+            if search_key and useful and not error and len(content) <= 64000:
+                args = call["args"]
+                self.search_results.setdefault(digest(args), (str(args.get("query", ""))[:120], ref, content))
+                if len(self.search_results) > 16:
+                    self.search_results.pop(next(iter(self.search_results)))
+            if name in {"execute", "task", "delete"}:
+                self.write_receipts.clear()
+            path = call["args"].get("file_path")
+            if isinstance(path, str) and (write or name == "read_file"):
+                self.write_receipts.pop(path, None)
+                if name == "write_file" and not error and "content" in call["args"]:
+                    self.write_receipts[path] = digest(call["args"])
+            if (name == "generate_long_document" and not error and isinstance(payload, dict)
+                    and re.fullmatch("[a-f0-9]{24}", str(payload.get("job_id")))):
+                self.progress.writing = {k: payload[k] for k in (
+                    "job_id", "stage", "status", "completed_sections", "total_sections",
+                    "draft_path", "review_path") if k in payload}
+            if (name == "process_long_document" and not error and isinstance(payload, dict)
+                    and payload.get("mode") == "extract" and re.fullmatch("[a-f0-9]{24}", str(payload.get("job_id")))):
+                documents = self.progress.documents
+                job = payload["job_id"]
+                documents.pop(job, None)
+                documents[job] = {k: payload.get(k) for k in (
+                    "status", "memory_count", "completed_chunks", "total_chunks")}
+                documents[job]["path"] = str(call["args"].get("file_path", ""))[:180]
+                documents[job]["objective"] = str(call["args"].get("objective", ""))[:100]
+                while len(documents) > Settings.document_memory_max_jobs:
+                    documents.pop(next(iter(documents)))
             if name not in POLL_TOOLS:
                 self.progress.observe(name, key, useful, error, ref)
+                if self.progress.stalled == 0:
+                    self.reused_calls.clear()
             if read:
                 self.recent_reads.append((name, signature))
                 self.recent_reads = self.recent_reads[-4 * self.warning:]
@@ -683,7 +803,7 @@ class ExecutionGuard:
                             r"\b(?:head|tail|cat|sed|open|read_text)\b", cmd):
                         self.novel_probes += 1
                         self.novel_redirect = self.novel_probes >= 2
-            if self.novel and name in {"execute", "write_file", "edit_file", "batch_edit_file"}:
+            if self.novel and name in {"execute", "write_file", "edit_file", "batch_edit_file", "select_novel_scenes"}:
                 command = call["args"].get("command", "")
                 if (not error and name == "execute" and isinstance(content, str)
                         and re.search(r"(?:overview|adaptation|analysis|public_opinion)\.json", command)
@@ -710,7 +830,7 @@ class ExecutionGuard:
             if name in POLL_TOOLS or content is None:
                 self.last, self.repeats = None, 0
                 return result
-            if name in {"write_file", "edit_file", "batch_edit_file"} and not error:
+            if name in {"write_file", "edit_file", "batch_edit_file", "select_novel_scenes"} and not error:
                 path = call["args"].get("file_path")
                 if isinstance(path, str):
                     self.saved.add(path)
@@ -718,10 +838,11 @@ class ExecutionGuard:
                     if path.startswith("/workspace/tv-evaluation/"):
                         artifact = "/parts/" in path and path.endswith((".json", ".md"))
                     self.progress.record_file(path, artifact=artifact)
+            report_error = False
             if self.deliveries:
                 self.track_delivery(name, call["args"], message, payload, error)
                 if name == "execute":
-                    self.observe_check(call["args"].get("command", ""), content, error)
+                    report_error = self.observe_check(call["args"].get("command", ""), content, error, ref)
             if self.monitor:
                 try:
                     self.monitor.observe(
@@ -744,7 +865,7 @@ class ExecutionGuard:
                 self.recent_child_writes = self.recent_child_writes[-6:]
                 if self.recent_child_writes.count(signature) >= 3:
                     self.repeats = max(self.repeats, self.block)
-            if self.repeats >= (3 if error else self.block):
+            if not report_error and self.repeats >= (3 if error else self.block):
                 if self.saved and self.delivery_until is None:
                     self.stop_signature = digest([name, call["args"]])
                     self.delivery_until = self.calls + 5
@@ -758,8 +879,9 @@ class FormatErrors:
         self.limit = getattr(settings, "max_consecutive_format_errors", Settings.max_consecutive_format_errors)
         self.total_limit = getattr(settings, "max_total_format_errors", Settings.max_total_format_errors)
         self.consecutive = self.total = 0
+        self.recovering = False
 
-    def correction(self, response, guard):
+    def correction(self, response, guard, tools=()):
         for message in response.result:
             if not isinstance(message, AIMessage):
                 continue
@@ -779,13 +901,41 @@ class FormatErrors:
                 len(message.invalid_tool_calls), dsml_offset(message.text),
             )
             if stop:
+                if kind == "clipped_arguments":
+                    progress = list(guard.progress.files) if guard else []
+                    detail = "恢复次数已达上限，缩略内容未写入。请从最近进度续做。"
+                    if progress:
+                        detail += "最近保存：" + "、".join(progress)
+                    raise AppError(ErrorCode.TOOL_CALL_FAILED, detail, retryable=True)
                 raise AppError(ErrorCode.MODEL_PROVIDER_FAILED, failure, retryable=True)
+            if kind == "clipped_arguments":
+                self.recovering = True
+                can_read = any(getattr(tool, "name", None) == "read_file" for tool in tools)
+                if can_read and self.consecutive >= 2:
+                    # Route recovery through the same scoped backend and tool budget as a normal read.
+                    reads = []
+                    paths = set()
+                    for call in message.tool_calls:
+                        path = call["args"].get("file_path")
+                        if (isinstance(path, str) and path.startswith("/workspace/") and path not in paths
+                                and has_clipped_arguments(call["name"], call["args"])):
+                            paths.add(path)
+                            reads.append(dict(name="read_file", id="call_" + uuid4().hex,
+                                              args=dict(file_path=path, offset=0, limit=500)))
+                        if len(reads) == 3:
+                            break
+                    if reads:
+                        response.result[:] = [AIMessage(content="", tool_calls=reads,
+                                                        usage_metadata=message.usage_metadata)]
+                        self.consecutive = 0
+                        return None
             if kind == "dsml" and guard and guard.novel:
                 prompt += ("本次只提交一个原生工具调用。保留已验证的分块和草稿，"
                            "按最近一次校验错误继续，已通过的简介无需改写。"
-                           "修改 JSON 只提交 edit_file，禁止重复内联脚本。")
+                           "修改 JSON 使用 edit_file，精选名单可用 select_novel_scenes，禁止重复内联脚本。")
             return prompt
         self.consecutive = 0
+        self.recovering = False
         return guard.retry_delivery(response) if guard else None
 
 
@@ -800,6 +950,8 @@ def _format_error(message):
                 "核对对象与数组的闭合、字段层级和字符串转义。工具成功前不得标记任务完成。")
     for index, call in enumerate(message.tool_calls):
         name = call.get("name")
+        if has_clipped_arguments(name, call["args"]):
+            return ("clipped_arguments", "工具参数包含历史缩略内容", "整批未执行。" + CLIPPED_NOTICE)
         if name == "task":
             description = call["args"].get("description")
             try:
@@ -831,6 +983,11 @@ class ExecutionMiddleware(AgentMiddleware):
         # shortens history, including on the final model call.
         guard = current_guard.get()
         if guard:
+            if not guard.child and not guard.progress.writing:
+                guard.progress.writing.update((state.get("task_progress") or {}).get("writing") or {})
+            if not guard.child and not guard.progress.documents:
+                previous = (state.get("task_progress") or {}).get("documents") or {}
+                guard.progress.documents.update(list(previous.items())[-Settings.document_memory_max_jobs:])
             return {"task_progress": guard.progress.snapshot(state.get("todos") or [])}
 
     async def abefore_model(self, state, runtime):
@@ -861,7 +1018,7 @@ class ExecutionMiddleware(AgentMiddleware):
             response = invoke_with_retry(handler, prepared)
             if guard:
                 response = guard.finish_model(response, self.batch_workspace)
-            correction = errors.correction(response, guard)
+            correction = errors.correction(response, guard, getattr(prepared, "tools", None) or ())
             if not correction:
                 if batch:
                     from app.sandbox.batch_edit import merge_edits
@@ -880,7 +1037,7 @@ class ExecutionMiddleware(AgentMiddleware):
             response = await ainvoke_with_retry(handler, prepared, bound_stream=self.bound_stream)
             if guard:
                 response = await asyncio.to_thread(guard.finish_model, response, self.batch_workspace)
-            correction = errors.correction(response, guard)
+            correction = errors.correction(response, guard, getattr(prepared, "tools", None) or ())
             if not correction:
                 if batch:
                     from app.sandbox.batch_edit import merge_edits

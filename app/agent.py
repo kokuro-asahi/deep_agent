@@ -72,6 +72,7 @@ class AgentClient:
         token = current_guard.set(guard)
         try:
             result = await join_thread(_invoke_agent, agent, messages, config, usage, timings)
+            add_usage(usage, guard.document_usage)
             guard.check_delivery()
             if not guard.active:
                 _enforce_tool_call_limit(result.get("trace_messages", []), self.settings.max_tool_calls)
@@ -125,8 +126,8 @@ class AgentClient:
             # Raw deltas may contain rejected tasks or pre-merge edits. Emit
             # only accepted IDs for tools that the middleware can rewrite.
             deferred = {"task", "batch_task"} if getattr(self.settings, "subagents_enabled", False) else set()
-            if getattr(self.settings, "sandbox_enabled", False):
-                deferred.update({"edit_file", "batch_edit_file"})
+            # A single malformed write discards its entire parallel batch, including searches.
+            accepted_only = getattr(self.settings, "sandbox_enabled", False)
             tool_callbacks = 0
             total_usage = empty_usage()
             text_filter = _StreamTextFilter()
@@ -143,10 +144,10 @@ class AgentClient:
                     if isinstance(model := event.get("model"), dict):
                         buffered = guard.deliveries or prefix.hold or prefix.pending
                         for message in model.get("messages") or []:
-                            if deferred or prefix.hold:
+                            if accepted_only or deferred or prefix.hold:
                                 for record in _tool_call_records(message):
                                     key = _trace_key(record)
-                                    if key in emitted_tool_calls or (not prefix.hold and record["tool_name"] not in deferred):
+                                    if key in emitted_tool_calls or (not accepted_only and not prefix.hold and record["tool_name"] not in deferred):
                                         continue
                                     emitted_tool_calls.add(key)
                                     yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
@@ -173,7 +174,7 @@ class AgentClient:
                     yield {"type": "text", "text": text}
                 for record in _extract_stream_tool_calls(candidate, tool_call_chunks):
                     key = _trace_key(record)
-                    if guard.reason or record["tool_name"] in deferred or key in emitted_tool_calls:
+                    if accepted_only or guard.reason or record["tool_name"] in deferred or key in emitted_tool_calls:
                         continue
                     emitted_tool_calls.add(key)
                     yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
@@ -186,7 +187,7 @@ class AgentClient:
                     if tool_call_id:
                         record = _tool_call_record_from_chunks(tool_call_chunks, tool_call_id)
                         key = _trace_key(record) if record else ""
-                        if record and record["tool_name"] not in deferred and key not in emitted_tool_calls:
+                        if not accepted_only and record and record["tool_name"] not in deferred and key not in emitted_tool_calls:
                             emitted_tool_calls.add(key)
                             yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
                     yield {"type": "trace", "message": {"role": "tool_callback", "content": [callback]}}
@@ -196,10 +197,13 @@ class AgentClient:
                 yield {"type": "text", "text": prefix.pending + text_filter.pending}
             for record in _flush_tool_call_chunks(tool_call_chunks):
                 key = _trace_key(record)
-                if guard.reason or record["tool_name"] in deferred or key in emitted_tool_calls:
+                if accepted_only or guard.reason or record["tool_name"] in deferred or key in emitted_tool_calls:
                     continue
                 emitted_tool_calls.add(key)
                 yield {"type": "trace", "message": {"role": "tool_call", "content": [record]}}
+            if has_reported_usage(guard.document_usage):
+                add_usage(total_usage, guard.document_usage)
+                yield {"type": "usage", "usage": guard.document_usage}
             if has_reported_usage(total_usage):
                 yield {"type": "usage_total", "usage": total_usage}
         except BaseException as exc:

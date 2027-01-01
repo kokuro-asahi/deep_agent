@@ -15,6 +15,15 @@ from tv_template import render_html
 from validate_tv_report import validate
 
 
+# DOM index 0 is the cover. Remaining indices match printed page numbers.
+PAGE_PARTS = (
+    "meta verdict", "basic_info meta", "basic_info", "character_map", "verdict perspectives",
+    "story_review char_review benchmarks_10", "struct_pros struct_cons episodes",
+    "market_temp comps policy_window swot", "compliance", "revisions", "next_steps",
+    "appendix_ip", "appendix_story", "appendix_char", "appendix_struct",
+)
+
+
 def render(data, pdf):
     # AGS command sessions may lack the image's browser path.
     browser_dir = Path("/opt/ms-playwright")
@@ -30,7 +39,7 @@ def render(data, pdf):
             raise SystemExit(f"内置 Chromium 启动失败，核对 v6 沙盒和浏览器路径。禁止在线安装或改用简化报告。{reason}") from None
         page = browser.new_page(viewport={"width": 794, "height": 1123}, offline=True)
         page.goto(source.as_uri())
-        failures = page.evaluate("""async () => {
+        failures = page.evaluate("""async (parts) => {
             await document.fonts.ready;
             const errors = Array.from(document.fonts)
                 .filter(font => font.status === 'error').map(font => font.family);
@@ -38,11 +47,15 @@ def render(data, pdf):
                 errors.push('Logo');
             document.querySelectorAll('.page').forEach((el, i) => {
                 const extra = el.scrollHeight - el.clientHeight;
-                if (extra > 2 || el.scrollWidth > el.clientWidth + 2)
-                    errors.push('P' + i + ' 内容溢出，请精简对应分段');
+                const width = el.scrollWidth - el.clientWidth;
+                if (extra > 2 || width > 2) {
+                    const sources = parts[i].split(' ').map(key => key + '.json').join('、');
+                    errors.push('P' + i + ' 内容溢出，高 ' + extra + 'px，宽 ' + width +
+                                'px，请共同核对并精简 ' + sources);
+                }
             });
             return errors;
-        }""")
+        }""", PAGE_PARTS)
         if failures:
             raise SystemExit("排版检查失败 " + ", ".join(failures))
         page.pdf(path=str(pdf), format="A4", print_background=True, prefer_css_page_size=True)
@@ -75,6 +88,7 @@ def main(source, directory):
     errors, warnings = validate(data)
     if errors:
         sys.exit("\n".join(errors))
+    directory = directory.resolve()
     directory.mkdir()
     pdf = directory / (directory.name + ".pdf")
     md = directory / (directory.name + "附卷.md")

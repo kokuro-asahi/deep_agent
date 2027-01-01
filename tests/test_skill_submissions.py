@@ -181,11 +181,11 @@ def test_first_presentation_uploads_entire_session_selection(submissions):
 
     submissions.config.ppt_generation_enabled = True
     submissions.guard(SCOPE).skill_upload = preflight_skills(
-        submissions.config, ["ppt-generation", "input-lab-nicholl"]
+        submissions.config, ["ppt-generation", "input-lab-story-scoring"]
     )
     result = StructuredTool.from_function(submit_presentation).invoke({"presentation": payload("ppt")})
     assert result["status"] == "succeeded", result
     with submissions.manager.operation(SCOPE) as handle:
-        assert (handle.skills_directory / "input-lab-nicholl/scripts/render_report.py").is_file()
+        assert (handle.skills_directory / "input-lab-story-scoring/scripts/render_report.py").is_file()
         assert (handle.skills_directory / "ppt-generation/runtime.json").is_file()
         assert not (handle.skills_directory / "input-lab-audit").exists()

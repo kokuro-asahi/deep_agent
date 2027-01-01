@@ -27,7 +27,7 @@
 
 工作区输入授权只来自 inputs，路径和说明分开填写。/workspace 下的目录以 / 结尾才授权子树。已启用技能的只读参考文件可直接填写 /skills/<技能ID>/下的完整文件路径，无需复制到工作区，不可填写技能目录；outputs.path 是子任务成果目录内的相对路径，目录由系统分配。直接写文件名（如 act2a.md）。系统自动创建 progress.json，不要将它、final_response.md 或 .internal 列入 outputs。场次覆盖等业务记录可另存为 coverage.json。
 仅需评审意见或文本结论时使用 `"delivery": "reply"`，保留 inputs，outputs 只列一项，例如 `[{"id":"review","acceptance":["按行号列出问题和修改建议"]}]`。省略 path，不能用“无文件交付”代替文件名。需要保存评审报告时用 file。
-结构化 writer 默认使用文件工具。确需联网、时间或生图时，才在说明中加入 writer_tools 数组，只列需要的 bocha_search、get_current_time、generate_image。仅限已授权工具，仅回复任务不能生图。
+写作和文件制作使用 general-purpose。将适用的技能要求写入任务说明，必读参考文件列入 inputs。结构化 general-purpose 默认不开放联网、时间和生图工具。确需联网、时间或生图时，才在说明中加入 task_tools 数组，只列需要的 bocha_search、get_current_time、generate_image。仅限已授权工具，仅回复任务不能生图。
 输入预检失败时修正材料或派发内容，再启动执行，不靠子任务猜文件。未启用沙箱时使用完整自然语言任务说明。历史任务索引仅供核对，不得作为 description 重发。
 按可独立验收的小单元分批，单批大小结合输入长度、工具预算和超时决定，不固定章数或任务数量。保存原始总范围，拆分不降低篇幅或质量标准。
 可独立验收的章节、集数或条目分别列为 outputs 的 ID 和文件，不把整批绑定成唯一交付物；这样部分完成时可以逐单元核对和续做。

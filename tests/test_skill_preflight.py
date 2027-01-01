@@ -98,8 +98,7 @@ def test_capabilities_and_metadata_refresh(tmp_path):
 def test_real_evaluation_combination_and_runtime_files():
     config = settings(ROOT)
     config.ppt_generation_enabled = True
-    ids = ["input-lab-nicholl", "input-script-evaluation", "input-lab-story-scoring",
-           "input-lab-novel-adaptation", "ppt-generation"]
+    ids = ["input-script-evaluation", "input-lab-story-scoring", "ppt-generation"]
     plan = preflight_skills(config, ids)
     assert plan.total_bytes < 64 * 1024 * 1024
     assert any(path == "/skills/ppt-generation/runtime.json" for path, _, _ in plan.entries)
@@ -113,7 +112,7 @@ def test_text_only_evaluation_stays_available_without_sandbox():
     config.sandbox_enabled = False
     assert preflight_skills(config, ["input-script-evaluation"]).total_bytes == 0
     with pytest.raises(ValueError, match="SANDBOX_ENABLED"):
-        preflight_skills(config, ["input-lab-nicholl"])
+        preflight_skills(config, ["input-lab-audit"])
 
 
 def test_upload_rechecks_resource_size(tmp_path):

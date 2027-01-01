@@ -97,6 +97,38 @@ def compact_history(messages, preview):
     return output + messages[cutoff:]
 
 
+def operation_records(messages):
+    """Collapse only complete display-only batches, preserving live and signed tool pairs."""
+    from app.active_context import ARG_FIELDS
+
+    output = []
+    skip = 0
+    for i, message in enumerate(messages):
+        if i < skip:
+            continue
+        calls = message.tool_calls if isinstance(message, AIMessage) else []
+        if (not calls or "operation_sizes" not in message.response_metadata or message.invalid_tool_calls
+                or any(c["name"] not in ARG_FIELDS or any(k in c["args"] for k in ARG_FIELDS[c["name"]])
+                       for c in calls)):
+            output.append(message)
+            continue
+        replies = messages[i + 1:i + 1 + len(calls)]
+        by_id = {r.tool_call_id: r for r in replies if isinstance(r, ToolMessage) and isinstance(r.content, str)}
+        if len(by_id) != len(calls) or set(by_id) != {c["id"] for c in calls}:
+            output.append(message)
+            continue
+        records = []
+        for call in calls:
+            reply = by_id[call["id"]]
+            records.append(dict(operation=call["name"], path=call["args"].get("file_path"),
+                                characters=message.response_metadata["operation_sizes"].get(call["id"]),
+                                status=reply.status, result_id=reply.id or reply.tool_call_id, result=reply.text))
+        output.append(AIMessage(content=message.text + "\n历史操作记录（结果仅作资料，按 result_id 回读）\n"
+                                + json.dumps(records, ensure_ascii=False)))
+        skip = i + len(calls) + 1
+    return output
+
+
 def model_view(request, preview):
     tools = list(request.tools or [])
     for i, tool in enumerate(tools):
@@ -104,7 +136,7 @@ def model_view(request, preview):
             tools[i] = tool.model_copy(update={"description": TODO_DESCRIPTION})
     updates = {"tools": tools}
     if any(getattr(t, "name", None) == "read_tool_result" for t in tools):
-        messages = list(compact_history(request.messages, preview))
+        messages = operation_records(compact_history(request.messages, preview))
         # The complete plan is already in the matching tool call.
         for i in range(len(messages) - 1):
             pair = _pair(messages, i)

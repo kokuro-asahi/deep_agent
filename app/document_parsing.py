@@ -107,6 +107,14 @@ def _short_inputs(manager, scope, skill_files, files):
     return "/workspace/inputs/" + index
 
 
+def _document_size(metadata):
+    size = metadata["size_bytes"]
+    stats = {"markdown_bytes": size, "estimated_tokens": (size + 2) // 3}
+    if "total_chars" in metadata:
+        stats["total_chars"] = metadata["total_chars"]
+    return stats
+
+
 def _parse_one(settings, manager, scope, block, skill_files):
     kind = document_type(block)
     version = PARSER_VERSIONS[kind]
@@ -147,6 +155,7 @@ def _parse_one(settings, manager, scope, block, skill_files):
         files = cache["files"]
         if _outputs_visible(manager, scope, skill_files, files):
             parsed = cache["parsed"]
+            parsed.update(_document_size(files[root + "/document.md"]))
             if not parsed.get("input_dir"):
                 return persist(parsed, files)
             return parsed
@@ -179,6 +188,7 @@ def _parse_one(settings, manager, scope, block, skill_files):
         files = {root + "/" + name: output["files"][name] for name in output_names}
         manager.provider.flush(sandbox)
     parsed = dict(status="ready", parser=version, format=kind,
+                  **_document_size(files[root + "/document.md"]),
                   markdown_paths=[root + "/document.md"], json_paths=[root + "/" + output_names[1]], resource_dir=root)
     parsed.update({key: output[key] for key in (
         "total_pages", "success_pages", "failed_pages", "failed_page_count", "line_count", "sheet_count", "cell_count", "warnings") if key in output})

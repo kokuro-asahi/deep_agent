@@ -144,17 +144,29 @@ class AgentRuntime:
 
             catalog = skill_catalog(selected_sources(self.settings, active_skill_ids))
             kwargs["tools"] = [*kwargs["tools"], make_publish_sandbox_files(self.get_sandbox_manager())]
-            kwargs["middleware"].append(ToolErrorMiddleware(
-                lambda exc, request: exc.message if isinstance(exc, ManifestValidationError) else None,
-                tools=["publish_sandbox_files"],
-            ))
             from app.sandbox.batch_edit import batch_tool
             workspace = TencentSandboxBackend(self.get_sandbox_manager())
+            if "小说改编开发助手" in active_skill_ids:
+                from app.sandbox.batch_edit import scene_selection_tool
+                kwargs["tools"].append(scene_selection_tool(workspace))
             if "subagents" in kwargs and "小说改编开发助手" in active_skill_ids:
                 from app.sandbox.novel_batch import batch_task
                 execution.batch_workspace = workspace
                 kwargs["tools"].append(batch_task)
             kwargs["tools"].append(batch_tool(workspace))
+            from app.long_document import PROMPT, DocumentError, chunk_budget, make_tools
+            budget = chunk_budget(self.settings, kwargs["model"])
+            document_tools = make_tools(workspace, kwargs["model"], budget,
+                                        getattr(self.settings, "long_document_chunk_chars", Settings.long_document_chunk_chars))
+            from app.long_writing import GUIDANCE, writing_tool
+            document_tools.append(writing_tool(workspace, kwargs["model"], budget))
+            kwargs["tools"].extend(document_tools)
+            kwargs["middleware"].append(ToolErrorMiddleware(
+                lambda exc, request: (exc.message if isinstance(exc, ManifestValidationError)
+                                      else str(exc) if isinstance(exc, DocumentError) else None),
+                tools=["publish_sandbox_files", *document_tools],
+            ))
+            kwargs["system_prompt"] += "\n" + PROMPT + "\n" + GUIDANCE
             kwargs["backend"] = CompositeBackend(
                 default=workspace,
                 routes={"/skills/": catalog, "/state/": StateBackend()},
@@ -282,10 +294,10 @@ class AgentRuntime:
             if read_only:
                 kwargs["tools"] = [item for item in kwargs["tools"] if getattr(item, "name", getattr(item, "__name__", "")) in READ_TOOLS]
             # Narrow the already authorized set. Never register tools from model-supplied names.
-            writer_tools = getattr(workspace, "writer_tools", None)
-            if agent_name == "writer" and writer_tools is not None:
+            task_tools = getattr(workspace, "task_tools", None)
+            if agent_name == "general-purpose" and task_tools is not None:
                 kwargs["tools"] = [item for item in kwargs["tools"]
-                                   if getattr(item, "name", getattr(item, "__name__", "")) in writer_tools]
+                                   if getattr(item, "name", getattr(item, "__name__", "")) in task_tools]
             from app.skill_tools import SkillToolRegistry
 
             child_tools = SkillToolRegistry(self.settings).subagent_tools_for(selected, agent_name, workspace)

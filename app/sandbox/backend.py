@@ -16,7 +16,7 @@ from deepagents.backends.protocol import (
 from deepagents.backends.sandbox import BaseSandbox
 from langgraph.config import get_config
 
-from app.sandbox.edit_validation import UNCHANGED_EDIT, unchanged_edit
+from app.sandbox.edit_validation import UNCHANGED_EDIT, unchanged_edit, validate_write
 
 from app.errors import AppError, ErrorCode
 
@@ -226,6 +226,8 @@ class TencentSandboxBackend(BaseSandbox):
             _workspace_path(file_path)
         except ValueError as exc:
             return WriteResult(error=str(exc))
+        if error := validate_write(file_path, content):
+            return WriteResult(error=error)
         return super().write(file_path, content)
 
     @session_operation
@@ -236,6 +238,10 @@ class TencentSandboxBackend(BaseSandbox):
             return EditResult(error=str(exc))
         if unchanged_edit(old_string, new_string):
             return EditResult(error=UNCHANGED_EDIT)
+        if file_path.lower().endswith((".json", ".py")):
+            from app.sandbox.batch_edit import apply_edits
+            edits = [dict(old_string=old_string, new_string=new_string, replace_all=replace_all)]
+            return apply_edits(self, file_path, edits)
         return super().edit(file_path, old_string, new_string, replace_all)
 
     @session_operation
@@ -246,6 +252,15 @@ class TencentSandboxBackend(BaseSandbox):
         except ValueError as exc:
             return EditResult(error=str(exc))
         return apply_edits(self, file_path, edits)
+
+    @session_operation
+    def select_scenes(self, sandbox, file_path, source_ids):
+        from app.sandbox.batch_edit import apply_selection
+        try:
+            _workspace_path(file_path)
+        except ValueError as exc:
+            return EditResult(error=str(exc))
+        return apply_selection(self, file_path, source_ids)
 
     async def awrite(self, file_path, content):
         return await _run_file_tool(self.write, file_path, content)

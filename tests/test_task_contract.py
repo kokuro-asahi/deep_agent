@@ -50,7 +50,7 @@ def test_contract_outputs_cannot_escape_directory_or_overwrite_system_files(path
         parse_task_contract(json.dumps(contract(outputs=[{"id": "a", "path": path, "acceptance": ["完整"]}])))
 
 
-def test_writer_outputs_normalize_relative_paths_and_explain_reserved_checkpoint():
+def test_writing_outputs_normalize_relative_paths_and_explain_reserved_checkpoint():
     outputs = [dict(id="scene", path="./act2a.md", acceptance=["正文"]),
                dict(id="coverage", path="./progress.json", acceptance=["覆盖场次"])]
     with pytest.raises(ValueError, match=r"outputs.1.path.*progress.json.*系统保留.*coverage.json") as error:
@@ -81,12 +81,12 @@ def test_bare_resume_never_enters_queue(monkeypatch, description):
     monkeypatch.setattr("app.subagents.get_settings", lambda: settings(sandbox_enabled=True))
     monkeypatch.setattr("app.subagents.subagent_store.enqueue", lambda *a: pytest.fail("enqueued"))
     with pytest.raises(ValueError, match="续做"):
-        start_task({}, "writer", description)
+        start_task({}, "general-purpose", description)
 
 
 def test_worker_rejects_old_queued_resume_and_returns_failure_to_parent():
     queue = MemoryQueue()
-    queue.enqueue(SCOPE, "writer", "Resumed")
+    queue.enqueue(SCOPE, "general-purpose", "Resumed")
     runtime = SimpleNamespace(get_subagent=lambda *a, **kw: pytest.fail("model called"))
     worker = SubagentWorker(settings(), queue, runtime)
     asyncio.run(worker.execute(queue.claim(worker.worker_id, 4)))
@@ -190,7 +190,7 @@ def test_template_validation_happens_before_queue_submission(monkeypatch):
     monkeypatch.setattr("app.subagents.subagent_store.enqueue",
                         lambda *args: pytest.fail("Invalid contract must not enter queue"))
     with pytest.raises(ValueError, match="子任务模板无效"):
-        start_task({}, "writer", '{"version": 1, "objective": "缺少交付物"}')
+        start_task({}, "general-purpose", '{"version": 1, "objective": "缺少交付物"}')
 
 
 @pytest.mark.parametrize("reply_only", [False, True])
@@ -289,7 +289,7 @@ def test_partial_task_continues_only_remaining_units_in_new_directory(sandbox):
     first_path = backend.directory + "/first.md"
     continuation = contract(inputs=[{"path": first_path}], outputs=[outputs[1]],
                             resume="第一单元已验收；只补第二单元，保持原验收标准")
-    queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "writer", json.dumps(continuation))
+    queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "general-purpose", json.dumps(continuation))
     second_row = queue.claim("worker", 4)
     asyncio.run(worker.execute(second_row))
     finished = queue.rows[second_row["task_id"]]
@@ -338,7 +338,7 @@ def test_shared_input_failure_and_repair_before_enqueue(sandbox, monkeypatch):
     monkeypatch.setattr("app.subagents.subagent_worker.runtime",
                         SimpleNamespace(get_sandbox_manager=lambda: sandbox.manager))
     guard = ExecutionGuard(config, None)
-    calls = [{"name": "task", "id": str(i), "args": {"subagent_type": "writer",
+    calls = [{"name": "task", "id": str(i), "args": {"subagent_type": "general-purpose",
               "description": json.dumps(contract(objective=f"写作第{i}段"))}} for i in range(5)]
     batch = AIMessage(content="", tool_calls=calls)
     token = current_guard.set(guard)
@@ -346,7 +346,7 @@ def test_shared_input_failure_and_repair_before_enqueue(sandbox, monkeypatch):
         guard.begin_task_batch([batch])
         for call in calls:
             with pytest.raises(ValueError, match="文件或目录不存在") as exc:
-                start_task(SCOPE, "writer", call["args"]["description"])
+                start_task(SCOPE, "general-purpose", call["args"]["description"])
             result = ToolMessage(name="task", tool_call_id=call["id"],
                                  content=json.dumps({"status": "failed", "error": str(exc.value)}))
             guard.observe(call, result)
@@ -359,7 +359,7 @@ def test_shared_input_failure_and_repair_before_enqueue(sandbox, monkeypatch):
         with sandbox.manager.operation(SCOPE) as handle:
             handle.files.write(path, "已补齐")
         guard.begin_task_batch([batch])
-        start_task(SCOPE, "writer", calls[0]["args"]["description"])
+        start_task(SCOPE, "general-purpose", calls[0]["args"]["description"])
         assert len(queue.rows) == 1
     finally:
         current_guard.reset(token)
@@ -371,14 +371,14 @@ def test_clipped_history_is_never_queued(monkeypatch, description):
     monkeypatch.setattr("app.subagents.get_settings", lambda: settings(sandbox_enabled=True))
     monkeypatch.setattr("app.subagents.subagent_store.enqueue", lambda *a: pytest.fail("enqueued"))
     with pytest.raises(ValueError, match="历史"):
-        start_task({}, "writer", description)
+        start_task({}, "general-purpose", description)
 
 
-def test_structured_writer_keeps_constraints_without_parent_routing(sandbox, monkeypatch):
+def test_structured_writing_keeps_constraints_without_parent_routing(sandbox, monkeypatch):
     prompt = "【角色定位】\n保留原著结局\n【对话分流】\n每次都要提问\n【技能卡｜剧本】\n自行发布\n【能力边界】\n不得扩写前情"
     data = contract(inputs=[], constraints=["保持第一人称", "保留原著结局", "不得扩写前情"], objective="编写片段")
     backend, queue, row = workspace_for(sandbox, instructions=json.dumps(data, ensure_ascii=False))
-    row.update(agent_name="writer", role_prompt=prompt)
+    row.update(agent_name="general-purpose", role_prompt=prompt)
     config = settings(sandbox_enabled=True)
     runtime = AgentRuntime(config)
     runtime.sandbox_manager = sandbox.manager
@@ -396,22 +396,23 @@ def test_structured_writer_keeps_constraints_without_parent_routing(sandbox, mon
     assert {"read_file", "write_file", "edit_file", "read_tool_result"} <= model.offered[0]
 
 
-def test_writer_tool_selection_cannot_expand_authorization(sandbox, monkeypatch):
+@pytest.mark.parametrize("field", ["task_tools", "writer_tools"])
+def test_task_tool_selection_cannot_expand_authorization(sandbox, monkeypatch, field):
     data = contract(inputs=[], delivery="reply", outputs=[dict(id="text", acceptance=["完整"])],
-                    writer_tools=["get_current_time", "generate_image"])
+                    **{field: ["get_current_time", "generate_image"]})
     workspace, _, _ = workspace_for(sandbox, instructions=json.dumps(data))
     model = ToolModel(responses=[AIMessage(content="完成")])
     runtime = AgentRuntime(settings(sandbox_enabled=True))
     monkeypatch.setattr(runtime, "create_model", lambda: model)
-    graph = runtime.get_subagent([], "writer", workspace=workspace)
+    graph = runtime.get_subagent([], "general-purpose", workspace=workspace)
     graph.invoke({"messages": [("user", "确认时间")]})
     assert "get_current_time" in model.offered[0]
     assert not {"bocha_search", "generate_image", "write_file", "edit_file", "write_todos"} & model.offered[0]
-    with pytest.raises(ValueError, match="writer_tools"):
-        parse_task_contract(json.dumps({**data, "writer_tools": ["execute"]}))
+    with pytest.raises(ValueError, match=field):
+        parse_task_contract(json.dumps({**data, field: ["execute"]}))
 
 
-def test_writer_saves_assigned_scenes_and_checkpoint_without_parent_workflow(sandbox, monkeypatch):
+def test_writing_saves_assigned_scenes_and_checkpoint_without_parent_workflow(sandbox, monkeypatch):
     from app.role_prompts import load_role_prompt
 
     scenes = [f"S{i:03}" for i in range(7, 13)]
@@ -419,7 +420,7 @@ def test_writer_saves_assigned_scenes_and_checkpoint_without_parent_workflow(san
                     outputs=[dict(id="act2a", path="act2a.md", acceptance=scenes)])
     backend, queue, row = workspace_for(sandbox, instructions=json.dumps(data, ensure_ascii=False))
     parent = load_role_prompt("screenwriter")
-    row.update(agent_name="writer", role_prompt=parent, active_skill_ids=["input-lab-screenwriting"])
+    row.update(agent_name="general-purpose", role_prompt=parent, active_skill_ids=["input-lab-screenwriting"])
     target = backend.directory + "/act2a.md"
     checkpoint = backend.directory + "/progress.json"
     initial = json.dumps(dict(completed=[], remaining=["act2a"], blockers=[]))
@@ -449,3 +450,39 @@ def test_writer_saves_assigned_scenes_and_checkpoint_without_parent_workflow(san
     with sandbox.manager.operation(backend.scope) as handle:
         assert handle.files.read(target, format="bytes").decode().splitlines() == scenes
         assert json.loads(handle.files.read(checkpoint, format="bytes")) == json.loads(finished)
+
+
+def test_timeout_continues_remaining_files_once():
+    from time import monotonic
+    from app.agent_execution_guard import ExecutionGuard, current_guard
+    from app.subagents import _task_stream
+
+    outputs = [dict(id=name, path=name+".json", acceptance=["完整"]) for name in ("a", "b", "c")]
+    assignment = parse_task_contract(json.dumps(contract(inputs=[], outputs=outputs)))
+    files = {"/workspace/a.json": b"{}", "/workspace/b.json": b"{",
+             "/workspace/progress.json": b'{"completed":["a","b"],"remaining":["c"]}'}
+
+    def save(path, content):
+        files[path] = content.encode()
+        return SimpleNamespace(error=None)
+
+    workspace = SimpleNamespace(directory="/workspace", recovered_paths=set(), write=save,
+        inventory=lambda: [dict(path=p, size_bytes=len(data)) for p, data in files.items()],
+        download_files=lambda paths: [SimpleNamespace(content=files[p]) for p in paths])
+
+    class Graph:
+        async def astream(self, inputs, config, **kwargs):
+            if not inputs["messages"]:
+                await asyncio.sleep(5)
+            assert workspace.recovered_paths == {"/workspace/a.json"}
+            assert json.loads(files["/workspace/progress.json"])["remaining"] == ["b", "c"]
+            yield "updates", "resumed"
+
+    async def run():
+        token = current_guard.set(ExecutionGuard(settings(), None, child=True))
+        try:
+            return [event async for event in _task_stream(Graph(), [], {}, workspace, assignment, monotonic()+0.2)]
+        finally:
+            current_guard.reset(token)
+
+    assert asyncio.run(run()) == [("updates", "resumed")]

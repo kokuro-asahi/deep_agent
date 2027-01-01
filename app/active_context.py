@@ -5,12 +5,27 @@ from urllib.parse import urldefrag
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from app.task_contract import TASK_HISTORY_PREFIX, parse_task_contract
+from app.config import Settings
+from app.task_contract import HISTORY_ARGUMENT, TASK_HISTORY_PREFIX, parse_task_contract
 
 ARG_FIELDS = {
     "write_file": ("content",), "edit_file": ("old_string", "new_string"),
     "batch_edit_file": ("edits",), "execute": ("command",),
 }
+RESULT_NOTICE = "字符，已缩略。仅需核对细节时用 read_tool_result(result_id="
+
+
+def has_clipped_arguments(name, args):
+    if name == "batch_edit_file":
+        edits = args.get("edits")
+        return isinstance(edits, list) and any(
+            isinstance(edit, dict) and has_clipped_arguments("edit_file", edit) for edit in edits
+        )
+    for key in ARG_FIELDS.get(name, ()):
+        value = args.get(key)
+        if isinstance(value, str) and (HISTORY_ARGUMENT.search(value) or RESULT_NOTICE in value):
+            return True
+    return False
 
 
 def search_view(message, seen, old):
@@ -79,14 +94,11 @@ def compact_call(call, obsolete_plan, result=None, batch_id=None):
         return task_history(call, result, batch_id)
     if obsolete_plan:
         return {**call, "args": {"todos": []}}
-    updates = {}
-    for key in ARG_FIELDS.get(call["name"], ()):
-        value = args.get(key)
-        if isinstance(value, str) and len(value) > 320:
-            updates[key] = value[:120] + f"…[历史参数共{len(value)}字符，已缩略]"
-        elif key == "edits" and isinstance(value, list) and len(str(value)) > 320:
-            updates[key] = []
-    return {**call, "args": {**args, **updates}} if updates else call
+    if call["name"] not in ARG_FIELDS:
+        return call
+    # Keep the native ID for the paired receipt, without a replayable payload.
+    return {**call, "args": {key: value for key, value in args.items()
+                             if key not in ARG_FIELDS[call["name"]]}}
 
 
 def result_limit(call, checked):
@@ -105,15 +117,19 @@ def result_limit(call, checked):
     return 2000
 
 
-def active_messages(messages, preview, retained_end=0, checked=None):
+def active_messages(messages, preview, retained_end=0, checked=None, repair=None, recovering=False):
     # Walk backwards so newer evidence wins. A parallel batch counts as one turn.
     view = list(messages)
     checked = set(checked or ())
+    repair = repair or {}
     turns = 0
     results = {}
     seen_hits = set()
     latest_plan = False
     successful = set()
+    # Retain the newest unique source ranges and synthesis within a bounded working set.
+    remaining = Settings.active_context_retain_chars
+    retained = set()
     for i in range(len(view) - 1, -1, -1):
         msg = view[i]
         if isinstance(msg, ToolMessage):
@@ -124,7 +140,7 @@ def active_messages(messages, preview, retained_end=0, checked=None):
         old = turns >= 2
         turns += 1
         calls = []
-        batch_id = msg.id or next((c.get("id") for c in msg.tool_calls if c["name"] == "task"), None)
+        batch_id = next((c.get("id") for c in msg.tool_calls if c["name"] == "task"), None) or msg.id
         for call in msg.tool_calls:
             index = results.pop(call.get("id"), None)
             if index is None:
@@ -153,15 +169,35 @@ def active_messages(messages, preview, retained_end=0, checked=None):
                 result = result.model_copy(update={"content": "历史计划已由更新的清单替代。"})
             elif success and name == "bocha_search" and isinstance(result.content, str):
                 result = search_view(result, seen_hits, old)
-            calls.append(compact_call(call, obsolete, result, batch_id) if success and (old or obsolete) else call)
+            compact = (old or obsolete) and (success or name in ARG_FIELDS)
+            if name in ARG_FIELDS and (recovering or has_clipped_arguments(name, call["args"])):
+                compact = True
+            calls.append(compact_call(call, obsolete, result, batch_id) if compact else call)
             if old and index >= retained_end:
-                result = preview(result, result_limit(call, checked))
+                path = str(call["args"].get("file_path", ""))
+                source = (name == "read_file" and (
+                    path.endswith("/SKILL.md") or
+                    (path.startswith(("/workspace/inputs/", "/workspace/parsed/")) and path.endswith("/document.md"))))
+                repair_read = (name == "read_file" and path.startswith("/workspace/")
+                               and path.rsplit("/", 1)[-1] in repair.get("files", ()))
+                if not success and repair.get("result_id") in (result.id, result.tool_call_id) and repair:
+                    result = preview(result, 4000)
+                elif (success and (source or repair_read or name == "process_long_document") and
+                        signature not in retained and len(result.text) <= remaining):
+                    retained.add(signature)
+                    remaining -= len(result.text)
+                else:
+                    result = preview(result, result_limit(call, checked))
             view[index] = result
         # Leave provider-native signed content blocks intact.
         if calls != msg.tool_calls and (isinstance(msg.content, str) or not msg.content):
             extra = dict(msg.additional_kwargs)
             extra.pop("tool_calls", None)
             updates = {"tool_calls": calls, "additional_kwargs": extra}
+            if all(c["name"] in ARG_FIELDS for c in calls):
+                sizes = {c["id"]: len(c["args"]["content"]) for c in msg.tool_calls
+                         if isinstance(c["args"].get("content"), str)}
+                updates["response_metadata"] = {**msg.response_metadata, "operation_sizes": sizes}
             if hasattr(msg, "tool_call_chunks"):
                 updates["tool_call_chunks"] = []
             view[i] = msg.model_copy(update=updates)

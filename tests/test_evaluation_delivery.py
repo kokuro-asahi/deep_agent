@@ -109,7 +109,7 @@ def smoke(tmp_path):
     if Path("/opt/ms-playwright").is_dir():
         env.pop("PLAYWRIGHT_BROWSERS_PATH", None)
         env["XDG_CACHE_HOME"] = str(tmp_path / "empty-cache")
-    tv = json.loads(subprocess.check_output([sys.executable, TV / "build_report.py", tmp_path], env=env))
+    tv = json.loads(subprocess.check_output([sys.executable, TV / "build_report.py", "."], cwd=tmp_path, env=env))
     for result, suffixes in [(character, [".pdf"]), (tv, [".pdf", ".md"])]:
         assert result["status"] == "succeeded"
         assert result["pages"] >= 4
@@ -120,6 +120,7 @@ def smoke(tmp_path):
         assert all(f.is_file() for f in files)
         assert "归途" in PdfReader(files[0]).pages[0].extract_text()
         if result is tv:
+            assert manifest.is_absolute() and all(path.is_absolute() for path in files)
             assert result["pages"] == 15
             assert "第一场见面" in files[1].read_text(encoding="utf-8")
             subprocess.check_output([sys.executable, TV / "analyze_tv_script.py", files[0]])

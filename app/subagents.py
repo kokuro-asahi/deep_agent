@@ -51,9 +51,8 @@ def _tool_log_summary(call):
 
 
 SUBAGENTS = {
-    "general-purpose": {"name": "通用执行", "description": "执行边界明确的独立综合任务；当研究、写作、评审均不适用时选择。"},
+    "general-purpose": {"name": "通用执行", "description": "根据给定材料和约束完成写作、文件交付或其他独立综合任务。"},
     "researcher": {"name": "资料研究", "description": "收集与核查事实、整理来源和证据；不生成图片或 PPT。"},
-    "writer": {"name": "内容撰写", "description": "根据给定材料和约束交付文案、剧本、方案或已启用技能支持的文件。"},
     "reviewer": {"name": "检查评审", "description": "审查提供的草稿与验收标准，交付评审意见；不覆盖原稿。"},
 }
 READ_TOOLS = {"get_current_time", "bocha_search"}
@@ -241,6 +240,81 @@ def _novel_chunk_text(workspace, source):
     return text if len(text) <= 20_000 else None
 
 
+def _resume_files(workspace, contract):
+    """Keep only declared, checkpointed outputs whose files still pass basic validation."""
+    from app.sandbox.edit_validation import validate_write
+
+    progress_path = workspace.directory + "/progress.json"
+    progress = workspace.download_files([progress_path])[0]
+    try:
+        record = json.loads(progress.content or b"{}")
+    except ValueError:
+        record = {}
+    declared = record.get("completed") if isinstance(record, dict) else None
+    declared = declared if isinstance(declared, list) else []
+    files = {item["path"]: item["size_bytes"] for item in workspace.inventory()}
+    done, remaining = [], []
+    for item in contract.outputs:
+        path = workspace.directory + "/" + item.path
+        valid = item.id in declared and bool(files.get(path))
+        if valid and path.lower().endswith((".json", ".py")):
+            raw = workspace.download_files([path])[0].content
+            try:
+                valid = bool(raw) and not validate_write(path, raw.decode("utf-8"))
+            except UnicodeError:
+                valid = False
+        if valid:
+            workspace.recovered_paths.add(path)
+            done.append(item.id)
+        else:
+            remaining.append(item.id)
+    checkpoint = dict(completed=done, remaining=remaining, blockers=record.get("blockers", [])
+                      if isinstance(record, dict) else [])
+    saved = workspace.write(progress_path, json.dumps(checkpoint, ensure_ascii=False))
+    if saved.error:
+        raise RuntimeError("续做进度保存失败：" + saved.error)
+    return checkpoint
+
+
+async def _task_stream(graph, messages, config, workspace, contract, deadline):
+    from app.agent import join_thread
+
+    structured = workspace is not None and contract is not None and contract.delivery == "file"
+    reserve = max(0, deadline - monotonic()) * 0.15 if structured else 0
+    guard = current_guard.get()
+    if reserve:
+        guard.checkpoint_at = deadline - reserve * 2
+    stream = graph.astream({"messages": messages}, config, stream_mode=["messages", "updates"])
+    if not reserve:
+        async for event in stream:
+            yield event
+        return
+
+    # Keep the original worker lease, budget and hard deadline across one fresh graph invocation.
+    while True:
+        timer = asyncio.timeout(max(0, deadline - reserve - monotonic()))
+        try:
+            async with timer:
+                event = await anext(stream)
+        except StopAsyncIteration:
+            return
+        except TimeoutError:
+            if not timer.expired():
+                raise
+            break
+        yield event
+
+    check_cancelled()
+    guard.checkpoint_at = None
+    checkpoint = await join_thread(_resume_files, workspace, contract)
+    resume = ("已进入限时续做，先核对当前 progress.json，忽略最初的进度示例。"
+              "completed 文件已保护，只补 remaining，复用已保存草稿。全部完成时直接自检并交接。"
+              "当前进度数据：" + json.dumps(checkpoint, ensure_ascii=False))
+    resumed = [*messages, {"role": "user", "content": resume}]
+    async for event in graph.astream({"messages": resumed}, config, stream_mode=["messages", "updates"]):
+        yield event
+
+
 class SubagentWorker:
     def __init__(self, settings=None, store=None, agent_runtime=None):
         self.settings = settings or get_settings()
@@ -405,10 +479,12 @@ class SubagentWorker:
                             raise ValueError("子任务进度文件创建失败：" + saved.error)
                 elif contract is not None:
                     raise ValueError("结构化任务缺少有效的沙箱工作区")
-                graph = agent_runtime.get_subagent(row["active_skill_ids"], row["agent_name"],
+                # Tasks queued before the writing role was merged can still finish.
+                agent_name = "general-purpose" if row["agent_name"] == "writer" else row["agent_name"]
+                graph = agent_runtime.get_subagent(row["active_skill_ids"], agent_name,
                                                   **(model_options or {}),
                                                   **({"workspace": workspace} if workspace else {}))
-                instructions = load_subagent_prompt(row["agent_name"])
+                instructions = load_subagent_prompt(agent_name)
                 if workspace:
                     if reply_only:
                         instructions += "\n\n本任务仅回复，直接在最终回复交付完整内容，无需写入文件或更新进度。"
@@ -425,7 +501,7 @@ class SubagentWorker:
                                 f"\n{workspace.directory}/progress.json 已创建，使用 edit_file 更新，勿重复 write_file。"
                                 f"初始内容：{json.dumps(checkpoint, ensure_ascii=False)}。"
                                 f"仅在全部文件保存并自检通过后更新为：{json.dumps(finished, ensure_ascii=False)}。"
-                                "有缺口时保留 remaining 并记录 blockers。"
+                                "每完成一项就更新 completed 和 remaining，有缺口时记录 blockers。"
                             )
                     instructions += "非授权目录不可搜索。grep 的 path 直接填下列完整文件路径，失败时改用 read_file 分段读取。无 execute 工具。"
                     instructions += f"\n获准读取的输入材料：{json.dumps(workspace.inputs, ensure_ascii=False)}。"
@@ -445,14 +521,9 @@ class SubagentWorker:
                             {"role": "user", "content": task_message}]
                 progress = "正在执行"
                 async with asyncio.timeout(max(0, deadline - monotonic())):
-                    async for mode, event in graph.astream(
-                        # A model/tool round traverses summarization, refusal
-                        # and budget hooks too. Leave room for every permitted
-                        # call plus the final text-only handoff.
-                        {"messages": messages}, {"callbacks": [monitor, timings],
-                                                 "recursion_limit": max(50, tool_limit * 8 + 16) if tool_limit > 0 else 1000},
-                        stream_mode=["messages", "updates"],
-                    ):
+                    config = {"callbacks": [monitor, timings],
+                              "recursion_limit": max(50, tool_limit * 8 + 16) if tool_limit > 0 else 1000}
+                    async for mode, event in _task_stream(graph, messages, config, workspace, contract, deadline):
                         if mode != "updates":
                             continue
                         for update in event.values():

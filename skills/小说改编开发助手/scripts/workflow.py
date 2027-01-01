@@ -120,7 +120,7 @@ def run(stage, root, batch_size=None):
               "tags 每项使用 label、sentiment（positive/neutral/negative）、tier（整数 1–3），不用 weight。")
         if (root / "analysis.json").exists():
             print("填写 overview.json、adaptation.json、public_opinion.json、analysis.json。"
-                  "填好 analysis.json 的 plot_takeaway 和 scene_takeaway。最后两章由 deliver 自动生成，不要手写 plot_points.json 或 key_scenes.json。")
+                  "保留全部场景，全书 must_keep=true 最多 12 场，可用 select_novel_scenes 设置完整名单。填好 analysis.json 的 plot_takeaway 和 scene_takeaway。最后两章由 deliver 自动生成，不要手写 plot_points.json 或 key_scenes.json。")
         else:
             print("沿用已有五份报告 JSON，完成后执行 deliver。")
     else:

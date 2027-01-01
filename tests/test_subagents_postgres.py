@@ -47,16 +47,16 @@ SCOPE = {"user_id": "alice", "thread_id": "chat", "context_version": 1, "active_
 def test_native_task_call_id_is_idempotent(queue_database):
     queue, pool = queue_database
     scope = {**SCOPE, "run_id": "parent", "tool_call_id": "native_call"}
-    first = queue.enqueue(scope, "writer", "写作任务")
-    repeated = queue.enqueue(scope, "writer", "写作任务")
+    first = queue.enqueue(scope, "general-purpose", "写作任务")
+    repeated = queue.enqueue(scope, "general-purpose", "写作任务")
     assert first["task_id"] == repeated["task_id"]
     assert len(queue.list("alice", "chat", 1)) == 1
 
 
 def test_atomic_claims_and_ownership(queue_database):
     queue, pool = queue_database
-    first = queue.enqueue(SCOPE, "writer", "任务一")
-    queue.enqueue(SCOPE, "writer", "任务二")
+    first = queue.enqueue(SCOPE, "general-purpose", "任务一")
+    queue.enqueue(SCOPE, "general-purpose", "任务二")
     with ThreadPoolExecutor(max_workers=2) as executor:
         claimed = list(executor.map(lambda worker: queue.claim(worker, 2), ["worker1", "worker2"]))
     assert len({row["task_id"] for row in claimed}) == 2
@@ -72,16 +72,16 @@ def test_atomic_claims_and_ownership(queue_database):
 
 def test_lease_expiry_and_context_reset(queue_database):
     queue, pool = queue_database
-    expired = queue.enqueue(SCOPE, "writer", "进程中断")
+    expired = queue.enqueue(SCOPE, "general-purpose", "进程中断")
     queue.claim("old_worker", 4)
     with pool.connection() as conn:
         conn.execute("UPDATE agent_subtasks SET lease_until=now()-interval '1 second' WHERE task_id=%s", (expired["task_id"],))
         conn.commit()
     assert queue.claim("new_worker", 4) is None
     assert queue.get("alice", "chat", 1, expired["task_id"])["status"] == "failed"
-    active = queue.enqueue(SCOPE, "writer", "旧上下文运行中")
+    active = queue.enqueue(SCOPE, "general-purpose", "旧上下文运行中")
     queue.claim("worker", 4)
-    queued = queue.enqueue(SCOPE, "writer", "旧上下文排队中")
+    queued = queue.enqueue(SCOPE, "general-purpose", "旧上下文排队中")
     with pool.connection() as conn:
         conn.execute("UPDATE agent_threads SET context_version=2 WHERE user_id='alice'")
         conn.commit()
@@ -94,7 +94,7 @@ def test_lease_expiry_and_context_reset(queue_database):
     assert finished["status"] == "cancelled"
     assert finished["result"] == finished["error"] == ""
     with pytest.raises(ValueError, match="重置"):
-        queue.enqueue(SCOPE, "writer", "过期会话分派")
+        queue.enqueue(SCOPE, "general-purpose", "过期会话分派")
 
 
 def test_sandbox_tasks_are_pinned_and_files_survive_completion(queue_database):
@@ -129,13 +129,13 @@ def test_pending_sandbox_task_expires_with_owner_and_parent_shutdown_cancels(que
     scope = {**SCOPE, "run_id": "parent", "sandbox_worker_id": "owner"}
     with pool.connection() as conn:
         conn.execute("INSERT INTO agent_session_runs VALUES ('alice','chat','parent')")
-    expired = queue.enqueue(scope, "writer", "进程中断")
+    expired = queue.enqueue(scope, "general-purpose", "进程中断")
     with pool.connection() as conn:
         conn.execute("UPDATE agent_subtasks SET lease_until=now()-interval '1 second' WHERE task_id=%s", (expired["task_id"],))
     queue.heartbeat("owner", [])
     assert queue.claim("owner", 4) is None
     assert queue.get("alice", "chat", 1, expired["task_id"])["status"] == "failed"
-    active = queue.enqueue(scope, "writer", "运行中")
+    active = queue.enqueue(scope, "general-purpose", "运行中")
     queue.claim("owner", 4)
     pending = queue.enqueue(scope, "researcher", "排队中")
     queue.stop_sandbox_parent("parent", "owner")
@@ -153,7 +153,7 @@ def test_monitor_is_scoped_and_terminal_snapshot_wins(queue_database):
     from app.subagent_store import public_task
 
     queue, _ = queue_database
-    row = queue.enqueue(SCOPE, "writer", "写作任务")
+    row = queue.enqueue(SCOPE, "general-purpose", "写作任务")
     task_id = row["task_id"]
     queue.claim("worker", 4)
     queue.save_monitor(task_id, "other", {"phase": "tools"})
@@ -171,10 +171,10 @@ def test_user_concurrency_across_threads_and_workers(queue_database):
     queue, pool = queue_database
     with pool.connection() as conn:
         conn.execute("INSERT INTO agent_threads VALUES ('alice', 'other', 1)")
-    queue.enqueue(SCOPE, "writer", "first")
+    queue.enqueue(SCOPE, "general-purpose", "first")
     for i in range(33):
-        queue.enqueue({**SCOPE, "thread_id": "other"}, "writer", str(i))
-    queue.enqueue({**SCOPE, "user_id": "bob"}, "writer", "independent")
+        queue.enqueue({**SCOPE, "thread_id": "other"}, "general-purpose", str(i))
+    queue.enqueue({**SCOPE, "user_id": "bob"}, "general-purpose", "independent")
     with ThreadPoolExecutor(max_workers=4) as executor:
         rows = list(executor.map(lambda i: queue.claim(f"worker{i}", 1), range(4)))
     assert sorted(row["user_id"] for row in rows if row) == ["alice", "bob"]
@@ -190,11 +190,11 @@ def test_user_concurrency_across_threads_and_workers(queue_database):
 @pytest.mark.parametrize("status,terminal", [("running", "failed"), ("cancelling", "cancelled")])
 def test_orphan_lease_releases_capacity(queue_database, status, terminal):
     queue, pool = queue_database
-    orphan = queue.enqueue(SCOPE, "writer", "结束状态写入失败")["task_id"]
+    orphan = queue.enqueue(SCOPE, "general-purpose", "结束状态写入失败")["task_id"]
     queue.claim("worker", 2)
-    live = queue.enqueue(SCOPE, "writer", "正常运行")["task_id"]
+    live = queue.enqueue(SCOPE, "general-purpose", "正常运行")["task_id"]
     queue.claim("worker", 2)
-    waiting = queue.enqueue(SCOPE, "writer", "等待额度")["task_id"]
+    waiting = queue.enqueue(SCOPE, "general-purpose", "等待额度")["task_id"]
     assert queue.claim("worker", 2) is None
     with pool.connection() as conn:
         conn.execute("UPDATE agent_subtasks SET status=%s, lease_until=now()-interval '1 second' WHERE task_id=%s",

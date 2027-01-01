@@ -77,7 +77,7 @@
       "分组": "03 子任务",
       "北京时间": "2026-12-30T14:32:28",
       "执行方或任务ID": "sub_02",
-      "项目": "writer",
+      "项目": "general-purpose",
       "状态": "completed",
       "秒": 39.0,
       "详情": {
@@ -946,7 +946,7 @@
       "耗时秒": 35.0,
       "重点": "子任务",
       "执行方": "子2",
-      "动作": "writer",
+      "动作": "general-purpose",
       "状态": "completed",
       "首个有效块前秒": null,
       "首块后秒": null,
@@ -1280,7 +1280,7 @@
       "参数编号": 6,
       "返回编号": 3,
       "回调": "tool.call.completed",
-      "命令或参数预览": "{\"subagent_type\": \"writer\"}",
+      "命令或参数预览": "{\"subagent_type\": \"general-purpose\"}",
       "返回字符数": 23,
       "返回预览": "{\"status\": \"completed\"}",
       "工具毫秒": 39500,
@@ -1444,7 +1444,7 @@
         "sequence": 5,
         "created_at": "2026-12-30T14:32:28+08:00",
         "event": "tool.call.started",
-        "payload": "{\"arguments\": {\"subagent_type\": \"writer\"}, \"tool_type\": \"task\", \"tool_call_id\": \"task_1\"}",
+        "payload": "{\"arguments\": {\"subagent_type\": \"general-purpose\"}, \"tool_type\": \"task\", \"tool_call_id\": \"task_1\"}",
         "truncated": false
       },
       {

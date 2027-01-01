@@ -37,13 +37,29 @@ def test_history_before_summary():
     raw += pair(4, "execute", "b" * 6000)
     result = view(raw)
     assert result[0] is raw[0] and result[-4:] == raw[-4:]
-    assert len(result[1].tool_calls[0]["args"]["content"]) < 320
+    assert result[1].tool_calls[0]["args"] == {"file_path": "/x"}
     assert len(raw[1].tool_calls[0]["args"]["content"]) == 9000
     assert len(result[4].text) <= 2000 and len(raw[4].text) == 7000
     assert result[3].tool_calls[0]["id"] == result[4].tool_call_id
     stats = context_stats([result])
     assert stats["chars"]["skill"] == len(result[4].text)
     assert stats["estimated_tokens"]["tool_args"] > 0 and "保留要求" not in str(stats)
+
+
+def test_repair_view_retains_target_and_latest_error_within_budget(monkeypatch):
+    from app.active_context import active_messages
+    from app.config import Settings
+    from app.summary_tools import _preview
+
+    monkeypatch.setattr(Settings, "active_context_retain_chars", 6000)
+    path = "/workspace/tv-evaluation/task-001/parts/meta.json"
+    raw = pair(1, "execute", "meta.json 缺字段" * 220, True, command="x" * 600)
+    raw += pair(2, "read_file", "待修复" * 1400, file_path=path)
+    raw += pair(3, "ls", "ok") + pair(4, "ls", "ok")
+    result = active_messages(raw, _preview, repair={"result_id": "1", "files": ["meta.json"]})
+    assert result[1].text == raw[1].text and result[3].text == raw[3].text
+    assert "command" not in result[0].tool_calls[0]["args"]
+    assert len(raw[0].tool_calls[0]["args"]["command"]) == 600
 
 
 def test_search_replay_and_original_pages():
@@ -181,3 +197,19 @@ def test_short_structured_tasks_remain_distinct_across_batches():
         refs = [json.loads(c["args"]["description"].removeprefix(TASK_HISTORY_PREFIX)) for c in message.tool_calls]
         assert {r["batch_id"] for r in refs} == {f"chunk_{batch}_0"}
         assert [r["units"] for r in refs] == [[f"chunk_{batch}_{i}"] for i in range(4)]
+
+
+def test_compacted_parallel_writes_become_records_only_in_final_view():
+    from app.request_view import operation_records
+
+    first = pair(1, "write_file", "saved", file_path="/workspace/x", content="稿" * 400)
+    second = pair(2, "edit_file", "ok", file_path="/workspace/y", old_string="甲", new_string="乙")
+    first[0].tool_calls.extend(second[0].tool_calls)
+    raw = first + second[1:] + pair(3, "ls", "ok") + pair(4, "ls", "ok")
+    compact = view(raw)
+    assert len(compact) == len(raw)
+    result = operation_records(compact)
+    assert not result[0].tool_calls and result[1:] == raw[3:]
+    assert "/workspace/x" in result[0].text and "400" in result[0].text
+    assert all(token not in result[0].text for token in ("历史参数共", "稿", "甲", "乙"))
+    assert raw[0].tool_calls[0]["args"]["content"] == "稿" * 400

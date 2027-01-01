@@ -142,6 +142,30 @@ class Settings:
     agent_model: str = getenv("AGENT_MODEL") or getenv("MODEL", "qwen-plus")
     agent_models: tuple[str, ...] = tuple(_csv_env(getenv("AGENT_MODELS")))
     agent_model_configs: tuple[ModelProfile, ...] = _model_profiles_env(getenv("AGENT_MODEL_CONFIGS"))
+
+    long_document_split_threshold: int = max(1, _int_env("LONG_DOCUMENT_SPLIT_THRESHOLD", 50000))
+    long_document_chunk_chars: int = max(1000, _int_env("LONG_DOCUMENT_CHUNK_CHARS", 20000))
+    long_document_max_calls: int = max(1, _int_env("LONG_DOCUMENT_MAX_CALLS", 32))
+    long_document_summary_chars: int = max(1, _int_env("LONG_DOCUMENT_SUMMARY_CHARS", 3000))
+    long_document_extract_chars: int = max(1, _int_env("LONG_DOCUMENT_EXTRACT_CHARS", 12000))
+    long_document_merge_chars: int = max(1, _int_env("LONG_DOCUMENT_MERGE_CHARS", 12000))
+    long_document_merge_group_size: int = max(2, _int_env("LONG_DOCUMENT_MERGE_GROUP_SIZE", 4))
+
+    document_memory_query_limit: int = max(1, _int_env("DOCUMENT_MEMORY_QUERY_LIMIT", 10))
+    document_memory_query_chars: int = max(1, _int_env("DOCUMENT_MEMORY_QUERY_CHARS", 4000))
+    document_evidence_chars: int = max(1, _int_env("DOCUMENT_EVIDENCE_CHARS", 3000))
+    document_memory_max_jobs: int = max(1, _int_env("DOCUMENT_MEMORY_MAX_JOBS", 8))
+    active_context_retain_chars: int = max(0, _int_env("ACTIVE_CONTEXT_RETAIN_CHARS", 40000))
+
+    long_writing_max_target_chars: int = max(100, _int_env("LONG_WRITING_MAX_TARGET_CHARS", 6000))
+    long_writing_target_chars: int = min(long_writing_max_target_chars,
+                                         max(100, _int_env("LONG_WRITING_TARGET_CHARS", 2000)))
+    long_writing_max_sections: int = max(2, _int_env("LONG_WRITING_MAX_SECTIONS", 200))
+    long_writing_max_calls: int = max(1, _int_env("LONG_WRITING_MAX_CALLS", 12))
+    long_writing_previous_chars: int = max(0, _int_env("LONG_WRITING_PREVIOUS_CHARS", 900))
+    long_writing_state_chars: int = max(1, _int_env("LONG_WRITING_STATE_CHARS", 800))
+    long_writing_max_retries: int = max(0, _int_env("LONG_WRITING_MAX_RETRIES", 1))
+
     agent_summary_trigger_tokens: int = max(1, _int_env("AGENT_SUMMARY_TRIGGER_TOKENS", 100000))
     agent_filesystem_root: str = getenv("AGENT_FILESYSTEM_ROOT", str(PROJECT_ROOT))
     agent_skills_paths: tuple[str, ...] = tuple(_csv_env(getenv("AGENT_SKILLS_PATHS"), "skills"))

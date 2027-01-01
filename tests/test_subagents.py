@@ -18,7 +18,7 @@ from app.config import Settings
 from app.main import create_app
 from app.runtime import AgentRuntime
 from app.schemas import CurrentUser
-from app.subagents import CONTROL_TOOLS, SubagentWorker, load_subagent_prompt
+from app.subagents import CONTROL_TOOLS, SUBAGENTS, SubagentWorker, load_subagent_prompt
 
 
 class MemoryQueue:
@@ -109,10 +109,12 @@ SCOPE = {"user_id": "alice", "thread_id": "chat", "context_version": 1, "run_id"
          "active_skill_ids": [], "role_prompt": "沿用角色约束"}
 
 
-def test_worker_ignores_legacy_parent_role_and_keeps_task_requirements():
+@pytest.mark.parametrize("queued_role", ["general-purpose", "writer"])
+def test_worker_ignores_legacy_parent_role_and_keeps_task_requirements(queued_role):
+    assert "writer" not in SUBAGENTS
     queue = MemoryQueue()
     task = "仅整理第一章的人物关系，每条附原文依据。"
-    queue.enqueue(SCOPE, "writer", task)
+    queue.enqueue(SCOPE, queued_role, task)
     received = []
 
     class ChildGraph:
@@ -120,11 +122,15 @@ def test_worker_ignores_legacy_parent_role_and_keeps_task_requirements():
             received.extend(inputs["messages"])
             yield "updates", {"model": {"messages": [AIMessage(content="完成")]}}
 
-    worker = SubagentWorker(settings(), queue, SimpleNamespace(get_subagent=lambda skills, name: ChildGraph()))
+    def get_subagent(skills, name):
+        assert name == "general-purpose"
+        return ChildGraph()
+
+    worker = SubagentWorker(settings(), queue, SimpleNamespace(get_subagent=get_subagent))
     asyncio.run(worker.execute(queue.claim(worker.worker_id, 1)))
     system, user = received
     assert system["role"] == "system"
-    assert load_subagent_prompt("writer") in system["content"]
+    assert load_subagent_prompt("general-purpose") in system["content"]
     assert SCOPE["role_prompt"] not in system["content"]
     assert user == {"role": "user", "content": task}
 
@@ -143,7 +149,7 @@ def test_parent_dispatches_parallel_tasks_waits_and_synthesizes(monkeypatch, str
     monkeypatch.setattr("app.subagents.get_settings", lambda: settings())
     monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
     descriptions = ["研究甲", "撰写乙", "撰写丙", "撰写丁"][:task_count]
-    calls = [{"name": "task", "args": {"subagent_type": "researcher" if index == 0 else "writer",
+    calls = [{"name": "task", "args": {"subagent_type": "researcher" if index == 0 else "general-purpose",
               "description": description}, "id": chr(ord("a") + index)}
              for index, description in enumerate(descriptions)]
     parent_model = ToolModel(responses=[
@@ -204,7 +210,7 @@ def test_parent_dispatches_parallel_tasks_waits_and_synthesizes(monkeypatch, str
 def test_worker_stops_invalidated_task_while_other_task_completes():
     queue = MemoryQueue()
     first = queue.enqueue(SCOPE, "researcher", "过期上下文任务")
-    queue.enqueue(SCOPE, "writer", "继续我")
+    queue.enqueue(SCOPE, "general-purpose", "继续我")
 
     class ChildGraph:
         async def astream(self, inputs, config, **kwargs):
@@ -238,7 +244,7 @@ def test_native_task_context_invalidation_returns_terminal_result_to_parent(monk
     monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
     model = ToolModel(responses=[
         AIMessage(content="", tool_calls=[{"name": "task", "args": {
-            "subagent_type": "writer", "description": "旧上下文任务"}, "id": "stale-context"}]),
+            "subagent_type": "general-purpose", "description": "旧上下文任务"}, "id": "stale-context"}]),
         AIMessage(content="旧上下文任务已停止"),
     ])
     runtime = AgentRuntime(settings())
@@ -278,7 +284,7 @@ def test_dependent_native_tasks_start_after_previous_result_returns(monkeypatch)
     monkeypatch.setattr("app.subagents.get_settings", lambda: settings())
     monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
     model = ToolModel(responses=[
-        AIMessage(content="", tool_calls=[{"name": "task", "args": {"subagent_type": "writer", "description": "写作"}, "id": "draft"}]),
+        AIMessage(content="", tool_calls=[{"name": "task", "args": {"subagent_type": "general-purpose", "description": "写作"}, "id": "draft"}]),
         AIMessage(content="", tool_calls=[{"name": "task", "args": {"subagent_type": "reviewer", "description": "检查实际草稿：成稿"}, "id": "review"}]),
         AIMessage(content="完整成稿与评审已汇总"),
     ])
@@ -297,7 +303,7 @@ def test_dependent_native_tasks_start_after_previous_result_returns(monkeypatch)
             if self.name == "reviewer":
                 assert queue.rows["sub_1"]["status"] == "completed"
                 assert "成稿" in inputs["messages"][-1]["content"]
-            yield "updates", {"model": {"messages": [AIMessage(content="成稿" if self.name == "writer" else "检查通过")]}}
+            yield "updates", {"model": {"messages": [AIMessage(content="成稿" if self.name == "general-purpose" else "检查通过")]}}
 
     worker = SubagentWorker(settings(), queue, SimpleNamespace(get_subagent=lambda skills, name: Graph(name)))
 
@@ -311,12 +317,12 @@ def test_dependent_native_tasks_start_after_previous_result_returns(monkeypatch)
             await worker.stop()
 
     asyncio.run(run())
-    assert order == ["writer", "reviewer"]
+    assert order == ["general-purpose", "reviewer"]
 
 
 def test_worker_reports_timeout_and_preserves_progress():
     queue = MemoryQueue()
-    row = queue.enqueue(SCOPE, "writer", "慢任务")
+    row = queue.enqueue(SCOPE, "general-purpose", "慢任务")
     queue.claim("worker", 4)
 
     class SlowGraph:
@@ -348,7 +354,7 @@ def test_child_graph_uses_async_native_deepagents_without_recursive_delegation(m
     assert all("task" not in tools and "start_async_task" not in tools for tools in model.offered)
 
 
-@pytest.mark.parametrize("agent_name", ["researcher", "reviewer", "writer"])
+@pytest.mark.parametrize("agent_name", ["researcher", "reviewer", "general-purpose"])
 def test_child_tool_sets_follow_role_and_selected_skills(monkeypatch, agent_name):
     def bocha_search(query: str) -> str:
         """Read-only search."""
@@ -366,7 +372,7 @@ def test_child_tool_sets_follow_role_and_selected_skills(monkeypatch, agent_name
     asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "执行任务"}]}))
     offered = model.offered[-1]
     assert "task" not in offered and "bocha_search" in offered
-    if agent_name == "writer":
+    if agent_name == "general-purpose":
         assert "generate_image" in offered
     else:
         assert not {"generate_image", "write_file", "edit_file", "execute"} & offered
@@ -403,9 +409,9 @@ def api_client(monkeypatch):
 
 def test_api_scopes_tasks_to_authenticated_thread_and_context(api_client, monkeypatch):
     queue = MemoryQueue()
-    queue.enqueue(SCOPE, "writer", "我的任务")
-    queue.enqueue({**SCOPE, "user_id": "bob"}, "writer", "别人的任务")
-    queue.enqueue({**SCOPE, "context_version": 2}, "writer", "另一个上下文")
+    queue.enqueue(SCOPE, "general-purpose", "我的任务")
+    queue.enqueue({**SCOPE, "user_id": "bob"}, "general-purpose", "别人的任务")
+    queue.enqueue({**SCOPE, "context_version": 2}, "general-purpose", "另一个上下文")
     monkeypatch.setattr("app.api.subagents.subagent_store", queue)
     monkeypatch.setattr(business_store, "get_thread", lambda user, thread: {"context_version": 1} if (user, thread) == ("alice", "chat") else None)
     response = api_client.get("/_ui/v1/threads/chat/subtasks")
@@ -435,7 +441,7 @@ def test_task_api_is_read_only_and_cancellation_tool_is_not_exposed(api_client, 
         "context_version": 1, "agent_prompt": "用户设定的角色", "active_skill_ids": ["ppt-generation"],
     })
     assert api_client.post("/_ui/v1/threads/chat/subtasks", json={"instructions": "手动任务"}).status_code == 405
-    task = queue.enqueue(SCOPE, "writer", "自动分派的任务")
+    task = queue.enqueue(SCOPE, "general-purpose", "自动分派的任务")
     assert api_client.post(f'/_ui/v1/threads/chat/subtasks/{task["task_id"]}/cancel').status_code == 404
     assert queue.get("alice", "chat", 1, task["task_id"])["status"] == "pending"
     assert api_client.post("/_ui/v1/threads/chat/subtasks/missing/cancel").status_code == 404
@@ -450,7 +456,7 @@ def test_stream_monitor_tracks_real_child_callbacks_and_keeps_content_private(mo
             return self
 
     queue = MemoryQueue()
-    queue.enqueue(SCOPE, "writer", "写作任务")
+    queue.enqueue(SCOPE, "general-purpose", "写作任务")
     row = queue.claim("worker", 4)
     model = StreamingModel(responses=["隐私正文内容"])
     runtime = AgentRuntime(settings())
@@ -482,7 +488,7 @@ def test_stream_monitor_tracks_real_child_callbacks_and_keeps_content_private(mo
 
 def test_live_monitor_shows_wait_then_stream_and_preserves_timeout():
     queue = MemoryQueue()
-    queue.enqueue(SCOPE, "writer", "慢任务")
+    queue.enqueue(SCOPE, "general-purpose", "慢任务")
     row = queue.claim("worker", 4)
     observed = []
 
@@ -611,7 +617,7 @@ def test_worker_stops_renewing_after_finish_failure():
     async def run():
         queue = BrokenQueue()
         worker = SubagentWorker(settings(subagent_concurrency=1), queue)
-        queue.enqueue(SCOPE, "writer", "结束状态写入失败")
+        queue.enqueue(SCOPE, "general-purpose", "结束状态写入失败")
         row = queue.claim(worker.worker_id, 1)
 
         async def fail():
@@ -642,7 +648,7 @@ def test_worker_stops_renewing_after_finish_failure():
 def test_invalid_delegation_batch_corrected_once_before_dispatch(monkeypatch, stream, count, description, reason):
     from app.role_prompts import load_role_prompt
 
-    calls = [dict(name="task", id=f"bad_{i}", args=dict(subagent_type="writer",
+    calls = [dict(name="task", id=f"bad_{i}", args=dict(subagent_type="general-purpose",
              description=description)) for i in range(count)]
     model = ToolModel(responses=[AIMessage(content="", tool_calls=calls), AIMessage(content="需刷新批次")])
     runtime = AgentRuntime(settings())

@@ -262,7 +262,7 @@ conda run --no-capture-output -n deepagent_0758 python scripts/check_sandbox.py 
 | `input-lab-novel-adaptation` | `input-lab-novel-adaptation` | 十板块 Markdown → Markdown + Word |
 | `input-lab-screenwriting` | `input-lab-screenwriting` | 保存或重新发布不可变的阶段 Markdown／Fountain |
 
-小说影视化分析使用 `reviewer` 独立诊断、`writer` 撰写，需启用 `SUBAGENTS_ENABLED`；
+小说影视化分析使用 `reviewer` 独立诊断、`general-purpose` 撰写，需启用 `SUBAGENTS_ENABLED`；
 主 Agent 核对完整成果后执行 Word 渲染与最终发布。其余三个技能不强制要求子 Agent。
 全部输出均保存到 `/workspace`，经 `publish_sandbox_files` 获得真实下载链接。
 小说技能原导入的中文 `name` 已规范为表中的 ID；旧中文 ID 的会话需新建后重新选择。

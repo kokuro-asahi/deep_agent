@@ -1,4 +1,4 @@
-"""Validate standalone execution and delivery for the four imported Input Lab skills."""
+"""Validate standalone execution and delivery for the audit and screenwriting skills."""
 
 import json
 import os
@@ -19,8 +19,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = SimpleNamespace(agent_filesystem_root=str(ROOT), agent_skills_paths=("skills",))
 SKILLS = {
     "input-lab-audit": ("input-lab-audit", "电影剧本内容合规审核"),
-    "input-lab-nicholl": ("input-lab-nicholl", "尼科尔剧本评估"),
-    "input-lab-novel-adaptation": ("input-lab-novel-adaptation", "小说影视化分析报告"),
     "input-lab-screenwriting": ("input-lab-screenwriting", "影谱 · 电影剧本创作"),
 }
 
@@ -106,93 +104,17 @@ def test_audit_scores_and_scoped_reports_are_publishable(packages, tmp_path, cov
     assert repeated.returncode != 0 and output.read_bytes() == before
 
 
-def test_nicholl_pdf_keeps_source_scores_bookmarks_and_both_deliverables(packages, tmp_path):
+def test_existing_manifest_prevents_audit_rendering(packages, tmp_path):
     pytest.importorskip("reportlab")
     pytest.importorskip("pypdf")
-    package = packages["input-lab-nicholl"]
-    source = tmp_path / "评估报告.md"
-    source.write_bytes((package / "examples/example-report.md").read_bytes())
-    output = tmp_path / "评估报告.pdf"
-    summary = delivery(run(package / "scripts/render_report.py", source, "-o", output, cwd=tmp_path), [source, output])
-    pdf, text = pdf_text(output)
-    assert summary["pages"] == len(pdf.pages) > 3 and len(pdf.outline) == 7
-    assert "河灯熄灭以前" in text and "70" in text and "第29场" in text
-    assert all(name in text for name in ("人物与关系", "故事与结构", "主题与魔力"))
-    assert source.read_bytes() == (package / "examples/example-report.md").read_bytes()
-    before = output.read_bytes()
-    repeated = run(package / "scripts/render_report.py", source, "-o", output, cwd=tmp_path)
-    assert repeated.returncode != 0 and output.read_bytes() == before
-
-
-@pytest.mark.parametrize("skill_id,source_name", [
-    ("input-lab-audit", "examples/report-data.json"),
-    ("input-lab-nicholl", "examples/example-report.md"),
-])
-def test_existing_manifests_prevent_rendering(packages, tmp_path, skill_id, source_name):
-    pytest.importorskip("reportlab")
-    pytest.importorskip("pypdf")
-    package = packages[skill_id]
+    package = packages["input-lab-audit"]
     manifest = tmp_path / "existing.json"
     manifest.write_text('{"existing":true}')
     output = tmp_path / "output.pdf"
-    args = ([package / source_name, output] if skill_id == "input-lab-audit"
-            else [package / source_name, "-o", output])
-    result = run(package / "scripts/render_report.py", *args, "--manifest", manifest, cwd=tmp_path)
+    result = run(package / "scripts/render_report.py", package / "examples/report-data.json",
+                 output, "--manifest", manifest, cwd=tmp_path)
     assert result.returncode != 0 and not output.exists()
     assert manifest.read_text() == '{"existing":true}'
-
-
-def novel_source():
-    names = ("作品数据信息", "一句话介绍", "三百字简介", "故事大纲", "人物设定分析", "世界观与背景设定",
-             "同类型作品优缺点对比", "影视改编多维度分析", "赛道分型对标与打分分析", "作者影视化信息汇总")
-    text = "# 虚构小说改编测试报告\n\n"
-    for number, name in zip(("一", "二", "三", "四", "五", "六", "七", "八", "九", "十"), names):
-        text += f"## {number}、{name}\n\n仅用于格式验证，未评估真实作品。\n\n"
-    return text + ("### 核验细节\n\n7. **保留编号** 的建议\n   1. 嵌套建议\n\n"
-                   "| 项目 | 内容 |\n| --- | --- |\n| 书名 | 虚构故事 |\n\n[来源](https://example.com/source)\n")
-
-
-def test_novel_word_preserves_ten_sections_numbering_and_required_typography(packages, tmp_path):
-    pytest.importorskip("docx")
-    pytest.importorskip("markdown_it")
-    from docx import Document
-    from docx.oxml.ns import qn
-
-    source, output = tmp_path / "报告.md", tmp_path / "报告.docx"
-    source.write_text(novel_source(), encoding="utf-8")
-    package = packages["input-lab-novel-adaptation"]
-    delivery(run(package / "scripts/render_report.py", source, output, cwd=tmp_path), [source, output])
-    document = Document(output)
-    assert len([p for p in document.paragraphs if p.style.name == "Heading 2"]) == 10
-    text = "\n".join(p.text for p in document.paragraphs)
-    assert "7. 保留编号" in text and "1. 嵌套建议" in text
-    assert "https://example.com/source" in text
-    for paragraph in document.paragraphs:
-        assert paragraph.paragraph_format.left_indent.pt == 0
-        assert paragraph.paragraph_format.first_line_indent.pt == 21
-        assert not paragraph._p.xpath("./w:pPr/w:numPr")
-        for item in paragraph.runs:
-            assert item.font.name == "宋体" and item.font.size.pt == 10.5
-            assert item._element.rPr.rFonts.get(qn("w:eastAsia")) == "宋体"
-            if paragraph.style.name.startswith("Heading"):
-                assert item.bold
-    table = document.tables[0]
-    assert table.cell(1, 1).text == "虚构故事"
-    assert len(table._tbl.xpath("./w:tblPr/w:tblBorders/*")) == 6
-    for row in table.rows:
-        for cell in row.cells:
-            assert cell.paragraphs[0].paragraph_format.first_line_indent.pt == 0
-    before = output.read_bytes()
-    repeated = run(package / "scripts/render_report.py", source, output, cwd=tmp_path)
-    assert repeated.returncode != 0 and output.read_bytes() == before
-
-
-def test_novel_missing_sections_do_not_produce_word_or_delivery(packages, tmp_path):
-    pytest.importorskip("docx")
-    source, output = tmp_path / "报告.md", tmp_path / "报告.docx"
-    source.write_text("## 一、作品数据信息\n\n不完整报告\n", encoding="utf-8")
-    result = run(packages["input-lab-novel-adaptation"] / "scripts/render_report.py", source, output, cwd=tmp_path)
-    assert result.returncode != 0 and not output.exists() and not output.with_suffix(".manifest.json").exists()
 
 
 def test_screenwriting_keeps_versions_approval_and_dependency_rechecks(packages, tmp_path):

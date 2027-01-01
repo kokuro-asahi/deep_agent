@@ -125,6 +125,8 @@ def extract(source, root, expected_sha, max_bytes, kind):
             raise ExtractionError("source_changed")
         target.write_bytes(data)
         files[name] = dict(size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        if name == "document.md":
+            files[name]["total_chars"] = len(data.decode("utf-8"))
     return dict(status="ready", sheet_count=len(sheets), cell_count=count, warnings=warnings, files=files)
 
 

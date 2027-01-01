@@ -93,6 +93,10 @@ def expand_analysis(root):
     notes = data.get("scenes")
     if not isinstance(notes, list) or len(notes) != len(scenes):
         raise ValueError(f"analysis.scenes 应有 {len(scenes)} 条")
+    selected = [note.get("source_id") for note in notes if isinstance(note, dict) and note.get("must_keep") is True]
+    if len(selected) > 12:
+        raise ValueError(f"analysis.scenes 当前精选 {len(selected)} 场，PDF精选最多12场。"
+                         f"请用 select_novel_scenes 提交完整精选名单，当前选中 {selected}")
     for scene, note in zip(scenes, notes):
         if not isinstance(note, dict) or note.get("source_id") != scene["source_id"]:
             raise ValueError(f"analysis.scenes 顺序错误，预期 {scene['source_id']}")

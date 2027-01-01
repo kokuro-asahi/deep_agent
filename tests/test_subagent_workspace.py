@@ -111,7 +111,7 @@ def test_parenthetical_material_note_grants_exact_file_access(sandbox):
     assert backend.write(path, "覆盖总纲").error
 
 
-@pytest.mark.parametrize("agent_name", ["researcher", "reviewer", "writer", "general-purpose"])
+@pytest.mark.parametrize("agent_name", ["researcher", "reviewer", "general-purpose"])
 def test_native_child_file_tools_write_to_sandbox_without_shell(sandbox, monkeypatch, agent_name):
     backend, _, _ = workspace_for(sandbox)
     target = backend.directory + "/report.md"
@@ -231,7 +231,7 @@ def test_worker_returns_saved_chapters_on_failure_for_scoped_continuation(sandbo
 
     # A new task can reuse the verified partial output only with an explicit
     # input grant; it must write missing chapters to its own directory.
-    continuation = queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "writer",
+    continuation = queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "general-purpose",
                                  f"读取 `{chapter}`，只补写第二章")
     continuation = queue.claim("worker", 4)
     resumed = SubagentWorkspaceBackend(sandbox.manager, continuation, "worker", queue)
@@ -296,7 +296,7 @@ def test_failed_task_does_not_recover_files_after_context_invalidation(sandbox, 
 
 def test_parallel_children_keep_outputs_separate_and_share_one_session(sandbox):
     queue = MemoryQueue()
-    rows = [queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "writer", f"任务{n}") for n in range(2)]
+    rows = [queue.enqueue({**SCOPE, "sandbox_worker_id": "worker"}, "general-purpose", f"任务{n}") for n in range(2)]
     rows = [queue.claim("worker", 4) for _ in rows]
     workspaces = [SubagentWorkspaceBackend(sandbox.manager, row, "worker", queue) for row in rows]
 
@@ -342,7 +342,7 @@ def test_async_cancellation_waits_for_inflight_file_operation(sandbox, monkeypat
 def test_parent_finish_cancels_sandbox_children_before_releasing_workspace():
     queue = MemoryQueue()
     worker = SubagentWorker(settings(sandbox_enabled=True), queue)
-    row = queue.enqueue({**SCOPE, "sandbox_worker_id": worker.worker_id}, "writer", "慢任务")
+    row = queue.enqueue({**SCOPE, "sandbox_worker_id": worker.worker_id}, "general-purpose", "慢任务")
     queue.claim(worker.worker_id, 4)
     worker.sandbox_parents.add("parent")
     stopped = []
@@ -526,8 +526,8 @@ def test_parent_batch_edit_stream_and_history(sandbox, monkeypatch):
     monkeypatch.setattr("app.agent.runtime", runtime)
     scope = dict(user_id="alice", thread_id="chat", run_id="parent")
     with sandbox.manager.operation(scope) as handle:
-        handle.files.write(path, "甲乙")
-        handle.files.write(other, "甲")
+        handle.files.write(path, json.dumps("甲乙", ensure_ascii=False))
+        handle.files.write(other, json.dumps("甲", ensure_ascii=False))
 
     async def run():
         with run_context(run_id="parent"):
@@ -543,8 +543,8 @@ def test_parent_batch_edit_stream_and_history(sandbox, monkeypatch):
     assert [call["id"] for m in history if m.type == "ai" for call in m.tool_calls] == ["a", "b"]
     assert sorted(m.tool_call_id for m in history if m.type == "tool") == ["a", "b"]
     with sandbox.manager.operation(scope) as handle:
-        assert handle.files.read(path).decode() == "完成"
-        assert handle.files.read(other).decode() == "丁"
+        assert json.loads(handle.files.read(path)) == "完成"
+        assert json.loads(handle.files.read(other)) == "丁"
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -558,7 +558,7 @@ def test_child_batch_rollback_and_access_control(sandbox, monkeypatch, missing):
     runtime.sandbox_manager = sandbox.manager
     monkeypatch.setattr(runtime, "create_model", lambda: model)
     monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
-    graph = runtime.get_subagent([], "writer", workspace=backend)
+    graph = runtime.get_subagent([], "general-purpose", workspace=backend)
     result = asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "修改"}]}))
     reply, = [m for m in result["messages"] if m.type == "tool"]
     assert reply.status == "error" and "第 2 项" in reply.text
@@ -679,3 +679,45 @@ def test_ambiguous_upload_requires_exact_reference(sandbox):
     assert backend._path("/workspace/.inputs/2") == second
     with pytest.raises(PermissionError):
         backend._path(first.replace("a" * 64, "a" * 65))
+
+
+@pytest.mark.parametrize("suffix,valid,bad", [("json", '{"x":1}', '{"x":}'), ("py", "x=1", "x=")])
+def test_structured_writes_and_edits_preserve_previous_content(sandbox, suffix, valid, bad):
+    workspace, _, _ = workspace_for(sandbox)
+    path = workspace.directory + "/draft." + suffix
+    assert not workspace.write(path, valid).error
+    assert "第 1 行" in workspace.write(path, bad).error
+    assert "第 1 行" in workspace.edit(path, valid, bad).error
+    assert workspace.download_files([path])[0].content.decode() == valid
+
+
+def test_stream_recovers_clipped_write_with_only_accepted_events(sandbox, monkeypatch):
+    config = settings(sandbox_enabled=True, subagents_enabled=False)
+    runtime = AgentRuntime(config)
+    runtime.checkpointer = InMemorySaver()
+    runtime.sandbox_manager = sandbox.manager
+    path = "/workspace/fix.py"
+    calls = [AIMessage(content="", tool_calls=[dict(id=str(i), name="write_file",
+             args=dict(file_path=path, content="…[历史参数共2794字符，已缩略]"))]) for i in range(2)]
+    calls.append(AIMessage(content="", tool_calls=[_edit("fix", path, "x=1", "x=2")]))
+    model = ToolModel(responses=calls + [AIMessage(content="完成")])
+    monkeypatch.setattr(runtime, "create_model", lambda: model)
+    monkeypatch.setattr("app.runtime.get_agent_tools", lambda skills: [])
+    monkeypatch.setattr("app.agent.runtime", runtime)
+    scope = dict(user_id="alice", thread_id="chat", run_id="parent")
+    with sandbox.manager.operation(scope) as handle:
+        handle.files.write(path, "x=1")
+
+    async def run():
+        with run_context(run_id="parent"):
+            args = ([{"role": "user", "content": "修复"}], "alice", "chat", 1, [])
+            return [event["message"] async for event in AgentClient(config).astream_events(*args)
+                    if event["type"] == "trace"]
+
+    trace = asyncio.run(run())
+    starts = [m["content"][0] for m in trace if m["role"] == "tool_call"]
+    ends = [m["content"][0] for m in trace if m["role"] == "tool_callback"]
+    assert [r["tool_name"] for r in starts] == ["read_file", "edit_file"]
+    assert [r["tool_call_id"] for r in starts] == [r["tool_call_id"] for r in ends]
+    with sandbox.manager.operation(scope) as handle:
+        assert handle.files.read(path) == b"x=2"

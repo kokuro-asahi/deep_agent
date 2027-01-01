@@ -458,6 +458,8 @@ def test_docx_is_forced_through_program_and_preserves_table_order(parser):
     assert [b["type"] for b in structure["blocks"]] == ["paragraph", "paragraph", "table"]
     assert structure["blocks"][2]["rows"] == [["Budget", "32000 CNY"]]
     text = local_path(parser, parsed["markdown_paths"][0]).read_text()
+    assert parsed["total_chars"] == len(text)
+    assert parsed["estimated_tokens"] == (len(text.encode()) + 2) // 3
     assert "内容块" not in text and parsed["line_count"] == len(text.splitlines())
     assert text.index("WORD PARSING CHECK") < text.index("中文WORDCHECK") < text.index("32000 CNY")
     message = str(to_model_message("user", [block]))

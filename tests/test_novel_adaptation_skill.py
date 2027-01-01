@@ -211,6 +211,17 @@ class NovelAdaptationTest(unittest.TestCase):
             self.assertEqual([o["path"] for o in task["outputs"]], [path.name])
             self.assertEqual(set(task["outputs"][0]), {"id", "path", "acceptance"})
 
+    def test_scene_limit_before_expansion(self):
+        from preparation import expand_analysis
+        scenes = [{"source_id": str(i)} for i in range(19)]
+        save(self.root / "名场面_raw.json", {"scenes": scenes})
+        save(self.root / "情节点_raw.json", {"points": [{}]})
+        draft = {"segments": [{"end": 1}], "scenes": [dict(s, must_keep=True) for s in scenes]}
+        save(self.root / "analysis.json", draft)
+        with self.assertRaisesRegex(ValueError, "19 场.*select_novel_scenes"):
+            expand_analysis(self.root)
+        self.assertEqual(json.loads((self.root / "analysis.json").read_text()), draft)
+
     def test_compact_draft_roundtrip_and_resume(self):
         from preparation import expand_analysis
         for name in ("overview", "adaptation", "public_opinion", "plot_points", "key_scenes"):
